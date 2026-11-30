@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 import sys
@@ -54,6 +55,12 @@ THREAD_TS_RE = re.compile(r"(\d{10})\.(\d{6})")
 THREAD_URL_RE = re.compile(r"https://cargochief\.slack\.com/archives/")
 # "Working on now" means a thread ran a turn this recently; anything older posts as idle.
 ACTIVE_WINDOW_SECONDS = 24 * 3600
+# One line per turn, Claude or Codex; bundle and stop bookkeeping never writes these.
+TURN_LINE_RE = re.compile(
+    r"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}) \| (?:FALLBACK_)?INTERACTION \|.*?\| CHANNEL:([^ |]+) \| THREAD:([^ |]+) \|"
+)
+DEFAULT_AUDIT_LOG = Path.home() / ".local" / "state" / "cargo-chief" / "home-base" / "logs" / "audit.log"
+AUDIT_BACKUPS = 3  # bot.py rotates audit.log with backupCount=3
 WITHHELD_TEXT = "Daily status withheld today: its privacy check did not clear the draft."
 LIMIT_TEXT = "Daily status unavailable today: Claude usage limit reached."
 MODEL_OUTPUTS = ("author.out", "review.out", "revise.out", "review-2.out")  # each pass's CLI stdout, written by the status job
@@ -181,8 +188,13 @@ def sort_by_activity(sections: dict[str, list[dict]], threads: list[dict]) -> di
     out["working_on"] = working
     out["idle"] = []
     for item in idle + sections["idle"]:
-        linked = [by_link[u] for u in item["links"] if u in by_link]
-        note = f"last worked {max(t['updated'] for t in linked)[:10]}" if linked else "no thread activity"
+        turns = [by_link[u]["last_turn"] for u in item["links"] if u in by_link and by_link[u]["last_turn"]]
+        if turns:
+            note = f"last worked {max(turns)[:10]}"
+        elif any(THREAD_URL_RE.match(u) for u in item["links"]):
+            note = "no recent turn"
+        else:
+            note = "no thread linked"
         out["idle"].append({**item, "note": note})
     return out
 
@@ -224,11 +236,12 @@ def _hit_usage_limit(run_dir: Path) -> bool:
     return False
 
 
-def build_post(run_dir: Path, mention_user: str, *, now: float | None = None) -> tuple[str, str]:
+def build_post(
+    run_dir: Path, mention_user: str, *, audit_log: Path | None = None, now: float | None = None,
+) -> tuple[str, str]:
     """Return (outcome, text) for a run directory: posted, withheld or unavailable.
 
-    Thread activity is re-read from the workspace here, never from the run directory, which a
-    model pass can write.
+    Activity comes from the harness audit log, outside the workspace, never from threads.json.
     """
     draft_path = run_dir / "draft.json"
     if not draft_path.exists():
@@ -245,7 +258,11 @@ def build_post(run_dir: Path, mention_user: str, *, now: float | None = None) ->
     if not cleared:
         return "withheld", WITHHELD_TEXT
     workspace_root = run_dir.parent.parent.parent  # run_dir is <root>/work/daily-status/<date>
-    sections = sort_by_activity(sections, thread_index(workspace_root, now=now))
+    try:
+        threads = thread_index(workspace_root, audit_log=audit_log, now=now)
+        sections = sort_by_activity(sections, threads)
+    except Exception as exc:  # the post must still go out; it then shows the draft's own sorting
+        print(f"daily status: activity check skipped: {type(exc).__name__}", file=sys.stderr)
     return "posted", render(draft["covers"], sections, mention_user)
 
 
@@ -269,14 +286,41 @@ def _task_status(directory: Path) -> str:
     return ""
 
 
-def thread_index(workspace_root: Path, *, now: float | None = None) -> list[dict]:
+def last_turns(audit_log: Path) -> dict[str, float]:
+    """Thread permalink -> time of its latest turn, from the audit log and its rotated copies."""
+    turns: dict[str, float] = {}
+    for path in [audit_log] + [audit_log.with_name(f"{audit_log.name}.{n}") for n in range(1, AUDIT_BACKUPS + 1)]:
+        try:
+            if path.is_symlink() or not path.is_file():
+                continue
+            lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            continue
+        for line in lines:
+            match = TURN_LINE_RE.match(line)
+            if not match:
+                continue
+            permalink = thread_permalink(match[2], match[3])
+            try:
+                at = time.mktime(time.strptime(match[1], "%Y-%m-%d %H:%M:%S"))
+            except (ValueError, OverflowError):
+                continue
+            if permalink and at > turns.get(permalink, 0.0):
+                turns[permalink] = at
+    return turns
+
+
+def thread_index(
+    workspace_root: Path, *, audit_log: Path | None = None, now: float | None = None,
+) -> list[dict]:
     """Every live Slack thread workspace of this principal, newest first, with its permalink.
 
     The status job hands this to the author pass so items can link the thread they live in;
-    transcripts alone carry no thread id. `active` means the thread ran a turn within
-    ACTIVE_WINDOW_SECONDS of `now`.
+    transcripts alone carry no thread id. `active` means the audit log shows a turn in that
+    thread within ACTIVE_WINDOW_SECONDS of `now`.
     """
     now = time.time() if now is None else now
+    turns = last_turns(audit_log or DEFAULT_AUDIT_LOG)
     base = workspace_root.joinpath(*THREAD_WORK_DIR)
     threads = []
     if not base.is_dir():
@@ -288,6 +332,8 @@ def thread_index(workspace_root: Path, *, now: float | None = None) -> list[dict
             state = json.loads(state_file.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
             continue
+        if not isinstance(state, dict):
+            continue
         permalink = thread_permalink(str(state.get("channel", "")), str(state.get("thread", "")))
         if not permalink:
             continue
@@ -296,12 +342,17 @@ def thread_index(workspace_root: Path, *, now: float | None = None) -> list[dict
         cwd = bundle_path or state_file.parent
         try:
             updated = float(state.get("updated_at") or state_file.stat().st_mtime)
-        except (TypeError, ValueError, OSError):
+            updated_text = time.strftime("%Y-%m-%d %H:%M", time.localtime(updated))
+        except (TypeError, ValueError, OverflowError, OSError):
             continue
+        if not math.isfinite(updated):
+            continue
+        turn = turns.get(permalink)
         threads.append((updated, {
             "permalink": permalink,
-            "updated": time.strftime("%Y-%m-%d %H:%M", time.localtime(updated)),
-            "active": now - updated <= ACTIVE_WINDOW_SECONDS,
+            "updated": updated_text,
+            "last_turn": time.strftime("%Y-%m-%d %H:%M", time.localtime(turn)) if turn else "",
+            "active": turn is not None and now - turn <= ACTIVE_WINDOW_SECONDS,
             "bundle": bundle_path.name if bundle_path else "",
             "task_status": _task_status(bundle_path) if bundle_path else _task_status(state_file.parent),
             "transcript_dir": "~/.claude/projects/" + re.sub(r"[^A-Za-z0-9-]", "-", str(cwd)),

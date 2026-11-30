@@ -3,7 +3,8 @@
 Each weekday at 6:00 AM local time, this job posts the agent's status to a team channel:
 - what it did on the previous working day (Monday's post covers Friday to Sunday);
 - what it finished;
-- what it is working on now: only work whose Slack thread ran a turn in the last 24 hours;
+- what it is working on now: only work whose Slack thread ran a turn in the last 24 hours
+  (`ACTIVE_WINDOW_SECONDS`);
 - what is open but idle, with the date it was last worked;
 - what is blocked;
 - what is waiting on the operator, with the operator @-mentioned.
@@ -33,10 +34,13 @@ Each weekday at 6:00 AM local time, this job posts the agent's status to a team 
    - the rendered status, when the draft validates and the verdict is `clear` for that exact hash;
    - otherwise a fixed withheld notice, or a fixed unavailable notice when there is no draft.
 
-   Before rendering, it re-reads the thread workspaces itself (never `threads.json`, which a model
-   pass can write). A "Working on now" item stays there only if it links a thread that ran a turn
-   in the last 24 hours; any other item moves to "Open, idle". Each idle item gets the date its
-   thread last worked, or "no thread activity".
+   Before rendering, it re-reads thread activity itself, never from `threads.json`, which a model
+   pass can write. A turn is a Claude `INTERACTION` or Codex `FALLBACK_INTERACTION` line in the
+   harness audit log (rotated copies included). Bundle and stop bookkeeping also touches a thread's
+   `state.json`, so that file does not count. A "Working on now" item stays there only if it links
+   a thread with a turn in the window; any other item moves to "Open, idle" with the date of its
+   thread's last turn, "no recent turn", or "no thread linked". If activity cannot be read, the
+   post still goes out with the draft's own sorting, and the reason goes to the job log.
 
    It writes a `posted` marker, so a launchd re-fire does not post twice.
 

@@ -22,7 +22,8 @@ Work from the workspace root ROOT_PLACEHOLDER. Use only read-only commands.
    newest first. Each entry has:
    - `permalink`: the Slack link to the thread;
    - `updated`: when you last worked in it;
-   - `active`: true when the thread ran a turn in the last 24 hours;
+   - `last_turn`: when the thread last ran a turn, from the harness audit log, or empty;
+   - `active`: true when that turn is recent enough to count as work in progress;
    - `bundle`: the ticket worktree bound to it, if any;
    - `task_status`: its `TASK.md` status line;
    - `transcript_dir`: where that thread's Claude transcripts are.
@@ -66,8 +67,8 @@ Each section takes at most 10 items:
   Put that thread's `permalink` first in `links`. Being open, assigned, In Progress in Jira, or
   having a bundle or an open PR does not make work active. The harness checks each item's thread
   link and moves any item without an active thread to `idle`.
-- **`idle`:** open work nobody has worked in the last 24 hours and that is not blocked or waiting
-  on someone: say what it is and what would move it next, with its thread `permalink` first when it
+- **`idle`:** open work whose thread is not `active`, or that has no thread, and that is not
+  blocked or waiting on someone: say what it is and what would move it next, with its thread `permalink` first when it
   has one. The harness appends the date the thread last worked, so do not write a date yourself.
 - **`blocked`:** work that cannot move, and on what. This covers things blocked on tools, other
   systems, or the peer agent.

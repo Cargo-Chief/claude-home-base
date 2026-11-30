@@ -4687,7 +4687,7 @@ def _post_daily_status(raw_dir: str) -> None:
     if marker.exists():
         print("daily status already posted")
         return
-    outcome, text = build_post(run_dir, config.mention_user)
+    outcome, text = build_post(run_dir, config.mention_user, audit_log=AUDIT_LOG)
     QuietWebClient(token=SLACK_BOT_TOKEN, timeout=10, retry_handlers=[]).chat_postMessage(
         channel=config.channel, text=text,
     )
