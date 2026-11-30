@@ -20,12 +20,13 @@ from openai_fallback import is_claude_limit_notice
 from thread_handoff import slack_escape
 
 
-DRAFT_SCHEMA = "daily-status/v1"
+DRAFT_SCHEMA = "daily-status/v2"
 REVIEW_SCHEMA = "daily-status-review/v1"
 SECTIONS = (
     ("yesterday", "What I did"),
     ("finished", "Finished"),
     ("working_on", "Working on now"),
+    ("idle", "Open, idle"),
     ("blocked", "Blocked"),
     ("waiting_on_operator", "Waiting on"),
 )
@@ -50,6 +51,9 @@ NO_THREAD_NOTE = "(no thread link)"
 SLACK_WORKSPACE_URL = "https://cargochief.slack.com"
 THREAD_WORK_DIR = ("work", "home-base")
 THREAD_TS_RE = re.compile(r"(\d{10})\.(\d{6})")
+THREAD_URL_RE = re.compile(r"https://cargochief\.slack\.com/archives/")
+# "Working on now" means a thread ran a turn this recently; anything older posts as idle.
+ACTIVE_WINDOW_SECONDS = 24 * 3600
 WITHHELD_TEXT = "Daily status withheld today: its privacy check did not clear the draft."
 LIMIT_TEXT = "Daily status unavailable today: Claude usage limit reached."
 MODEL_OUTPUTS = ("author.out", "review.out", "revise.out", "review-2.out")  # each pass's CLI stdout, written by the status job
@@ -118,7 +122,7 @@ def _link_label(url: str) -> str:
 
 def validate_draft(data: dict, *, date: str) -> dict[str, list[dict]]:
     if data.get("schema") != DRAFT_SCHEMA:
-        raise StatusError("draft schema is not daily-status/v1")
+        raise StatusError(f"draft schema is not {DRAFT_SCHEMA}")
     if data.get("date") != date:
         raise StatusError("draft date does not match the run")
     covers = data.get("covers")
@@ -126,7 +130,7 @@ def validate_draft(data: dict, *, date: str) -> dict[str, list[dict]]:
         raise StatusError("draft covers must be a short single line")
     sections = data.get("sections")
     if not isinstance(sections, dict) or set(sections) != {key for key, _ in SECTIONS}:
-        raise StatusError("draft sections must be exactly the five status sections")
+        raise StatusError(f"draft sections must be exactly the {len(SECTIONS)} status sections")
     clean: dict[str, list[dict]] = {}
     for key, _ in SECTIONS:
         items = sections[key]
@@ -162,6 +166,27 @@ def validate_review(data: dict, draft_raw: bytes) -> bool:
     return verdict == "clear"
 
 
+def sort_by_activity(sections: dict[str, list[dict]], threads: list[dict]) -> dict[str, list[dict]]:
+    """Keep in "Working on now" only items linking a thread active in the window; idle the rest.
+
+    The harness decides this from thread state, not the model, so open-but-untouched work cannot
+    read as in progress. Idle items get the date their linked thread last ran a turn.
+    """
+    by_link = {t["permalink"]: t for t in threads}
+    out = {key: list(items) for key, items in sections.items()}
+    working, idle = [], []
+    for item in sections["working_on"]:
+        linked = [by_link[u] for u in item["links"] if u in by_link]
+        (working if any(t.get("active") for t in linked) else idle).append(item)
+    out["working_on"] = working
+    out["idle"] = []
+    for item in idle + sections["idle"]:
+        linked = [by_link[u] for u in item["links"] if u in by_link]
+        note = f"last worked {max(t['updated'] for t in linked)[:10]}" if linked else "no thread activity"
+        out["idle"].append({**item, "note": note})
+    return out
+
+
 def render(covers: str, sections: dict[str, list[dict]], mention_user: str) -> str:
     lines = [f"*Daily status* (covers {slack_escape(covers.strip())})"]
     for key, title in SECTIONS:
@@ -174,7 +199,9 @@ def render(covers: str, sections: dict[str, list[dict]], mention_user: str) -> s
         for item in sections[key]:
             links = " ".join(f"<{url}|{_link_label(url)}>" for url in item["links"])
             line = f"• {slack_escape(item['text'])}" + (f" ({links})" if links else "")
-            if key in THREAD_LINK_SECTIONS and not any("slack.com/archives/" in url for url in item["links"]):
+            if item.get("note"):
+                line += f" ({item['note']})"
+            if key in THREAD_LINK_SECTIONS and not any(THREAD_URL_RE.match(url) for url in item["links"]):
                 line += f" {NO_THREAD_NOTE}"
             lines.append(line)
     return "\n".join(lines)
@@ -197,8 +224,12 @@ def _hit_usage_limit(run_dir: Path) -> bool:
     return False
 
 
-def build_post(run_dir: Path, mention_user: str) -> tuple[str, str]:
-    """Return (outcome, text) for a run directory: posted, withheld or unavailable."""
+def build_post(run_dir: Path, mention_user: str, *, now: float | None = None) -> tuple[str, str]:
+    """Return (outcome, text) for a run directory: posted, withheld or unavailable.
+
+    Thread activity is re-read from the workspace here, never from the run directory, which a
+    model pass can write.
+    """
     draft_path = run_dir / "draft.json"
     if not draft_path.exists():
         return "unavailable", LIMIT_TEXT if _hit_usage_limit(run_dir) else UNAVAILABLE_TEXT
@@ -213,6 +244,8 @@ def build_post(run_dir: Path, mention_user: str) -> tuple[str, str]:
         return "withheld", WITHHELD_TEXT
     if not cleared:
         return "withheld", WITHHELD_TEXT
+    workspace_root = run_dir.parent.parent.parent  # run_dir is <root>/work/daily-status/<date>
+    sections = sort_by_activity(sections, thread_index(workspace_root, now=now))
     return "posted", render(draft["covers"], sections, mention_user)
 
 
@@ -236,12 +269,14 @@ def _task_status(directory: Path) -> str:
     return ""
 
 
-def thread_index(workspace_root: Path) -> list[dict]:
+def thread_index(workspace_root: Path, *, now: float | None = None) -> list[dict]:
     """Every live Slack thread workspace of this principal, newest first, with its permalink.
 
-    The status job hands this to the author pass so blocked and waiting items can link the
-    thread they live in; transcripts alone carry no thread id.
+    The status job hands this to the author pass so items can link the thread they live in;
+    transcripts alone carry no thread id. `active` means the thread ran a turn within
+    ACTIVE_WINDOW_SECONDS of `now`.
     """
+    now = time.time() if now is None else now
     base = workspace_root.joinpath(*THREAD_WORK_DIR)
     threads = []
     if not base.is_dir():
@@ -266,6 +301,7 @@ def thread_index(workspace_root: Path) -> list[dict]:
         threads.append((updated, {
             "permalink": permalink,
             "updated": time.strftime("%Y-%m-%d %H:%M", time.localtime(updated)),
+            "active": now - updated <= ACTIVE_WINDOW_SECONDS,
             "bundle": bundle_path.name if bundle_path else "",
             "task_status": _task_status(bundle_path) if bundle_path else _task_status(state_file.parent),
             "transcript_dir": "~/.claude/projects/" + re.sub(r"[^A-Za-z0-9-]", "-", str(cwd)),

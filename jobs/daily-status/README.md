@@ -3,7 +3,8 @@
 Each weekday at 6:00 AM local time, this job posts the agent's status to a team channel:
 - what it did on the previous working day (Monday's post covers Friday to Sunday);
 - what it finished;
-- what it is working on now;
+- what it is working on now: only work whose Slack thread ran a turn in the last 24 hours;
+- what is open but idle, with the date it was last worked;
 - what is blocked;
 - what is waiting on the operator, with the operator @-mentioned.
 
@@ -21,7 +22,7 @@ Each weekday at 6:00 AM local time, this job posts the agent's status to a team 
    - the agent's bundle `TASK.md` files;
    - the agent's own transcripts, used only to find blocked or waiting items.
 
-   It writes `draft.json` (`daily-status/v1`): five sections of one-line items, each with at most
+   It writes `draft.json` (`daily-status/v2`): six sections of one-line items, each with at most
    three links.
 3. **Review pass.** A second `claude -p` checks the draft against the rules for a public channel. It
    writes `review.json` with the draft's SHA-256, which the script computes and passes in.
@@ -31,6 +32,11 @@ Each weekday at 6:00 AM local time, this job posts the agent's status to a team 
 4. **Post.** `bot.py --post-daily-status <run dir>` posts exactly one message:
    - the rendered status, when the draft validates and the verdict is `clear` for that exact hash;
    - otherwise a fixed withheld notice, or a fixed unavailable notice when there is no draft.
+
+   Before rendering, it re-reads the thread workspaces itself (never `threads.json`, which a model
+   pass can write). A "Working on now" item stays there only if it links a thread that ran a turn
+   in the last 24 hours; any other item moves to "Open, idle". Each idle item gets the date its
+   thread last worked, or "no thread activity".
 
    It writes a `posted` marker, so a launchd re-fire does not post twice.
 

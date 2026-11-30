@@ -22,12 +22,12 @@ from daily_status import (  # noqa: E402
 
 
 def _draft(**sections):
-    base = {key: [] for key in ("yesterday", "finished", "working_on", "blocked", "waiting_on_operator")}
+    base = {key: [] for key in ("yesterday", "finished", "working_on", "idle", "blocked", "waiting_on_operator")}
     base.update(sections)
-    return {"schema": "daily-status/v1", "date": "2026-11-26", "covers": "Wed Nov 25", "sections": base}
+    return {"schema": "daily-status/v2", "date": "2026-11-26", "covers": "Wed Nov 25", "sections": base}
 
 
-class DailyStatusTest(unittest.TestCase):
+class _RunDirCase(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name).resolve()
@@ -47,6 +47,8 @@ class DailyStatusTest(unittest.TestCase):
         }
         (self.run / "review.json").write_text(json.dumps(review))
 
+
+class DailyStatusTest(_RunDirCase):
     def test_cleared_draft_renders_with_mention_and_labelled_links(self):
         self._write(_draft(
             finished=[{"text": "Lambda images readable <!channel>", "links": [
@@ -108,6 +110,7 @@ class DailyStatusTest(unittest.TestCase):
             _draft(finished=[{"text": "x"}] * 11),
             {**_draft(), "date": "2026-11-25"},
             {**_draft(), "sections": {"yesterday": []}},
+            {**_draft(), "schema": "daily-status/v1"},
         ]
         for draft in bad:
             with self.subTest(draft=draft):
@@ -170,8 +173,70 @@ class DailyStatusTest(unittest.TestCase):
         self.assertEqual(threads[0]["task_status"], "Status: blocked")
         self.assertTrue(threads[0]["transcript_dir"].endswith("-worktrees-CN-1-x"))
         self.assertIsNone(thread_permalink("C1", "not-a-ts"))
+        self.assertEqual([t["active"] for t in thread_index(self.root, now=2 + 24 * 3600)], [True, False])
         self.assertEqual(thread_index(self.root / "missing"), [])
 
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class WorkingOnActivityTest(_RunDirCase):
+    """Only work whose thread ran a turn in the last 24 hours posts as "Working on now"."""
+
+    NOW = 1764600000.0
+    ACTIVE = "https://cargochief.slack.com/archives/C0BTN8L6G7P/p1764590000000001"
+    STALE = "https://cargochief.slack.com/archives/D0CCG463AJD/p1764300000000002"
+    TICKET = "https://cargochief.atlassian.net/browse/CN-9730"
+
+    def setUp(self):
+        super().setUp()
+        base = self.root / "work" / "home-base"
+        for name, channel, ts, updated in (
+            ("a", "C0BTN8L6G7P", "1764590000.000001", self.NOW - 3600),
+            ("b", "D0CCG463AJD", "1764300000.000002", self.NOW - 3 * 86400),
+        ):
+            (base / name).mkdir(parents=True)
+            (base / name / "state.json").write_text(json.dumps(
+                {"channel": channel, "thread": ts, "updated_at": updated}))
+
+    def _sections(self, text):
+        return text.split("*Open, idle*")
+
+    def test_items_without_an_active_thread_move_to_idle(self):
+        self._write(_draft(working_on=[
+            {"text": "active work", "links": [self.ACTIVE, self.TICKET]},
+            {"text": "stale work", "links": [self.STALE, self.TICKET]},
+            {"text": "ticket only", "links": [self.TICKET]},
+        ]))
+        outcome, text = build_post(self.run, "", now=self.NOW)
+        self.assertEqual(outcome, "posted")
+        working, idle = self._sections(text)
+        self.assertIn("active work", working)
+        self.assertNotIn("stale work", working)
+        self.assertNotIn("ticket only", working)
+        self.assertRegex(idle, r"stale work .*\(last worked \d{4}-\d{2}-\d{2}\)")
+        self.assertIn("ticket only (<" + self.TICKET + "|CN-9730>) (no thread activity)", idle)
+
+    def test_drafted_idle_items_are_dated_and_nothing_is_lost(self):
+        self._write(_draft(
+            idle=[{"text": "drafted idle", "links": [self.STALE]}],
+            working_on=[{"text": "claims active", "links": [self.STALE]}],
+        ))
+        _, text = build_post(self.run, "", now=self.NOW)
+        working, idle = self._sections(text)
+        self.assertIn("*Working on now*\n• nothing", working)
+        self.assertIn("claims active", idle)
+        self.assertIn("drafted idle", idle)
+
+    def test_demotion_past_the_section_cap_drops_nothing(self):
+        stale = [{"text": f"stale {i}", "links": [self.STALE]} for i in range(10)]
+        self._write(_draft(working_on=stale, idle=stale))
+        _, text = build_post(self.run, "", now=self.NOW)
+        self.assertEqual(self._sections(text)[1].count("• stale"), 20)
+
+    def test_activity_is_read_from_thread_state_not_the_run_dir(self):
+        (self.run / "threads.json").write_text(json.dumps([{"permalink": self.STALE, "active": True, "updated": "x"}]))
+        self._write(_draft(working_on=[{"text": "stale work", "links": [self.STALE]}]))
+        _, text = build_post(self.run, "", now=self.NOW)
+        self.assertIn("stale work", self._sections(text)[1])
