@@ -2,6 +2,7 @@ import hashlib
 import json
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -22,12 +23,12 @@ from daily_status import (  # noqa: E402
 
 
 def _draft(**sections):
-    base = {key: [] for key in ("yesterday", "finished", "working_on", "blocked", "waiting_on_operator")}
+    base = {key: [] for key in ("yesterday", "finished", "working_on", "idle", "blocked", "waiting_on_operator")}
     base.update(sections)
-    return {"schema": "daily-status/v1", "date": "2026-11-26", "covers": "Wed Nov 25", "sections": base}
+    return {"schema": "daily-status/v2", "date": "2026-11-26", "covers": "Wed Nov 25", "sections": base}
 
 
-class DailyStatusTest(unittest.TestCase):
+class _RunDirCase(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name).resolve()
@@ -47,6 +48,8 @@ class DailyStatusTest(unittest.TestCase):
         }
         (self.run / "review.json").write_text(json.dumps(review))
 
+
+class DailyStatusTest(_RunDirCase):
     def test_cleared_draft_renders_with_mention_and_labelled_links(self):
         self._write(_draft(
             finished=[{"text": "Lambda images readable <!channel>", "links": [
@@ -108,6 +111,7 @@ class DailyStatusTest(unittest.TestCase):
             _draft(finished=[{"text": "x"}] * 11),
             {**_draft(), "date": "2026-11-25"},
             {**_draft(), "sections": {"yesterday": []}},
+            {**_draft(), "schema": "daily-status/v1"},
         ]
         for draft in bad:
             with self.subTest(draft=draft):
@@ -161,7 +165,7 @@ class DailyStatusTest(unittest.TestCase):
         for name, state in entries.items():
             (base / name).mkdir(parents=True)
             (base / name / "state.json").write_text(state if isinstance(state, str) else json.dumps(state))
-        threads = thread_index(self.root)
+        threads = thread_index(self.root, audit_log=self.root / "no-audit.log")
         self.assertEqual([t["permalink"] for t in threads], [
             "https://cargochief.slack.com/archives/C0BTN8L6G7P/p1764000000123456",
             "https://cargochief.slack.com/archives/D0BTVV3EKFW/p1764000001000001",
@@ -170,7 +174,96 @@ class DailyStatusTest(unittest.TestCase):
         self.assertEqual(threads[0]["task_status"], "Status: blocked")
         self.assertTrue(threads[0]["transcript_dir"].endswith("-worktrees-CN-1-x"))
         self.assertIsNone(thread_permalink("C1", "not-a-ts"))
-        self.assertEqual(thread_index(self.root / "missing"), [])
+        self.assertEqual([t["active"] for t in threads], [False, False], "no audit turns, no activity")
+        self.assertEqual(thread_index(self.root / "missing", audit_log=self.root / "no-audit.log"), [])
+
+
+class WorkingOnActivityTest(_RunDirCase):
+    """Only work whose thread ran a turn, per the audit log, in the last 24 hours is "Working on now"."""
+
+    NOW = time.mktime(time.strptime("2026-11-30 06:00:00", "%Y-%m-%d %H:%M:%S"))
+    ACTIVE = "https://cargochief.slack.com/archives/C0BTN8L6G7P/p1764590000000001"
+    STALE = "https://cargochief.slack.com/archives/D0CCG463AJD/p1764300000000002"
+    BUMPED = "https://cargochief.slack.com/archives/C0BTN8L6G7P/p1764400000000003"
+    PRUNED = "https://cargochief.slack.com/archives/C0BTN8L6G7P/p1763000000000004"
+    TICKET = "https://cargochief.atlassian.net/browse/CN-9730"
+
+    def setUp(self):
+        super().setUp()
+        base = self.root / "work" / "home-base"
+        for name, channel, ts in (
+            ("a", "C0BTN8L6G7P", "1764590000.000001"),
+            ("b", "D0CCG463AJD", "1764300000.000002"),
+            ("c", "C0BTN8L6G7P", "1764400000.000003"),
+        ):
+            (base / name).mkdir(parents=True)
+            # updated_at is recent for all three: bundle bookkeeping bumps it without a turn.
+            (base / name / "state.json").write_text(json.dumps(
+                {"channel": channel, "thread": ts, "updated_at": self.NOW - 60}))
+        self.audit = self.root / "logs" / "audit.log"
+        self.audit.parent.mkdir()
+        self.audit.write_text(
+            "2026-11-29 22:00:00 | INTERACTION | USER:U1 | CHANNEL:C0BTN8L6G7P | THREAD:1764590000.000001 | MSG_LEN:5\n"
+            "2026-11-26 10:00:00 | PROACTIVE_CHANNEL | CHANNEL:C0BTN8L6G7P | THREAD:1764400000.000003 | MSG_LEN:5\n"
+        )
+        (self.root / "logs" / "audit.log.1").write_text(
+            "2026-11-27 16:32:00 | FALLBACK_INTERACTION | PROVIDER:openai | MODEL:m | EFFORT:e | USER:U1 "
+            "| CHANNEL:D0CCG463AJD | THREAD:1764300000.000002 | SESSION:s | RESP_BLOCKS:1 | DURATION:1.0s\n"
+        )
+
+    def _post(self):
+        return build_post(self.run, "", audit_log=self.audit, now=self.NOW)
+
+    def _sections(self, text):
+        return text.split("*Open, idle*")
+
+    def test_only_items_with_a_recent_turn_stay_working(self):
+        self._write(_draft(working_on=[
+            {"text": "active work", "links": [self.ACTIVE, self.TICKET]},
+            {"text": "stale work", "links": [self.STALE, self.TICKET]},
+            {"text": "bumped only", "links": [self.BUMPED]},
+            {"text": "ticket only", "links": [self.TICKET]},
+        ]))
+        outcome, text = self._post()
+        self.assertEqual(outcome, "posted")
+        working, idle = self._sections(text)
+        self.assertIn("active work", working)
+        for demoted in ("stale work", "bumped only", "ticket only"):
+            self.assertNotIn(demoted, working)
+        self.assertIn("stale work", idle)
+        self.assertIn("(last worked 2026-11-27)", idle, "rotated audit copies count")
+        self.assertIn("bumped only (<" + self.BUMPED + "|thread>) (no recent turn)", idle)
+        self.assertIn("ticket only (<" + self.TICKET + "|CN-9730>) (no thread linked)", idle)
+
+    def test_pruned_thread_is_no_recent_turn(self):
+        self._write(_draft(idle=[{"text": "old work", "links": [self.PRUNED]}]))
+        _, text = self._post()
+        self.assertIn("old work (<" + self.PRUNED + "|thread>) (no recent turn)", text)
+
+    def test_drafted_idle_items_are_kept_and_nothing_is_dropped(self):
+        stale = [{"text": f"stale {i}", "links": [self.STALE]} for i in range(10)]
+        self._write(_draft(working_on=stale, idle=stale))
+        _, text = self._post()
+        working, idle = self._sections(text)
+        self.assertIn("*Working on now*\n• nothing", working)
+        self.assertEqual(idle.count("• stale"), 20)
+
+    def test_threads_json_and_state_json_cannot_claim_activity(self):
+        (self.run / "threads.json").write_text(json.dumps([{"permalink": self.STALE, "active": True}]))
+        self._write(_draft(working_on=[{"text": "stale work", "links": [self.STALE]}]))
+        _, text = self._post()
+        self.assertIn("stale work", self._sections(text)[1])
+
+    def test_bad_thread_state_never_stops_the_post(self):
+        base = self.root / "work" / "home-base"
+        for name, raw in (("x", "null"), ("y", "[]"), ("z", '{"channel": "C1", "thread": "1764000000.000001", "updated_at": 1e300}'),
+                          ("w", '{"channel": "C1", "thread": "1764000000.000002", "updated_at": "nan"}')):
+            (base / name).mkdir()
+            (base / name / "state.json").write_text(raw)
+        self._write(_draft(working_on=[{"text": "active work", "links": [self.ACTIVE]}]))
+        outcome, text = self._post()
+        self.assertEqual(outcome, "posted")
+        self.assertIn("active work", self._sections(text)[0])
 
 
 if __name__ == "__main__":

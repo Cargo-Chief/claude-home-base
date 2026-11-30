@@ -22,6 +22,8 @@ Work from the workspace root ROOT_PLACEHOLDER. Use only read-only commands.
    newest first. Each entry has:
    - `permalink`: the Slack link to the thread;
    - `updated`: when you last worked in it;
+   - `last_turn`: when the thread last ran a turn, from the harness audit log, or empty;
+   - `active`: true when that turn is recent enough to count as work in progress;
    - `bundle`: the ticket worktree bound to it, if any;
    - `task_status`: its `TASK.md` status line;
    - `transcript_dir`: where that thread's Claude transcripts are.
@@ -36,13 +38,14 @@ Write exactly one file, `RUN_DIR_PLACEHOLDER/draft.json`, and nothing else:
 
 ```json
 {
-  "schema": "daily-status/v1",
+  "schema": "daily-status/v2",
   "date": "DATE_PLACEHOLDER",
   "covers": "COVERS_PLACEHOLDER",
   "sections": {
     "yesterday": [],
     "finished": [],
     "working_on": [],
+    "idle": [],
     "blocked": [],
     "waiting_on_operator": []
   }
@@ -60,7 +63,13 @@ Each item is `{"text": "...", "links": ["..."]}`.
 Each section takes at most 10 items:
 - **`yesterday`:** what you worked on in the window, grouped by ticket or PR rather than by thread.
 - **`finished`:** PRs merged, tickets moved to Testing or Done, and deploys completed, in the window.
-- **`working_on`:** what is open now and what you will do next.
+- **`working_on`:** only work you are actually moving: work in a thread whose `active` is true.
+  Put that thread's `permalink` first in `links`. Being open, assigned, In Progress in Jira, or
+  having a bundle or an open PR does not make work active. The harness checks each item's thread
+  link and moves any item without an active thread to `idle`.
+- **`idle`:** open work whose thread is not `active`, or that has no thread, and that is not
+  blocked or waiting on someone: say what it is and what would move it next, with its thread `permalink` first when it
+  has one. The harness appends the date the thread last worked, so do not write a date yourself.
 - **`blocked`:** work that cannot move, and on what. This covers things blocked on tools, other
   systems, or the peer agent.
 - **`waiting_on_operator`:** anything that needs Kirk: an approval, a decision, a merge, an access
