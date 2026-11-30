@@ -575,7 +575,7 @@ def _fetch_thread_context(channel: str, thread_ts: str, current_msg_ts: str) -> 
 
 
 # ---------------------------------------------------------------------------
-# Session store: thread_ts → Claude session_id (file-backed)
+# Session store: thread_ts → Claude session record (file-backed)
 # ---------------------------------------------------------------------------
 
 SESSION_FILE = STATE_DIR / "sessions.json"
@@ -587,23 +587,55 @@ _session_file_lock = threading.Lock()
 
 def _load_sessions() -> dict:
     try:
-        return json.loads(SESSION_FILE.read_text())
+        value = json.loads(SESSION_FILE.read_text())
     except (FileNotFoundError, json.JSONDecodeError):
         return {}
+    return value if isinstance(value, dict) else {}
 
 
-def _save_session(thread_ts: str, session_id: str) -> None:
+def _put_session_record(
+    sessions: dict, thread_ts: str, *, channel: str, user_id: str | None, saved_at: float | None = None, **fields,
+) -> None:
+    """Write a thread's session record into ``sessions`` and trim it; ``user_id=None`` keeps the same room's person."""
+    previous = sessions.get(thread_ts)
+    if user_id is None:
+        same_room = isinstance(previous, dict) and previous.get("channel") == channel
+        user_id = previous.get("user", "") if same_room else ""
+    sessions[thread_ts] = {
+        **fields, "channel": channel, "user": user_id, "saved_at": time.time() if saved_at is None else saved_at,
+    }
+    if len(sessions) > MAX_SESSIONS:
+        for key in sorted(sessions.keys())[:-MAX_SESSIONS]:
+            del sessions[key]
+
+
+def _save_session(
+    thread_ts: str, session_id: str, *, channel: str, user_id: str | None, saved_at: float | None = None,
+) -> None:
+    """Record the thread's Claude session; ``user_id=None`` (a forwarded reply) keeps the recorded person."""
     with _session_file_lock:
         sessions = _load_sessions()
-        sessions[thread_ts] = session_id
-        if len(sessions) > MAX_SESSIONS:
-            for key in sorted(sessions.keys())[:-MAX_SESSIONS]:
-                del sessions[key]
+        _put_session_record(sessions, thread_ts, channel=channel, user_id=user_id, saved_at=saved_at,
+                            session_id=session_id)
         write_private_json(SESSION_FILE, sessions)
 
 
 def _get_session(thread_ts: str) -> str | None:
-    return _load_sessions().get(thread_ts)
+    value = _load_sessions().get(thread_ts)
+    if isinstance(value, str):
+        return value
+    if isinstance(value, dict) and isinstance(value.get("session_id"), str):
+        return value["session_id"]
+    return None
+
+
+def _get_session_record(thread_ts: str) -> dict:
+    """The thread's Claude session record, read under the writers' lock; {} if none, malformed or a bare id."""
+    with _session_file_lock:
+        value = _load_sessions().get(thread_ts)
+    if not isinstance(value, dict) or not isinstance(value.get("session_id"), str):
+        return {}
+    return value
 
 
 def _load_openai_sessions() -> dict:
@@ -618,17 +650,8 @@ def _save_openai_session(thread_ts: str, session_id: str, cwd: Path, *, channel:
     """Record the thread's Codex session; ``user_id=None`` (a forwarded reply) keeps the recorded person."""
     with _session_file_lock:
         sessions = _load_openai_sessions()
-        previous = sessions.get(thread_ts)
-        if user_id is None:
-            same_room = isinstance(previous, dict) and previous.get("channel") == channel
-            user_id = previous.get("user", "") if same_room else ""
-        sessions[thread_ts] = {
-            "session_id": session_id, "cwd": str(cwd.resolve()), "channel": channel, "user": user_id,
-            "saved_at": time.time(),
-        }
-        if len(sessions) > MAX_SESSIONS:
-            for key in sorted(sessions.keys())[:-MAX_SESSIONS]:
-                del sessions[key]
+        _put_session_record(sessions, thread_ts, channel=channel, user_id=user_id,
+                            session_id=session_id, cwd=str(cwd.resolve()))
         write_private_json(OPENAI_SESSION_FILE, sessions)
 
 
@@ -817,6 +840,8 @@ class LiveSession:
     after_turn_noticed: bool = False
     # Set while a review hand-back is queued to wake this thread; such a session is never evicted
     waking: bool = False
+    # Whom the running turn's saves record: its person, or None (a forwarded reply) to keep the recorded one
+    record_person: str | None = None
 
 
 # thread_ts → LiveSession
@@ -1512,7 +1537,7 @@ def _reader_loop(session: LiveSession) -> None:
                 sid = data.get("session_id")
                 if sid:
                     session.session_id = sid
-                    _save_session(session.thread_ts, sid)
+                    _save_session(session.thread_ts, sid, channel=session.channel, user_id=session.record_person)
                     if session.workspace:
                         prepare_thread_workspace(
                             session.workspace.root,
@@ -1548,13 +1573,15 @@ def _reader_loop(session: LiveSession) -> None:
 def _get_or_create_live_session(
     thread_ts: str, channel: str, user_id: str = "", review_policy: RoomPolicy | None = None,
     review_pr: str = "", review_plan: ReviewPlan | None = None, existing_only: bool = False,
-    evict_waiting: bool = False,
+    evict_waiting: bool = False, resume_session: str = "",
 ) -> LiveSession:
     """Get an existing live session or create a new one.
 
     A review (``review_policy`` set) always gets a fresh, unresumed process under that pinned policy.
     ``existing_only`` raises _NoLiveSession instead of spawning. ``evict_waiting`` lets a one-shot turn
-    evict a thread waiting on a peer review as a last resort rather than be refused.
+    evict a thread waiting on a peer review as a last resort rather than be refused. ``resume_session`` (a
+    review notice) spawns only that session, and only while the thread's record still names it, this channel
+    and ``user_id``; otherwise it raises _NoLiveSession.
     """
     fresh = review_policy is not None
     with _live_sessions_lock:
@@ -1587,6 +1614,11 @@ def _get_or_create_live_session(
             return session
         if existing_only:
             raise _NoLiveSession()
+        if resume_session:
+            record = _get_session_record(thread_ts)
+            if (record.get("session_id") != resume_session or record.get("channel") != channel
+                    or record.get("user") != user_id or not user_id):
+                raise _NoLiveSession("record_changed")
 
         # At the work cap, evict the oldest idle work thread. One being woken is never chosen, nor one waiting on a
         # peer's review unless evict_waiting. This thread's own stale entry and exited processes do not count.
@@ -1610,7 +1642,7 @@ def _get_or_create_live_session(
             except Exception as e:
                 logger.warning(f"Could not stop evicted pid={oldest.proc.pid}: {e}")
 
-        saved_session_id = None if fresh else _get_session(thread_ts)
+        saved_session_id = None if fresh else resume_session or _get_session(thread_ts)
         proc, workspace = _spawn_claude_process(
             session_id=saved_session_id,
             user_id=user_id,
@@ -1716,8 +1748,12 @@ def _cleanup_idle_sessions() -> None:
                 close_process_tree(session.proc, session.proc.stdin.close, wait=15)
             except Exception as e:
                 logger.warning(f"Could not stop idle pid={session.proc.pid}: {e}")
-            if session.session_id:
-                _save_session(ts, session.session_id)
+            # Restore only a lost or bare-id record, never fresher and never over a CLI registration (user "").
+            record = _get_session_record(ts)
+            if (session.session_id and _get_session(ts) != session.session_id
+                    and record.get("user", None) != ""):
+                _save_session(ts, session.session_id, channel=session.channel, user_id=session.record_person,
+                              saved_at=record.get("saved_at", 0.0))
             with _live_sessions_lock:
                 _live_sessions.pop(ts, None)
 
@@ -2140,7 +2176,8 @@ def send_dm(
     _auto_upload_files(message, channel_id, thread_ts=effective_thread_ts)
 
     if session_id and effective_thread_ts:
-        _save_session(effective_thread_ts, session_id)
+        # A CLI post records no person, so it can never be woken.
+        _save_session(effective_thread_ts, session_id, channel=channel_id, user_id="")
 
     if forward_to and effective_thread_ts:
         _register_forward_via_server(
@@ -2211,7 +2248,8 @@ def send_to_channel(
     _auto_upload_files(message, channel, thread_ts=effective_thread_ts)
 
     if session_id and effective_thread_ts:
-        _save_session(effective_thread_ts, session_id)
+        # A CLI post records no person, so it can never be woken.
+        _save_session(effective_thread_ts, session_id, channel=channel, user_id="")
 
     audit_logger.info(
         f"PROACTIVE_CHANNEL | CHANNEL:{channel} "
@@ -2838,7 +2876,7 @@ class _SessionsFull(Exception):
 
 
 class _NoLiveSession(Exception):
-    """A review notice found no live session to wake; it never spawns one."""
+    """A review notice found no session it may wake or resume; ``args[0]``, if any, names why for the audit."""
 
 
 class _ReviewBusy(Exception):
@@ -3022,8 +3060,13 @@ def process_message_async(
         use_openai = False
     # A notice turn's sender is the peer bot, but any process it runs runs as the thread's person.
     process_user = review_notice["room_user"] if review_notice else user_id
-    if review_notice and use_openai and _get_openai_session(thread_ts) is None:
+    # The recorded Claude session id a notice may resume as process_user (_claude_notice_user), else "".
+    resume_claude = (review_notice or {}).get("resume_claude") or ""
+    if review_notice and use_openai and (_get_openai_session(thread_ts) is None or resume_claude):
         # A notice only resumes an existing Codex session; it never starts one.
+        if resume_claude:
+            _post_notice_idle(channel, thread_ts, review_notice, "idle_moved_to_codex")
+            return
         slack_client.chat_postMessage(
             channel=channel, thread_ts=thread_ts, text=_notice_idle_text(review_notice),
         )
@@ -3202,6 +3245,9 @@ def process_message_async(
                 if woken is not None:
                     woken.waking = False
                 _clear_eyes(reaction_channel, reaction_msg_ts)
+                if resume_claude:
+                    _post_notice_idle(channel, thread_ts, review_notice, "idle_moved_to_codex")
+                    return
                 try:
                     slack_client.chat_postMessage(
                         channel=channel, thread_ts=thread_ts, text=_notice_idle_text(review_notice),
@@ -3265,7 +3311,11 @@ def process_message_async(
                     # A review is never steered into a running process, and that process is not ours.
                     session = None
                     raise _ReviewBusy()
-                if review_notice and session is None:
+                if resume_claude and session is not None and session.user_id != process_user:
+                    # A process someone else started meanwhile is not the recorded person's session.
+                    session = None
+                    raise _NoLiveSession("other_user")
+                if review_notice and session is None and not resume_claude:
                     # A notice only wakes a live session; a fresh process would run as the peer bot.
                     _clear_eyes(reaction_channel, reaction_msg_ts)
                     slack_client.chat_postMessage(
@@ -3314,14 +3364,17 @@ def process_message_async(
                             _defer_review(review_admission)
                         raise _CodexReviewDone()
                     session = _get_or_create_live_session(
-                        thread_ts, channel, user_id=user_id,
+                        thread_ts, channel, user_id=process_user,
                         review_policy=room_policy if review else None,
                         review_pr=review_admission.pr if review else "",
                         review_plan=review_admission.plan if review else None,
-                        existing_only=bool(review_notice),
+                        existing_only=bool(review_notice) and not resume_claude,
                         # A forwarded reply or a handoff is one-shot: refusing it would lose it.
                         evict_waiting=bool(forward or handoff_from),
+                        resume_session=resume_claude,
                     )
+                    if resume_claude and session.user_id != process_user:
+                        raise _NoLiveSession("other_user")
                     # The cap is charged, and the request audited as accepted, only once its turn starts.
                     if review and not review_admission.start():
                         _clear_eyes(reaction_channel, reaction_msg_ts)
@@ -3371,6 +3424,7 @@ def process_message_async(
                     session.pending_tools.clear()
                     session._turn_done.clear()
                     session.turn_senders = {user_id}
+                    session.record_person = None if forward else process_user
                     session.limit_notices.clear()
                     session.waking = False
                     with _live_sessions_lock:
@@ -3484,6 +3538,9 @@ def process_message_async(
                         try: slack_client.reactions_remove(channel=reaction_channel, name="eyes", timestamp=reaction_msg_ts)
                         except Exception: pass
                         logger.error(f"Claude process died without responding in thread {thread_ts}")
+                        if resume_claude:
+                            _post_notice_idle(channel, thread_ts, review_notice, "idle_resume_died")
+                            return
                         slack_client.chat_postMessage(
                             channel=channel, thread_ts=thread_ts,
                             text="Sorry, I lost my train of thought. Could you try sending that again?",
@@ -3514,13 +3571,20 @@ def process_message_async(
         except _SessionsFull:
             _clear_eyes(reaction_channel, reaction_msg_ts)
             logger.info(f"Refused new session for thread {thread_ts}: every work session is busy or waiting")
+            if resume_claude:
+                _post_notice_idle(channel, thread_ts, review_notice, "idle_full")
+                return
             try:
                 slack_client.chat_postMessage(channel=channel, thread_ts=thread_ts, text=SESSIONS_FULL_REPLY)
             except Exception as exc:
                 logger.warning(f"Could not post the busy reply in {thread_ts}: {type(exc).__name__}")
             return
-        except _NoLiveSession:
+        except _NoLiveSession as missing:
             _clear_eyes(reaction_channel, reaction_msg_ts)
+            if resume_claude:
+                reason = missing.args[0] if missing.args else "no_session"
+                _post_notice_idle(channel, thread_ts, review_notice, f"idle_{reason}")
+                return
             try:
                 slack_client.chat_postMessage(
                     channel=channel, thread_ts=thread_ts, text=_notice_idle_text(review_notice),
@@ -3534,6 +3598,10 @@ def process_message_async(
             logger.error(f"Error processing message in thread {thread_ts}: {e}")
             if review and not review_admission.started:
                 review_admission.refuse("refused_error", ERROR_REPLY)
+                return
+            if resume_claude and not all_texts:
+                # Nothing reached the thread, so it gets the note it would have had.
+                _post_notice_idle(channel, thread_ts, review_notice, "idle_resume_failed")
                 return
             slack_client.chat_postMessage(
                 channel=channel, thread_ts=thread_ts,
@@ -4222,6 +4290,16 @@ def _notice_idle_text(review_notice: dict) -> str:
     return REVIEW_NOTICE_IDLE.format(pr=review_notice["pr"])
 
 
+def _post_notice_idle(channel: str, thread: str, review_notice: dict, outcome: str) -> None:
+    """Audit why a notice could not resume the thread, and leave it the idle note."""
+    audit_logger.info("REVIEW_NOTICE | CHANNEL:%s | THREAD:%s | PR:%s | OUTCOME:%s",
+                      channel, thread, review_notice["pr"], outcome)
+    try:
+        slack_client.chat_postMessage(channel=channel, thread_ts=thread, text=_notice_idle_text(review_notice))
+    except Exception as exc:
+        logger.warning(f"Could not post the review notice note in {thread}: {type(exc).__name__}")
+
+
 def _live_session_for(thread: str, channel: str) -> "LiveSession | None":
     """The thread's own idle-or-working Claude session in that channel, if it can take a turn."""
     with _live_sessions_lock:
@@ -4242,26 +4320,43 @@ def _codex_resumes_as(thread: str, channel: str, user: str, session_id: str | No
                 and record.get("channel") == channel and record.get("user") == user)
 
 
-def _codex_notice_user(thread: str, channel: str, requested_at: float) -> str:
-    """The person a notice may resume the thread's Codex fallback session as, or "" if it may not.
+def _notice_record_user(record: dict, channel: str, requested_at: float, requester: str) -> str:
+    """The person a session record lets a notice resume as, or "".
 
-    The person comes from the harness's own record of the thread's last Codex turn, which must
-    have ended after the review was requested, so the requesting turn cannot name another thread.
+    The record must name this channel and the person who requested the review, still allowed, and
+    its last turn must have ended after the request, so the requesting turn cannot name another thread.
     """
-    record = _get_openai_session_record(thread)
-    if not record:
-        return ""
-    if not use_openai_provider(_get_provider_override(thread), limit_paused=_limit_paused(),
-                               has_openai_session=True):
-        return ""
     user, saved_at = record.get("user"), record.get("saved_at")
-    if (not isinstance(user, str) or not user or record.get("channel") != channel
+    if (not isinstance(user, str) or not user or user != requester or record.get("channel") != channel
             or not isinstance(saved_at, (int, float)) or saved_at < requested_at):
         return ""
     try:
         return user if AuthorityPolicy.from_env().allows(user) else ""
     except SafetyError:
         return ""
+
+
+def _codex_notice_user(thread: str, channel: str, requested_at: float, requester: str) -> str:
+    """The person a notice may resume the thread's Codex fallback session as, or "" if it may not."""
+    record = _get_openai_session_record(thread)
+    if not record:
+        return ""
+    if not use_openai_provider(_get_provider_override(thread), limit_paused=_limit_paused(),
+                               has_openai_session=True):
+        return ""
+    return _notice_record_user(record, channel, requested_at, requester)
+
+
+def _claude_notice_user(thread: str, channel: str, requested_at: float, requester: str) -> tuple[str, str]:
+    """The person and recorded Claude session id a notice may resume the thread as, or ("", "")."""
+    record = _get_session_record(thread)
+    if not record:
+        return "", ""
+    if use_openai_provider(_get_provider_override(thread), limit_paused=_limit_paused(),
+                           has_openai_session=_get_openai_session(thread) is not None):
+        return "", ""
+    user = _notice_record_user(record, channel, requested_at, requester)
+    return (user, record["session_id"]) if user else ("", "")
 
 
 def _notice_room(channel: str) -> bool:
@@ -4272,11 +4367,12 @@ def _notice_room(channel: str) -> bool:
 
 
 def _start_review_notice(entry: dict, event: dict) -> None:
-    """Wake the thread that asked for a review, only while its own session is live.
+    """Wake the thread that asked for a review: its live session, else its recorded Codex or Claude session.
 
-    The recorded origin comes from the agent's environment, so a turn starts only in a thread with
-    a live session in that channel; otherwise a configured work room gets a note and nothing else.
-    A failure before the thread hears anything puts the record back.
+    The recorded origin comes from the agent's environment, so a turn starts only in a thread with a
+    live session in that channel, or a session the harness recorded there for an allowed person after
+    the request; otherwise a configured work room gets a note and nothing else. A failure before the
+    thread hears anything puts the record back.
     """
     channel, thread, pr = entry["channel"], entry["thread"], entry["pr"]
     refused = entry.get("refused") or ""
@@ -4292,22 +4388,27 @@ def _start_review_notice(entry: dict, event: dict) -> None:
             # No hand-back follows a refusal, so a restored record would only pin the thread.
             return
         try:
-            _review_notices.add(request_ts, pr=pr, channel=channel, thread=thread, at=entry.get("at"))
+            _review_notices.add(request_ts, pr=pr, channel=channel, thread=thread, at=entry.get("at"),
+                                user=entry.get("user") or "")
         except Exception:
             pass
 
     session = None
     codex_user = ""
+    claude_user, claude_session = "", ""
     try:
         session = _live_session_for(thread, channel)
         if session is not None:
             # Its notice record is gone now, so mark it unevictable until its turn runs.
             session.waking = True
         elif _notice_room(channel):
-            requested_at = entry.get("at")
-            if isinstance(requested_at, (int, float)):
-                codex_user = _codex_notice_user(thread, channel, requested_at)
-        if session is None and not codex_user:
+            # A notice filed without its requester's person never resumes a recorded session.
+            requested_at, requester = entry.get("at"), entry.get("user")
+            if isinstance(requested_at, (int, float)) and isinstance(requester, str) and requester:
+                codex_user = _codex_notice_user(thread, channel, requested_at, requester)
+                if not codex_user:
+                    claude_user, claude_session = _claude_notice_user(thread, channel, requested_at, requester)
+        if session is None and not codex_user and not claude_user:
             if _notice_room(channel):
                 slack_client.chat_postMessage(channel=channel, thread_ts=thread, text=_notice_idle_text(review_notice))
             audit("idle")
@@ -4320,7 +4421,7 @@ def _start_review_notice(entry: dict, event: dict) -> None:
             session.waking = False
         restore(f"failed_{type(exc).__name__}")
         return
-    audit("woken_codex" if codex_user else "woken")
+    audit("woken_codex" if codex_user else "woken_resumed" if claude_user else "woken")
     notice = {
         "type": "review_notice",
         "user": event.get("user", ""),
@@ -4331,7 +4432,10 @@ def _start_review_notice(entry: dict, event: dict) -> None:
         "text": (REVIEW_REFUSED_MESSAGE.format(pr=pr, reason=refused) if refused
                  else REVIEW_NOTICE_MESSAGE.format(pr=pr)),
     }
-    room_user = codex_user or session.user_id
+    room_user = codex_user or claude_user or session.user_id
+    if claude_user:
+        # The one case a notice may spawn a Claude process: resuming exactly this recorded session as its person.
+        review_notice["resume_claude"] = claude_session
     try:
         process_message_async(notice, review_notice={**review_notice, "room_user": room_user})
     finally:

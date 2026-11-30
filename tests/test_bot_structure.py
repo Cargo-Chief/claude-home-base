@@ -350,7 +350,7 @@ class BotTurnStructureTest(unittest.TestCase):
         self.assertIn("if user_id not in peer_ids:", process[notice:notice + 300])
         self.assertIn("review_notice=review_notice['pr'] if review_notice else None", process)
         self.assertEqual(2, process.count("from_handoff=bool(handoff_from or review_notice)"))
-        self.assertLess(process.index("if review_notice and use_openai and (_get_openai_session(thread_ts) is None):"),
+        self.assertLess(process.index("if review_notice and use_openai and (_get_openai_session(thread_ts) is None or resume_claude):"),
                         process.index("_run_openai_fallback("))
         self.assertIn("process_user = review_notice['room_user'] if review_notice else user_id", process)
         # Both notice runs of Codex are resume-only, as the thread's person.
@@ -359,24 +359,34 @@ class BotTurnStructureTest(unittest.TestCase):
         self.assertIn("elif fallback_requested and review_notice:", process)
         self.assertLess(process.index("elif fallback_requested and review_notice:"),
                         process.index("elif fallback_requested:"))
+        # Both Codex runs keep the recorded person on a forwarded reply; a Claude turn decides per turn.
         self.assertEqual(2, process.count("record_user=not forward"))
+        self.assertIn("session.record_person = None if forward else process_user", process)
         fallback = ast.unparse(self._function("_run_openai_fallback"))
         self.assertLess(fallback.index("raise _NoLiveSession()"), fallback.index("build_codex_command("))
         self.assertIn("if resume_only and (not _codex_resumes_as(thread_ts, channel, user_id, session_id)):", fallback)
         self.assertLess(fallback.index("session_id = saved_session_id if saved_cwd == cwd.resolve() else None"),
                         fallback.index("if resume_only"))
         self.assertIn("user_id=user_id if record_user else None", fallback)
-        self.assertIn("existing_only=bool(review_notice)", process)
+        # A notice spawns a Claude process only to resume the recorded session, as its recorded person.
+        self.assertIn("existing_only=bool(review_notice) and (not resume_claude)", process)
+        self.assertEqual(1, process.count("existing_only="))
+        self.assertIn("resume_claude = (review_notice or {}).get('resume_claude') or ''", process)
+        self.assertIn("resume_session=resume_claude)", process)
+        self.assertIn("thread_ts, channel, user_id=process_user,", process)
+        self.assertIn("if resume_claude and session.user_id != process_user:\n                        raise _NoLiveSession('other_user')", process)
         self.assertIn("except _NoLiveSession:", process)
         factory = ast.unparse(self._function("_get_or_create_live_session"))
         self.assertLess(factory.index("raise _NoLiveSession()"), factory.index("_spawn_claude_process("))
         start = ast.unparse(self._function("_start_review_notice"))
         self.assertLess(start.index("session = _live_session_for(thread, channel)"), start.index("chat_postMessage("))
         self.assertIn("restore(f'failed_{type(exc).__name__}')", start)
-        self.assertIn("room_user = codex_user or session.user_id", start)
+        self.assertIn("room_user = codex_user or claude_user or session.user_id", start)
+        self.assertLess(start.index("codex_user = _codex_notice_user(thread, channel, requested_at, requester)"),
+                        start.index("claude_user, claude_session = _claude_notice_user(thread, channel, requested_at, requester)"))
         self.assertIn("review_notice={**review_notice, 'room_user': room_user}", start)
         self.assertLess(start.index("session = _live_session_for(thread, channel)"),
-                        start.index("codex_user = _codex_notice_user(thread, channel, requested_at)"))
+                        start.index("codex_user = _codex_notice_user(thread, channel, requested_at, requester)"))
         self.assertIn("review_notice = {'pr': pr, 'refused': refused}", start)
 
     def test_escalation_and_forwarding_refuse_review_only_rooms_server_side(self):

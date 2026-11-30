@@ -100,25 +100,48 @@ takes only the URL, checks that the PR is open and authored by this agent's own 
 A review turn cannot run it, and the sender stops at the same per-PR budget the peer enforces (twice `max_reviews_per_pr` per 24 hours). Each call, including a failed Slack post, writes a `REVIEW_REQUEST_SENT` audit line.
 
 When the review ends, the asking thread is woken. The sender records the request message against
-the thread that ran it (`review-notices.json` in the state directory, file-locked, kept 7 days; an
+the thread that ran it and that turn's person (`review-notices.json` in the state directory, file-locked, kept 7 days; an
 unreadable record raises rather than being reset). After a review turn that a peer bot requested
 and that started, the reviewer's harness posts, once its claims are released, exactly
 `<@requester> my review turn on <URL> has ended. Any verdict is on the PR; if there is none, the
 review stopped early.` in the request's thread. The requester's intake treats only that exact text
 from the peer bot as a hand-back, never as a request; a matched one is taken once (audited
-`review_ended`, else `review_ended_unmatched`). The thread is woken only in two cases, so a forged
+`review_ended`, else `review_ended_unmatched`). The thread is woken only in three cases, so a forged
 origin cannot start a turn elsewhere:
 
-- its own Claude session is live in that channel; or
-- it is on the Codex fallback, and the harness's record of its Codex session names that channel, a
-  person who is still authorized, and a Codex turn that ended after the request was sent. The
-  harness, not the requesting turn, writes that record after every Codex turn; a forwarded reply
-  keeps the person already recorded.
+- its own Claude session is live in that channel;
+- it is on the Codex fallback, and the harness's record of its Codex session names that channel and
+  the person who requested the review, that person is still authorized, and the record's last Codex
+  turn ended after the request was sent; or
+- it is on Claude with no live session, and the harness's record of its Claude session meets the
+  same conditions.
+
+The harness, not the requesting turn, writes those records after every turn. A forwarded reply
+keeps the person already recorded. These records name no one, so they never wake:
+
+- a CLI post that names a session (`--send`, `--send-result`);
+- an older record that holds only a session id.
+
+A request filed before the requester was recorded never resumes a recorded session.
 
 Home-base posts a note there and runs a turn whose sender is the peer bot with `review_notice`
 authority (no operator or approver authority, no reply routes, no handoff; steered into a running
 turn it counts as a second sender, so that turn cannot hand off either). Any process the turn runs,
-runs as the thread's person, never as the peer bot. A notice never spawns a Claude process and never
+runs as the thread's person, never as the peer bot. A notice spawns a Claude process only to resume
+the recorded Claude session as its recorded person (audited `woken_resumed`). Just before the spawn,
+the harness checks that the record still names that same session, channel and person, so the notice
+never resumes a substituted session or starts a fresh one. It never evicts a thread that is waiting
+or being woken. When the resume cannot run, the thread gets the "tell me to continue" note and a
+`REVIEW_NOTICE` line with one of these outcomes:
+
+- `idle_record_changed`: the record changed after the hand-back;
+- `idle_other_user`: another person's process holds the thread;
+- `idle_moved_to_codex`: the thread moved to Codex;
+- `idle_full`: every session slot is taken;
+- `idle_resume_failed`: the resume failed before anything was posted;
+- `idle_resume_died`: the resumed process exited without a word.
+
+It never
 starts a Codex session: on Codex it runs only if the recorded session resumes in the thread's current
 directory as that same person, checked again when it runs (`resume_only`). That also holds when a
 Claude notice turn hits a credit limit mid-turn and replays on Codex. In every other case, and for a

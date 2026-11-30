@@ -699,23 +699,24 @@ class HandlerTest(unittest.TestCase):
     def test_a_failed_wake_restores_the_record(self):
         self.wire_notices()
         requested_at = time.time() - 60
-        self.notices.add("7.1", pr=PR, channel="CWORK", thread="5.1", at=requested_at)
+        self.notices.add("7.1", pr=PR, channel="CWORK", thread="5.1", at=requested_at, user="UKIRK")
 
         def broken(*args):
             raise RuntimeError("can't start new thread")
 
         self.handler.spawn = broken
         self.mention(user="UNED", bot_id="BNED", thread_ts="7.1", text=review_ended_text("ULISA", PR))
-        # The restored record keeps its request time, which the Codex wake compares against.
-        self.assertEqual(requested_at, self.notices.take("7.1", PR)["at"])
+        # The restored record keeps its request time and requester, which a resume compares against.
+        restored = self.notices.take("7.1", PR)
+        self.assertEqual((requested_at, "UKIRK"), (restored["at"], restored["user"]))
 
     def test_a_peer_refusal_in_a_recorded_thread_notifies_the_asking_thread_once(self):
         self.wire_notices()
-        self.notices.add("7.1", pr=PR, channel="CWORK", thread="5.1")
+        self.notices.add("7.1", pr=PR, channel="CWORK", thread="5.1", user="UKIRK")
         notified = []
         self.handler.start_notice = lambda entry, event: notified.append(entry)
         self.mention(user="UNED", bot_id="BNED", thread_ts="7.1", text=f"<@ULISA> {PR_BUSY_REPLY}")
-        self.assertEqual([{"pr": PR, "channel": "CWORK", "thread": "5.1", "refused": PR_BUSY_REPLY}],
+        self.assertEqual([{"pr": PR, "channel": "CWORK", "thread": "5.1", "user": "UKIRK", "refused": PR_BUSY_REPLY}],
                          [{k: v for k, v in entry.items() if k != "at"} for entry in notified])
         self.assertIsNone(self.notices.take("7.1"), "the thread is no longer waiting")
         self.assertEqual(([], []), (self.turns, self.posts))
@@ -932,7 +933,8 @@ class PeerRequestTest(unittest.TestCase):
                 PR, config=self.config, env=env, lookup=self.lookup,
                 post=lambda channel, message: "9.1", audit=self.audits.append, notices=store,
             )
-            self.assertEqual("5.1", store.take("9.1", PR)["thread"])
+            entry = store.take("9.1", PR)
+            self.assertEqual(("5.1", "UKIRK"), (entry["thread"], entry["user"]))
 
     def test_a_failed_charge_after_posting_says_it_was_posted(self):
         class BrokenCaps:

@@ -55,6 +55,7 @@ FUNCTIONS = (
     "process_message_async", "_spawn_claude_process", "_get_or_create_live_session", "_clear_eyes",
     "_review_still_runnable", "_notice_idle_text", "_start_review_notice", "_codex_notice_user", "_codex_resumes_as",
     "_save_openai_session", "_load_openai_sessions", "_get_openai_session_record", "_take_thread_turn",
+    "_claude_notice_user", "_notice_record_user", "_post_notice_idle", "_put_session_record",
 )
 CLASSES = ("_ReviewBusy", "_NoLiveSession", "_CodexReviewDone", "_SessionsFull", "_RerouteAfterTurn")
 PR = "https://github.com/Cargo-Chief/c4/pull/123"
@@ -109,6 +110,7 @@ def load(**overrides):
         "_limit_paused": lambda: False,
         "_get_openai_session": lambda thread: None,
         "_get_session": lambda thread: "saved-session",
+        "_get_session_record": lambda thread: {},
         "_review_turn_running": lambda thread: False,
         "use_openai_provider": lambda *args, **kwargs: False,
         "_review_provider": lambda thread: "claude",
@@ -273,7 +275,7 @@ class ProcessReviewTest(unittest.TestCase):
         self.session = FakeSession()
 
         def create(thread_ts, channel, user_id="", review_policy=None, review_pr="", review_plan=None,
-                   existing_only=False, evict_waiting=False):
+                   existing_only=False, evict_waiting=False, resume_session=""):
             self.created_plans.append(review_plan)
             self.created.append(review_policy)
             self.created_prs.append(review_pr)
@@ -632,6 +634,43 @@ class EvictionTest(unittest.TestCase):
             self.create()
         self.assertEqual([], self.closed)
 
+    def test_a_notice_resume_spawns_exactly_the_validated_session(self):
+        spawned = []
+        self.ns["_live_sessions"].clear()
+        self.ns["_spawn_claude_process"] = lambda **kwargs: spawned.append(kwargs) or (mock.MagicMock(), mock.MagicMock())
+        self.ns["_get_session"] = lambda thread: "other-id"
+        self.ns["_get_session_record"] = lambda thread: {
+            "session_id": "claude-1", "channel": "D1", "user": "UKIRK", "saved_at": 100.0}
+        self.create(resume_session="claude-1")
+        self.assertEqual(["claude-1"], [kwargs["session_id"] for kwargs in spawned])
+
+    def test_a_notice_resume_refuses_a_record_that_changed(self):
+        # Another person's session, a CLI registration, a bare id, another room, a removed record.
+        changed = (
+            {"session_id": "claude-2", "channel": "D1", "user": "UOTHER", "saved_at": 100.0},
+            {"session_id": "claude-1", "channel": "D1", "user": "UOTHER", "saved_at": 100.0},
+            {"session_id": "claude-9", "channel": "D1", "user": "", "saved_at": 100.0},
+            {"session_id": "claude-1", "channel": "D2", "user": "UKIRK", "saved_at": 100.0},
+            {},
+        )
+        spawned = []
+        self.ns["_live_sessions"].clear()
+        self.ns["_spawn_claude_process"] = lambda **kwargs: spawned.append(kwargs) or (mock.MagicMock(), mock.MagicMock())
+        for record in changed:
+            with self.subTest(record=record):
+                self.ns["_get_session_record"] = lambda thread, record=record: record
+                with self.assertRaises(self.ns["_NoLiveSession"]) as caught:
+                    self.create(resume_session="claude-1")
+                self.assertEqual(("record_changed",), caught.exception.args)
+        self.assertEqual([], spawned, "a notice never spawns an unresumed or substituted process")
+
+    def test_a_notice_resume_spares_waiting_and_waking_threads(self):
+        self.waiting = {"old"}
+        self.ns["_live_sessions"]["new"].waking = True
+        with self.assertRaises(self.ns["_SessionsFull"]):
+            self.create(existing_only=False, evict_waiting=False)
+        self.assertEqual([], self.closed)
+
     def test_a_one_shot_turn_takes_the_oldest_waiter_but_never_a_waking_one(self):
         self.waiting = {"old", "new"}
         self.ns["_live_sessions"]["old"].waking = True
@@ -650,7 +689,7 @@ class NoticeIdleTextTest(unittest.TestCase):
 
 
 class StartReviewNoticeTest(unittest.TestCase):
-    ENTRY = {"pr": "P", "channel": "D1", "thread": "5.1", "at": 1.0}
+    ENTRY = {"pr": "P", "channel": "D1", "thread": "5.1", "at": 1.0, "user": "UKIRK"}
 
     def setUp(self):
         self.slack = mock.MagicMock()
@@ -667,7 +706,13 @@ class StartReviewNoticeTest(unittest.TestCase):
         # Compiled from bot.py by load(), so replaced afterwards.
         self.ns["process_message_async"] = lambda event, **kwargs: self.turns.append((event["text"], kwargs))
         self.codex_user = ""
-        self.ns["_codex_notice_user"] = lambda thread, channel, requested_at: self.codex_user
+        self.lookups = []
+        self.ns["_codex_notice_user"] = lambda thread, channel, requested_at, requester: (
+            self.lookups.append(("codex", requester)) or self.codex_user)
+        self.claude_user = ""
+        self.ns["_claude_notice_user"] = lambda thread, channel, requested_at, requester: (
+            self.lookups.append(("claude", requester))
+            or ((self.claude_user, "claude-1") if self.claude_user else ("", "")))
 
     def start(self, **extra):
         self.ns["_start_review_notice"]({**self.ENTRY, **extra}, {"user": "UPEER", "thread_ts": "7.1"})
@@ -677,6 +722,7 @@ class StartReviewNoticeTest(unittest.TestCase):
         self.start()
         self.assertEqual(1, self.notices.add.call_count)
         self.assertEqual(1.0, self.notices.add.call_args.kwargs["at"])
+        self.assertEqual("UKIRK", self.notices.add.call_args.kwargs["user"])
         self.notices.add.reset_mock()
         self.start(refused="busy")
         self.notices.add.assert_not_called()
@@ -704,6 +750,424 @@ class StartReviewNoticeTest(unittest.TestCase):
                          self.slack.chat_postMessage.call_args.kwargs["text"])
         self.assertIn("OUTCOME:woken_codex", logs.output[-1])
 
+    def test_a_quiet_claude_thread_is_resumed_as_its_recorded_person(self):
+        self.claude_user = "UKIRK"
+        with self.assertLogs("test-review-turn-audit", level="INFO") as logs:
+            self.start()
+        self.assertEqual("read P", self.turns[0][0])
+        self.assertEqual({"pr": "P", "refused": "", "room_user": "UKIRK", "resume_claude": "claude-1"},
+                         self.turns[0][1]["review_notice"])
+        self.assertEqual([("codex", "UKIRK"), ("claude", "UKIRK")], self.lookups)
+        self.assertEqual("The peer review of P has ended; picking it up.",
+                         self.slack.chat_postMessage.call_args.kwargs["text"])
+        self.assertIn("OUTCOME:woken_resumed", logs.output[-1])
+
+    def test_a_live_session_or_a_codex_record_comes_before_a_claude_resume(self):
+        self.claude_user = "UKIRK"
+        self.live = mock.MagicMock(user_id="UKIRK", waking=False)
+        self.start()
+        self.assertNotIn("resume_claude", self.turns[-1][1]["review_notice"])
+        self.live, self.codex_user = None, "UKIRK"
+        self.start()
+        self.assertNotIn("resume_claude", self.turns[-1][1]["review_notice"])
+
+    def test_a_notice_filed_without_its_requester_never_resumes(self):
+        self.codex_user = self.claude_user = "UKIRK"
+        for entry in ({"user": ""}, {"user": None}):
+            with self.subTest(entry=entry):
+                self.start(**entry)
+        self.ns["_start_review_notice"]({k: v for k, v in self.ENTRY.items() if k != "user"},
+                                        {"user": "UPEER", "thread_ts": "7.1"})
+        self.assertEqual(([], []), (self.turns, self.lookups))
+        self.assertEqual(["ended P"] * 3, [call.kwargs["text"] for call in self.slack.chat_postMessage.call_args_list])
+
+    def test_a_claude_resume_is_only_considered_in_a_work_room(self):
+        self.claude_user = "UKIRK"
+        self.ns["_notice_room"] = lambda channel: False
+        self.start()
+        self.assertEqual([], self.turns)
+        self.slack.chat_postMessage.assert_not_called()
+
+
+class ClaudeNoticeUserTest(unittest.TestCase):
+    """Who, and which recorded session, a notice may resume a quiet Claude thread as."""
+
+    def setUp(self):
+        self.record = {"session_id": "claude-1", "channel": "D1", "user": "UKIRK", "saved_at": 100.0}
+        self.on_openai = False
+        self.ns = load(use_openai_provider=lambda *args, **kwargs: self.on_openai)
+        self.ns["_get_session_record"] = lambda thread: self.record
+
+    def resume(self, channel="D1", requested_at=90.0, requester="UKIRK"):
+        with mock.patch.dict(os.environ, ENV, clear=True):
+            return self.ns["_claude_notice_user"]("5.1", channel, requested_at, requester)
+
+    def test_the_recorded_requester_in_the_same_channel_with_that_session(self):
+        self.assertEqual(("UKIRK", "claude-1"), self.resume())
+
+    def test_nothing_for_another_channel(self):
+        self.assertEqual(("", ""), self.resume(channel="D2"))
+
+    def test_nothing_when_the_session_has_not_run_since_the_request(self):
+        self.assertEqual(("", ""), self.resume(requested_at=101.0))
+
+    def test_nothing_when_the_record_names_someone_other_than_the_requester(self):
+        self.assertEqual(("", ""), self.resume(requester="UOTHER"))
+        self.assertEqual(("", ""), self.resume(requester=""))
+
+    def test_nothing_for_an_unauthorized_person_even_as_the_requester(self):
+        self.record = {**self.record, "user": "USTRANGER"}
+        self.assertEqual(("", ""), self.resume(requester="USTRANGER"))
+
+    def test_nothing_for_an_unrecorded_person_or_a_malformed_record(self):
+        for change in ({"user": ""}, {"user": None}, {"saved_at": None}, {"channel": ""}):
+            with self.subTest(change=change):
+                self.record = {"session_id": "claude-1", "channel": "D1", "user": "UKIRK", "saved_at": 100.0,
+                               **change}
+                self.assertEqual(("", ""), self.resume())
+
+    def test_nothing_when_authority_is_unconfigured(self):
+        with mock.patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(("", ""), self.ns["_claude_notice_user"]("5.1", "D1", 90.0, "UKIRK"))
+
+    def test_nothing_for_an_old_record_or_none(self):
+        # An old bare-id record reads as {} (ClaudeSessionRecordTest), which names no one.
+        self.record = {}
+        self.assertEqual(("", ""), self.resume())
+
+    def test_nothing_when_the_thread_is_on_codex(self):
+        self.on_openai = True
+        self.assertEqual(("", ""), self.resume())
+
+
+def _session_store(path):
+    """The real Claude session store functions from bot.py, bound to ``path``."""
+    names = ("_load_sessions", "_put_session_record", "_save_session", "_get_session", "_get_session_record")
+    tree = ast.parse(BOT.read_text(encoding="utf-8"))
+    nodes = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in names]
+    namespace = {
+        "json": json, "time": time, "SESSION_FILE": path, "_session_file_lock": threading.Lock(),
+        "MAX_SESSIONS": 200, "write_private_json": lambda target, value: target.write_text(json.dumps(value)),
+    }
+    exec(compile(ast.Module(body=nodes, type_ignores=[]), str(BOT), "exec"), namespace)
+    return namespace
+
+
+class ClaudeSessionRecordTest(unittest.TestCase):
+    """The harness records the thread's channel and person on each Claude turn; old bare ids still resume."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.file = Path(self.temp.name) / "sessions.json"
+        self.store = _session_store(self.file)
+
+    def save(self, user, channel="D1", session_id="claude-1"):
+        self.store["_save_session"]("5.1", session_id, channel=channel, user_id=user)
+
+    def test_a_turn_records_its_channel_person_and_time(self):
+        before = time.time()
+        self.save("UKIRK")
+        record = self.store["_get_session_record"]("5.1")
+        self.assertEqual(("claude-1", "D1", "UKIRK"), (record["session_id"], record["channel"], record["user"]))
+        self.assertGreaterEqual(record["saved_at"], before)
+        self.assertEqual("claude-1", self.store["_get_session"]("5.1"))
+
+    def test_a_forwarded_reply_keeps_the_recorded_person(self):
+        self.save("UKIRK")
+        self.save(None, session_id="claude-2")
+        record = self.store["_get_session_record"]("5.1")
+        self.assertEqual(("claude-2", "UKIRK"), (record["session_id"], record["user"]))
+
+    def test_a_forwarded_reply_into_another_room_or_over_an_old_record_records_no_one(self):
+        self.save("UKIRK")
+        self.save(None, channel="D2")
+        self.assertEqual("", self.store["_get_session_record"]("5.1")["user"])
+        self.file.write_text('{"5.1": "legacy-id"}')
+        self.save(None)
+        self.assertEqual("", self.store["_get_session_record"]("5.1")["user"])
+
+    def test_an_old_bare_id_still_resumes_but_names_no_one(self):
+        self.file.write_text('{"5.1": "legacy-id"}')
+        self.assertEqual("legacy-id", self.store["_get_session"]("5.1"))
+        self.assertEqual({}, self.store["_get_session_record"]("5.1"))
+
+    def test_a_malformed_file_reads_as_empty(self):
+        self.file.write_text("[1, 2]")
+        self.assertIsNone(self.store["_get_session"]("5.1"))
+        self.assertEqual({}, self.store["_get_session_record"]("5.1"))
+
+    def test_a_normal_message_resumes_an_old_or_new_record(self):
+        spawned = []
+        ns = load(
+            needs_eviction=lambda *args, **kwargs: False,
+            LiveSession=lambda **kwargs: mock.MagicMock(**kwargs),
+            _reader_loop=lambda session: None,
+        )
+        ns["_spawn_claude_process"] = lambda **kwargs: spawned.append(kwargs) or (mock.MagicMock(), mock.MagicMock())
+        ns["_get_session"] = self.store["_get_session"]
+        self.file.write_text('{"5.1": "legacy-id"}')
+        ns["_get_or_create_live_session"]("5.1", "D1", user_id="UKIRK")
+        ns["_live_sessions"].clear()
+        self.save("UKIRK")
+        ns["_get_or_create_live_session"]("5.1", "D1", user_id="UKIRK")
+        self.assertEqual(["legacy-id", "claude-1"], [kwargs["session_id"] for kwargs in spawned])
+
+
+class ClaudeNoticeResumeTest(unittest.TestCase):
+    """A notice for a quiet Claude thread resumes its recorded session as the thread's person, or leaves the note."""
+
+    def setUp(self):
+        self.room = Room(review_only=False)
+        self.addCleanup(self.room.close)
+        self.posts = []
+        self.sent = []
+        self.created = []
+        self.slack = mock.MagicMock()
+        self.slack.chat_postMessage.side_effect = lambda **kwargs: self.posts.append(kwargs["text"])
+        self.session = FakeSession()
+        self.session.user_id = "UKIRK"
+        self.openai = False
+
+        def create(thread_ts, channel, **kwargs):
+            self.created.append(kwargs)
+            return self.session
+
+        self.ns = load(
+            resolve_room_policy=lambda config, channel, user: self.room.policy,
+            peer_review_config=lambda config: mock.MagicMock(peer_bot_user_ids=frozenset({"UPEER"})),
+            _send_to_claude=lambda session, text: self.sent.append(text),
+            wait_for_turn_completion=lambda *args, **kwargs: True,
+            _take_handoff=lambda *args, **kwargs: None,
+            _thread_uses_openai=lambda thread: self.openai,
+            _get_openai_session=lambda thread: "codex-1" if self.openai else None,
+            slack_client=self.slack,
+            REVIEW_NOTICE_IDLE="ended {pr}",
+            SESSIONS_FULL_REPLY="busy",
+        )
+        self.ns["_get_or_create_live_session"] = create
+
+    def notice(self, resume=True):
+        event = {"type": "review_notice", "user": "UPEER", "channel": "D1", "channel_type": "im",
+                 "thread_ts": "5.1", "ts": "9.9", "text": f"read {PR}"}
+        review_notice = {"pr": PR, "refused": "", "room_user": "UKIRK"}
+        if resume:
+            review_notice["resume_claude"] = "claude-1"
+        with mock.patch.dict(os.environ, ENV, clear=True):
+            self.ns["process_message_async"](event, review_notice=review_notice)
+
+    def test_it_spawns_the_recorded_session_as_the_person_with_notice_authority(self):
+        self.notice()
+        self.assertEqual(1, len(self.created))
+        self.assertEqual("UKIRK", self.created[0]["user_id"])
+        self.assertFalse(self.created[0]["existing_only"])
+        self.assertFalse(self.created[0]["evict_waiting"], "a notice never evicts a waiting thread")
+        self.assertEqual("claude-1", self.created[0]["resume_session"])
+        self.assertEqual("UKIRK", self.session.record_person)
+        self.assertEqual(1, len(self.sent))
+        payload = json.loads(self.sent[0].split("\n\n", 1)[-1].splitlines()[1])
+        self.assertEqual("review_notice", payload["current_sender"]["authority"])
+        self.assertEqual(PR, payload["review_notice_pr"])
+        self.assertEqual([], self.posts)
+
+    def test_without_the_resume_flag_a_quiet_thread_only_gets_the_note(self):
+        self.notice(resume=False)
+        self.assertEqual([], self.created)
+        self.assertEqual([], self.sent)
+        self.assertEqual([f"ended {PR}"], self.posts)
+
+    def test_sessions_full_leaves_the_note_not_the_busy_reply(self):
+        def full(*args, **kwargs):
+            raise self.ns["_SessionsFull"]()
+
+        self.ns["_get_or_create_live_session"] = full
+        with self.assertLogs("test-review-turn-audit", level="INFO") as logs:
+            self.notice()
+        self.assertEqual([], self.sent)
+        self.assertEqual([f"ended {PR}"], self.posts)
+        self.assertIn("OUTCOME:idle_full", logs.output[-1])
+
+    def test_a_failed_spawn_leaves_the_note(self):
+        def broken(*args, **kwargs):
+            raise SafetyError("cannot start")
+
+        self.ns["_get_or_create_live_session"] = broken
+        with self.assertLogs("test-review-turn-audit", level="INFO") as logs:
+            self.notice()
+        self.assertEqual([f"ended {PR}"], self.posts)
+        self.assertIn("OUTCOME:idle_resume_failed", logs.output[-1])
+
+    def test_a_resumed_process_that_dies_silently_leaves_the_note(self):
+        self.session.proc.poll.return_value = 0
+        self.ns["TurnReporter"] = lambda **kwargs: mock.MagicMock(noticed_no_reply=False, active=False)
+        with self.assertLogs("test-review-turn-audit", level="INFO") as logs:
+            self.notice()
+        self.assertEqual([f"ended {PR}"], self.posts)
+        self.assertIn("OUTCOME:idle_resume_died", logs.output[-1])
+
+    def test_another_persons_live_session_is_never_used(self):
+        self.session.user_id = "UOTHER"
+        self.ns["_live_sessions"]["5.1"] = self.session
+        with self.assertLogs("test-review-turn-audit", level="INFO") as logs:
+            self.notice()
+        self.assertEqual([], self.created)
+        self.assertEqual([], self.sent)
+        self.assertEqual([f"ended {PR}"], self.posts)
+        self.assertIn("OUTCOME:idle_other_user", logs.output[-1])
+        del self.ns["_live_sessions"]["5.1"]
+        with self.assertLogs("test-review-turn-audit", level="INFO") as logs:
+            self.notice()
+        self.assertEqual([], self.sent, "a process found at spawn time is checked too")
+        self.assertEqual([f"ended {PR}"] * 2, self.posts)
+        self.assertIn("OUTCOME:idle_other_user", logs.output[-1])
+
+    def test_a_record_that_changed_before_the_spawn_leaves_the_note(self):
+        def changed(*args, **kwargs):
+            raise self.ns["_NoLiveSession"]("record_changed")
+
+        self.ns["_get_or_create_live_session"] = changed
+        with self.assertLogs("test-review-turn-audit", level="INFO") as logs:
+            self.notice()
+        self.assertEqual([], self.sent)
+        self.assertEqual([f"ended {PR}"], self.posts)
+        self.assertIn("OUTCOME:idle_record_changed", logs.output[-1])
+
+    def test_a_resumed_process_that_exits_at_startup_leaves_the_note(self):
+        def gone(session, text):
+            raise BrokenPipeError("process exited")
+
+        self.ns["_send_to_claude"] = gone
+        with self.assertLogs("test-review-turn-audit", level="INFO") as logs:
+            self.notice()
+        self.assertEqual([f"ended {PR}"], self.posts)
+        self.assertIn("OUTCOME:idle_resume_failed", logs.output[-1])
+
+    def test_a_failure_after_a_reply_posted_is_reported_as_usual(self):
+        def replied_then_failed(session, text):
+            session._on_text("partial")
+            raise OSError("pipe")
+
+        self.ns["_send_to_claude"] = replied_then_failed
+        self.ns["post_response"] = lambda channel, text, thread_ts=None: self.posts.append(text)
+        self.notice()
+        self.assertEqual(["partial", "Something went wrong: pipe"], self.posts)
+
+    def test_a_thread_now_on_codex_is_not_resumed_there(self):
+        self.openai = True
+        runs = []
+        self.ns["_run_openai_fallback"] = lambda **kwargs: runs.append(kwargs)
+        with self.assertLogs("test-review-turn-audit", level="INFO") as logs:
+            self.notice()
+        self.assertEqual([], runs)
+        self.assertEqual([], self.created)
+        self.assertEqual([f"ended {PR}"], self.posts)
+        self.assertIn("OUTCOME:idle_moved_to_codex", logs.output[-1])
+
+
+class TurnPersonTest(unittest.TestCase):
+    """Each Claude turn sets whom its saves record: its person, or no one new for a forwarded reply."""
+
+    def setUp(self):
+        self.room = Room(review_only=False)
+        self.addCleanup(self.room.close)
+        self.session = FakeSession()
+        self.session.user_id = "UKIRK"
+        self.recorded = []
+        self.ns = load(
+            resolve_room_policy=lambda config, channel, user: self.room.policy,
+            _send_to_claude=lambda session, text: self.recorded.append(session.record_person),
+            wait_for_turn_completion=lambda *args, **kwargs: True,
+            _take_handoff=lambda *args, **kwargs: None,
+        )
+        self.ns["_get_or_create_live_session"] = lambda *args, **kwargs: self.session
+
+    def direct(self):
+        event = {"user": "UKIRK", "channel": "D1", "channel_type": "im", "thread_ts": "5.1", "ts": "6.1",
+                 "text": "carry on"}
+        with mock.patch.dict(os.environ, ENV, clear=True):
+            self.ns["process_message_async"](event)
+
+    def forwarded(self):
+        self.ns["_reply_routes"].claim.return_value = mock.MagicMock(
+            status="routed", route={"thread": "5.1", "channel": "D1"})
+        event = {"user": "UKIRK", "channel": "DAPPROVER", "channel_type": "im", "thread_ts": "8.1", "ts": "8.2",
+                 "text": "approved"}
+        with mock.patch.dict(os.environ, ENV, clear=True):
+            self.ns["process_message_async"](event)
+        self.ns["_reply_routes"].claim.return_value = mock.MagicMock(status="none")
+
+    def test_a_forwarded_spawn_then_a_direct_turn_records_the_person(self):
+        self.forwarded()
+        self.direct()
+        self.assertEqual([None, "UKIRK"], self.recorded)
+
+    def test_a_direct_turn_then_a_forwarded_turn_keeps_the_person(self):
+        self.direct()
+        self.forwarded()
+        self.assertEqual(["UKIRK", None], self.recorded)
+
+
+class IdleCleanupRecordTest(unittest.TestCase):
+    """The idle sweep never makes a record look fresher or undoes a CLI registration."""
+
+    class Stop(Exception):
+        pass
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.file = Path(self.temp.name) / "sessions.json"
+        self.store = _session_store(self.file)
+        sleeps = iter([None])
+
+        def sleep(seconds):
+            if next(sleeps, "stop") == "stop":
+                raise self.Stop()
+
+        clock = mock.MagicMock(sleep=sleep, time=lambda: 10_000.0)
+        self.ns = load(time=clock, IDLE_TIMEOUT=60)
+        for name in ("_get_session", "_get_session_record", "_save_session"):
+            self.ns[name] = self.store[name]
+        session = FakeSession()
+        session.channel, session.user_id, session.session_id, session.last_activity = "D1", "UKIRK", "claude-1", 0
+        session.record_person = "UKIRK"
+        self.ns["_live_sessions"]["5.1"] = session
+        self.ns["_cleanup_idle_sessions"] = self.compile_cleanup()
+
+    def compile_cleanup(self):
+        tree = ast.parse(BOT.read_text(encoding="utf-8"))
+        node = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "_cleanup_idle_sessions")
+        for name in _globals_used([node]) - set(self.ns):
+            self.ns[name] = mock.MagicMock(name=name)
+        exec(compile(ast.Module(body=[node], type_ignores=[]), str(BOT), "exec"), self.ns)
+        return self.ns["_cleanup_idle_sessions"]
+
+    def sweep(self):
+        with self.assertRaises(self.Stop):
+            self.ns["_cleanup_idle_sessions"]()
+        self.assertNotIn("5.1", self.ns["_live_sessions"])
+        return json.loads(self.file.read_text())["5.1"] if self.file.exists() else None
+
+    def write(self, record):
+        self.file.write_text(json.dumps({"5.1": record}))
+
+    def test_a_current_record_keeps_its_time(self):
+        self.write({"session_id": "claude-1", "channel": "D1", "user": "UKIRK", "saved_at": 50.0})
+        self.assertEqual(50.0, self.sweep()["saved_at"])
+
+    def test_a_cli_registration_is_never_overwritten(self):
+        self.write({"session_id": "cli-1", "channel": "D1", "user": "", "saved_at": 50.0})
+        self.assertEqual({"session_id": "cli-1", "channel": "D1", "user": "", "saved_at": 50.0}, self.sweep())
+
+    def test_a_lost_record_is_restored_but_never_looks_fresh(self):
+        record = self.sweep()
+        self.assertEqual(("claude-1", "UKIRK", 0.0), (record["session_id"], record["user"], record["saved_at"]))
+
+    def test_a_bare_id_is_restored_with_no_fresh_time(self):
+        self.write("legacy-id")
+        record = self.sweep()
+        self.assertEqual(("claude-1", "UKIRK", 0.0), (record["session_id"], record["user"], record["saved_at"]))
+
 
 class CodexNoticeUserTest(unittest.TestCase):
     """Who a notice may resume a Codex fallback thread as."""
@@ -715,9 +1179,9 @@ class CodexNoticeUserTest(unittest.TestCase):
         # Compiled from bot.py by load(), so replaced afterwards.
         self.ns["_get_openai_session_record"] = lambda thread: self.record
 
-    def user(self, channel="D1", requested_at=90.0):
+    def user(self, channel="D1", requested_at=90.0, requester="UKIRK"):
         with mock.patch.dict(os.environ, ENV, clear=True):
-            return self.ns["_codex_notice_user"]("5.1", channel, requested_at)
+            return self.ns["_codex_notice_user"]("5.1", channel, requested_at, requester)
 
     def test_the_recorded_authorized_person_in_the_same_channel(self):
         self.assertEqual("UKIRK", self.user())
@@ -730,10 +1194,16 @@ class CodexNoticeUserTest(unittest.TestCase):
 
     def test_nothing_for_another_channel_an_unrecorded_or_unauthorized_person(self):
         self.assertEqual("", self.user(channel="D2"))
-        for change in ({"user": ""}, {"channel": ""}, {"user": "USTRANGER"}, {"saved_at": None}):
+        for change in ({"user": ""}, {"channel": ""}, {"saved_at": None}):
             with self.subTest(change=change):
                 self.record = {"session_id": "codex-1", "channel": "D1", "user": "UKIRK", "saved_at": 100.0, **change}
                 self.assertEqual("", self.user())
+        self.record = {"session_id": "codex-1", "channel": "D1", "user": "USTRANGER", "saved_at": 100.0}
+        self.assertEqual("", self.user(requester="USTRANGER"))
+
+    def test_nothing_when_the_record_names_someone_other_than_the_requester(self):
+        self.assertEqual("", self.user(requester="UOTHER"))
+        self.assertEqual("", self.user(requester=""))
 
     def test_nothing_when_the_session_has_not_run_since_the_request(self):
         # A requesting turn that names another thread finds no Codex turn there after its request.

@@ -83,7 +83,7 @@ def load_functions(**overrides):
         "_thread_ticket_keys": lambda *args: frozenset(),
         "consume_parking_claim": lambda *args, **kwargs: None,
         "prepare_thread_workspace": lambda *args, **kwargs: None,
-        "_save_session": lambda thread_ts, sid: None,
+        "_save_session": lambda thread_ts, sid, **record: None,
         "_track_model": lambda session, data: None,
         "_notice_output_after_turn": lambda session: None,
         "_post_skill_notice": lambda *args: None,
@@ -168,6 +168,7 @@ class FakeSession:
         self.thread_ts = "1.0"
         self.channel = "C1"
         self.user_id = "U1"
+        self.record_person = "U1"
         self.session_id = None
         self.workspace = None
         self.reporter = reporter
@@ -370,9 +371,18 @@ class ReaderResilienceTest(unittest.TestCase):
             raise TimeoutError("The read operation timed out")
 
         session = FakeSession([assistant_text("reply"), result("s-9")], on_text=on_text, reporter=reporter)
-        load_functions(_save_session=lambda thread, sid: saved.append(sid))["_reader_loop"](session)
+        load_functions(_save_session=lambda thread, sid, **record: saved.append(sid))["_reader_loop"](session)
         self.assertEqual(["s-9"], saved)
         self.assertEqual({"post_reply": True}, reporter.finished[0])
+
+    def test_a_turn_records_the_person_its_turn_set(self):
+        for person in ("U2", None):
+            with self.subTest(person=person):
+                saved = []
+                session = FakeSession([result("s-5")])
+                session.record_person = person
+                load_functions(_save_session=lambda thread, sid, **record: saved.append(record))["_reader_loop"](session)
+                self.assertEqual([{"channel": "C1", "user_id": person}], saved)
 
     def test_non_object_json_is_skipped_and_reading_continues(self):
         session = FakeSession([[1, 2], result("s-3")])
