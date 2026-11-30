@@ -458,7 +458,10 @@ A release file is discarded at every turn start and on stop, and a stopped or fa
 does not apply one, so a release never fires in a later turn. The released thread continues by
 claiming the bundle again, under the same cap. A cap refusal says how many slots are held and
 points at `--list-bundles`; it does not name other threads' bundles, since it is posted in the
-claiming thread's room. A shell job a holder left running with `run_in_background` is not tracked
+claiming thread's room. The agent itself may answer a status question about its other threads
+in the room that asked, at ticket and PR level, as the daily status does; only what a thread
+received privately, customer data, security detail, production state and proprietary source stay
+out. A shell job a holder left running with `run_in_background` is not tracked
 and dies with the holder's process.
 
 A claim only binds at turn end, so a thread could otherwise work in a bundle by its path and never
