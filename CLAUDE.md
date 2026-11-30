@@ -65,19 +65,32 @@ preflight. Keep broadly useful transport improvements separable so they can be p
   from local state; the 24-hour cap store is only a rate limit. After the last pass a request runs a
   close-out, which reviews only what goes beyond the fixes and can still approve. See README
 - A peer's review ending wakes the thread that asked (`ReviewNoticeStore`, `_start_review_notice`),
-  but only a live Claude session in that channel, or a Codex fallback session the harness recorded
-  for that channel and person after the request (`_codex_notice_user`). Reviews queue (bounded) for their own session slot
+  but only, in this order, a live Claude session in that channel, a Codex fallback session the harness
+  recorded for that channel and the requesting person after the request (`_codex_notice_user`), or
+  the same for a Claude session (`_claude_notice_user`). Both lookups share `_notice_record_user`, and
+  both record writers share `_put_session_record`. The requester is the request turn's
+  `CARGO_CHIEF_CURRENT_USER`, stored as `user` in the notice record; a record without it never
+  resumes. It is the process's spawn-time person, set in an environment the agent controls, so it
+  guards against misattribution, not a hostile turn: the bound is that a wake runs only as the
+  thread's own recorded person with fixed text and `review_notice` authority. Claude records carry `channel`, `user` and `saved_at` like Codex ones, and an old bare-id
+  record names no one. Reviews queue (bounded) for their own session slot
   (`_review_slots`) and never evict; work eviction never takes a `waking` session or a thread with a
   recent request (`_waiting_threads`); with nothing evictable a new thread gets `SESSIONS_FULL_REPLY`
   (`_SessionsFull`), so that session is still live when the hand-back comes. A forwarded reply or a
   handoff (`evict_waiting`) may still evict a waiter, since refusing a one-shot turn loses it. A peer's
   refusal mentions a peer-bot requester (`_to_requester`) and ends the wait like a hand-back
   (`refusal_reason`, `_refused_back`, `refused` in the notice); keep `REFUSAL_REPLIES` complete when a
-  refusal reply is added. A notice never spawns a Claude process (`existing_only` in
-  `_get_or_create_live_session`) or starts a Codex session (`resume_only` in `_run_openai_fallback`,
-  checked by `_codex_resumes_as` at run time, mid-turn limit replay included). Its processes run as
-  `process_user`, the thread's person, never as the peer bot; a forwarded reply never re-records
-  that person (`record_user`). The turn has `review_notice` authority, counts in `turn_senders`,
+  refusal reply is added. A notice spawns a Claude process only to resume the session id it validated
+  (`resume_claude`, passed as `resume_session`, which alone lifts `existing_only` in
+  `_get_or_create_live_session`; there the record must still name that id, channel and person, or it
+  raises `_NoLiveSession`). It never evicts a waiter and never uses another person's process. Every
+  idle fallback on that path goes through `_post_notice_idle`, which audits and posts. It never
+  starts a Codex session (`resume_only` in `_run_openai_fallback`, checked by `_codex_resumes_as` at
+  run time, mid-turn limit replay included). Its processes run as `process_user`, the thread's
+  person, never as the peer bot. A forwarded reply never re-records that person: Codex uses
+  `record_user`, and each Claude turn sets `LiveSession.record_person`. The idle cleanup restores
+  only a lost or bare-id record, keeps its `saved_at`, and never overwrites a CLI registration
+  (`user` ""). The turn has `review_notice` authority, counts in `turn_senders`,
   and reuses `from_handoff` to refuse a handoff, so `handoff_refusal` edits reach it too. Its
   bypasses in `process_message_async`, `is_review_ended`, and the prompt line naming
   `review_notice_pr` change together. See README

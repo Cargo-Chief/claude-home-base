@@ -422,9 +422,11 @@ class ReviewNoticeStore:
             if isinstance(entry, dict) and isinstance(entry.get("at"), (int, float)) and entry["at"] > cutoff
         }
 
-    def add(self, request_ts: str, *, pr: str, channel: str, thread: str, at: float | None = None) -> None:
-        """Record a request; a restored record passes its original ``at``."""
-        entry = {"pr": pr, "channel": channel, "thread": thread,
+    def add(
+        self, request_ts: str, *, pr: str, channel: str, thread: str, at: float | None = None, user: str = "",
+    ) -> None:
+        """Record a request and the person whose turn sent it; a restored record passes its original ``at``."""
+        entry = {"pr": pr, "channel": channel, "thread": thread, "user": user,
                  "at": at if isinstance(at, (int, float)) else self.clock()}
         self._locked(lambda data: (data.__setitem__(request_ts, entry), True))
 
@@ -859,7 +861,7 @@ class ReviewRequestHandler:
             logger.error(f"Could not wake {entry.get('thread')}: {type(exc).__name__}")
             try:
                 self.notices.add(request_ts, pr=pr, channel=entry["channel"], thread=entry["thread"],
-                                 at=entry.get("at"))
+                                 at=entry.get("at"), user=entry.get("user") or "")
             except Exception:
                 pass
 
@@ -992,7 +994,7 @@ def request_peer_review(
 
     The caller supplies only the URL; the room and the mention come from config. Returns the room ID.
     With `notices`, the request is recorded against the asking thread (`CLAUDE_CHANNEL_ID`,
-    `CLAUDE_THREAD_TS`) so the peer's hand-back wakes it.
+    `CLAUDE_THREAD_TS`) and the turn's person (`CARGO_CHIEF_CURRENT_USER`) so the peer's hand-back wakes it.
     """
     pr: str | None = None
     try:
@@ -1045,7 +1047,8 @@ def request_peer_review(
         origin = (env.get("CLAUDE_CHANNEL_ID", ""), env.get("CLAUDE_THREAD_TS", ""))
         if notices is not None and isinstance(request_ts, str) and request_ts and all(origin):
             try:
-                notices.add(request_ts, pr=pr, channel=origin[0], thread=origin[1])
+                notices.add(request_ts, pr=pr, channel=origin[0], thread=origin[1],
+                            user=env.get("CARGO_CHIEF_CURRENT_USER", ""))
             except Exception as exc:
                 logger.error(f"Review request sent but its hand-back was not recorded: {type(exc).__name__}")
         if sent is not None:
