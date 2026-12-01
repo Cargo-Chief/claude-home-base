@@ -773,7 +773,7 @@ _turn_admission = TurnAdmission(MAX_LIVE_SESSIONS)
 # Peer reviews wait for their own session slot instead of evicting a work thread; the queue is bounded.
 REVIEW_QUEUE_DEPTH = 2
 REVIEW_QUEUE_WAIT = 3600  # seconds a review may wait for the slot
-REVIEW_WAIT_PROTECTION = 7200  # seconds a thread that asked for a review is evicted only after idle ones
+REVIEW_WAIT_PROTECTION = 7200  # seconds a review asker is evicted last, or never if its hand-back cannot resume it
 NOTICE_SLOT_WAIT = 24 * 3600  # seconds a review hand-back waits for a work slot before leaving the note
 NOTICE_SLOT_POLL = 30
 SESSIONS_FULL_REPLY = "All my sessions are busy right now. Try again in a few minutes."
@@ -1620,19 +1620,10 @@ def _get_or_create_live_session(
                     or record.get("user") != user_id or not user_id):
                 raise _NoLiveSession("record_changed")
 
-        # At the work cap, evict the oldest idle work thread, sparing threads waiting on a peer's review while
-        # another is idle; a waiter's hand-back resumes it. One being woken is never chosen. This thread's own
-        # stale entry and exited processes do not count.
-        work = {
-            ts: live for ts, live in _live_sessions.items()
-            if ts != thread_ts and not live.review and live.proc.poll() is None
-        }
+        # At the work cap, evict the oldest idle work thread; see _eviction_candidates.
+        work = _work_sessions(thread_ts)
         if needs_eviction(work, max_work_sessions=MAX_LIVE_SESSIONS, new_is_review=fresh):
-            waiting = _waiting_threads()
-            candidates = {
-                ts: live for ts, live in work.items()
-                if not live.waking
-            }
+            candidates, waiting = _eviction_candidates(work)
             oldest_ts = oldest_evictable_session(candidates, protected=waiting)
             if oldest_ts is None:
                 raise _SessionsFull()
@@ -1670,16 +1661,56 @@ def _get_or_create_live_session(
         return session
 
 
+def _work_sessions(thread_ts: str) -> dict:
+    """Live work sessions other than this thread's; call with _live_sessions_lock held."""
+    return {
+        ts: live for ts, live in _live_sessions.items()
+        if ts != thread_ts and not live.review and live.proc.poll() is None
+    }
+
+
+def _eviction_candidates(work: dict) -> tuple[dict, set[str]]:
+    """Work sessions eviction may take, and the review askers among them, which go last.
+
+    A session being woken is never taken, nor an asker whose hand-back could not resume it once closed.
+    """
+    waiting = _waiting_threads()
+    stranded = _unresumable_waiters(work)
+    candidates = {ts: live for ts, live in work.items() if not live.waking and ts not in stranded}
+    return candidates, waiting
+
+
+def _unresumable_waiters(work: dict) -> set[str]:
+    """Review askers among ``work`` whose hand-back could not resume a closed session: no notice room,
+    or a session record no longer naming the requester. Empty if the notice record is unusable."""
+    try:
+        entries = _review_notices.waiting_entries(REVIEW_WAIT_PROTECTION)
+    except Exception as exc:
+        logger.warning(f"Review notice record unusable for eviction: {type(exc).__name__}")
+        return set()
+    stranded = set()
+    for entry in entries:
+        thread, channel = entry.get("thread", ""), entry.get("channel", "")
+        if thread not in work or thread in stranded:
+            continue
+        requested_at, requester = entry.get("at"), entry.get("user")
+        resumable = (
+            _notice_room(channel) and isinstance(requested_at, (int, float)) and isinstance(requester, str)
+            and bool(requester) and bool(_claude_notice_user(thread, channel, requested_at, requester)[0])
+        )
+        if not resumable:
+            stranded.add(thread)
+    return stranded
+
+
 def _work_slot_open(thread_ts: str) -> bool:
-    """Whether a work session could start now: under the cap, or another work session is idle and not waking."""
+    """Whether a work session could start now: under the cap, or eviction has a candidate."""
     with _live_sessions_lock:
-        work = [
-            live for ts, live in _live_sessions.items()
-            if ts != thread_ts and not live.review and live.proc.poll() is None
-        ]
-    if len(work) < MAX_LIVE_SESSIONS:
-        return True
-    return any(not live.waking and not live.turn_lock.locked() for live in work)
+        work = _work_sessions(thread_ts)
+        if len(work) < MAX_LIVE_SESSIONS:
+            return True
+        candidates, _ = _eviction_candidates(work)
+    return any(not live.turn_lock.locked() for live in candidates.values())
 
 
 def _wait_for_work_slot(thread_ts: str, deadline: float, sleep=time.sleep) -> bool:
@@ -1689,6 +1720,16 @@ def _wait_for_work_slot(thread_ts: str, deadline: float, sleep=time.sleep) -> bo
             return True
         sleep(min(NOTICE_SLOT_POLL, max(0.0, deadline - time.monotonic())))
     return False
+
+
+def _notice_still_admitted(sender: str, channel: str, room_user: str, room_policy) -> bool:
+    """After a long wait, the peer is still a configured peer bot and the room and its policy are unchanged."""
+    try:
+        config = _load_model_config()
+        return (sender in peer_review_config(config).peer_bot_user_ids and _notice_room(channel)
+                and resolve_room_policy(config, channel, room_user) == room_policy)
+    except SafetyError:
+        return False
 
 
 def _waiting_threads() -> set[str]:
@@ -3651,6 +3692,9 @@ def process_message_async(
         if wait_for_slot:
             if not _wait_for_work_slot(thread_ts, notice_slot_deadline):
                 _post_notice_idle(channel, thread_ts, review_notice, "idle_full")
+                return
+            if not _notice_still_admitted(user_id, channel, room_user, room_policy):
+                _post_notice_idle(channel, thread_ts, review_notice, "idle_config_changed")
                 return
             first_route = False
             continue

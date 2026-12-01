@@ -56,7 +56,8 @@ FUNCTIONS = (
     "_review_still_runnable", "_notice_idle_text", "_start_review_notice", "_codex_notice_user", "_codex_resumes_as",
     "_save_openai_session", "_load_openai_sessions", "_get_openai_session_record", "_take_thread_turn",
     "_claude_notice_user", "_notice_record_user", "_post_notice_idle", "_put_session_record",
-    "_work_slot_open", "_wait_for_work_slot",
+    "_work_slot_open", "_wait_for_work_slot", "_work_sessions", "_eviction_candidates", "_unresumable_waiters",
+    "_notice_still_admitted",
 )
 CLASSES = ("_ReviewBusy", "_NoLiveSession", "_CodexReviewDone", "_SessionsFull", "_RerouteAfterTurn")
 PR = "https://github.com/Cargo-Chief/c4/pull/123"
@@ -680,6 +681,35 @@ class EvictionTest(unittest.TestCase):
                 self.assertEqual(("record_changed",), caught.exception.args)
         self.assertEqual([], spawned, "a notice never spawns an unresumed or substituted process")
 
+    def stranded(self, resumable):
+        self.ns["_review_notices"] = mock.MagicMock(**{"waiting_entries.return_value": [
+            {"thread": "old", "channel": "D1", "at": 5.0, "user": "UKIRK"}]})
+        self.ns["_notice_room"] = lambda channel: True
+        self.ns["_claude_notice_user"] = lambda *args: ("UKIRK", "claude-1") if resumable else ("", "")
+
+    def test_a_waiter_its_hand_back_cannot_resume_is_never_taken(self):
+        self.waiting = {"old"}
+        self.stranded(resumable=False)
+        self.ns["_live_sessions"]["new"].waking = True
+        with self.assertRaises(self.ns["_SessionsFull"]):
+            self.create()
+        self.assertEqual([], self.closed)
+
+    def test_a_waiter_outside_a_notice_room_is_never_taken(self):
+        self.waiting = {"old"}
+        self.stranded(resumable=True)
+        self.ns["_notice_room"] = lambda channel: False
+        self.ns["_live_sessions"]["new"].waking = True
+        with self.assertRaises(self.ns["_SessionsFull"]):
+            self.create()
+
+    def test_a_resumable_waiter_is_taken_last(self):
+        self.waiting = {"old"}
+        self.stranded(resumable=True)
+        self.ns["_live_sessions"]["new"].waking = True
+        self.create()
+        self.assertEqual(["old"], self.closed)
+
     def test_any_turn_takes_the_oldest_waiter_but_never_a_waking_one(self):
         self.waiting = {"old", "new"}
         self.ns["_live_sessions"]["old"].waking = True
@@ -1036,6 +1066,46 @@ class ClaudeNoticeResumeTest(unittest.TestCase):
         self.assertEqual(["claude-1", "claude-1"], [kwargs["resume_session"] for kwargs in attempts])
         self.assertEqual(1, len(self.sent))
         self.assertEqual([], self.posts, "neither the busy reply nor the note")
+
+    def test_every_retry_waits_against_one_deadline(self):
+        attempts, deadlines = [], []
+
+        def full_twice(thread_ts, channel, **kwargs):
+            attempts.append(kwargs)
+            if len(attempts) < 3:
+                raise self.ns["_SessionsFull"]()
+            return self.session
+
+        self.ns["_get_or_create_live_session"] = full_twice
+        self.ns["_wait_for_work_slot"] = lambda thread, deadline: deadlines.append(deadline) or True
+        before = time.monotonic()
+        self.notice()
+        self.assertEqual(2, len(deadlines))
+        self.assertEqual(deadlines[0], deadlines[1], "the deadline is set once, not per retry")
+        self.assertLessEqual(deadlines[0], time.monotonic() + self.ns["NOTICE_SLOT_WAIT"])
+        self.assertGreaterEqual(deadlines[0], before + self.ns["NOTICE_SLOT_WAIT"])
+
+    def test_a_config_change_during_the_wait_leaves_the_note(self):
+        def full_once(*args, **kwargs):
+            if not self.created:
+                self.created.append(kwargs)
+                raise self.ns["_SessionsFull"]()
+            return self.session
+
+        self.ns["_get_or_create_live_session"] = full_once
+        peers = {"ids": frozenset({"UPEER"})}
+
+        def wait(thread, deadline):
+            peers["ids"] = frozenset()  # the operator removes the peer bot while the notice waits
+            return True
+
+        self.ns["_wait_for_work_slot"] = wait
+        self.ns["peer_review_config"] = lambda config: mock.MagicMock(peer_bot_user_ids=peers["ids"])
+        with self.assertLogs("test-review-turn-audit", level="INFO") as logs:
+            self.notice()
+        self.assertEqual([], self.sent)
+        self.assertEqual([f"ended {PR}"], self.posts)
+        self.assertIn("OUTCOME:idle_config_changed", logs.output[-1])
 
     def test_sessions_full_past_the_deadline_leaves_the_note_not_the_busy_reply(self):
         def full(*args, **kwargs):

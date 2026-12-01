@@ -347,7 +347,8 @@ class ReviewCapStore:
             self._save(data)
 
 
-NOTICE_WINDOW_SECONDS = 24 * 3600
+# Outlasts a peer's deferred review: its 24h defer window, the hour-long slot queue and the review's runtime.
+NOTICE_WINDOW_SECONDS = 26 * 3600
 REFUSAL_RECORD_ATTEMPTS = 5  # the sender records its request after its post returns
 REFUSAL_RECORD_WAIT = 2.0
 _SLACK_LINK_RE = re.compile(r"<(https?://[^>|]+)(?:\|[^>]*)?>")
@@ -437,6 +438,14 @@ class ReviewNoticeStore:
 
         def recent(data: dict) -> tuple[set[str], bool]:
             return {entry.get("thread", "") for entry in data.values() if entry["at"] > cutoff} - {""}, False
+        return self._locked(recent)
+
+    def waiting_entries(self, max_age: float) -> list[dict]:
+        """Copies of the entries recorded in the last ``max_age`` seconds and not yet handed back."""
+        cutoff = self.clock() - max_age
+
+        def recent(data: dict) -> tuple[list[dict], bool]:
+            return [dict(entry) for entry in data.values() if entry["at"] > cutoff], False
         return self._locked(recent)
 
     def take(self, request_ts: str, pr: str | None = None) -> dict | None:

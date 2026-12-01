@@ -100,7 +100,7 @@ takes only the URL, checks that the PR is open and authored by this agent's own 
 A review turn cannot run it, and the sender stops at the same per-PR budget the peer enforces (twice `max_reviews_per_pr` per 24 hours). Each call, including a failed Slack post, writes a `REVIEW_REQUEST_SENT` audit line.
 
 When the review ends, the asking thread is woken. The sender records the request message against
-the thread that ran it and that turn's person (`review-notices.json` in the state directory, file-locked, kept 24 hours; an
+the thread that ran it and that turn's person (`review-notices.json` in the state directory, file-locked, kept 26 hours, which outlasts a peer's 24-hour deferred review; an
 unreadable record raises rather than being reset). After a review turn that a peer bot requested
 and that started, the reviewer's harness posts, once its claims are released, exactly
 `<@requester> my review turn on <URL> has ended. Any verdict is on the PR; if there is none, the
@@ -133,13 +133,14 @@ the harness checks that the record still names that same session, channel and pe
 never resumes a substituted session or starts a fresh one. It evicts like any work turn, never a
 thread being woken. When every work session is mid-turn or being woken, it waits for one to go idle
 (`NOTICE_SLOT_WAIT`, 24 hours, polled every `NOTICE_SLOT_POLL` seconds) rather than give up, then
-resumes. When the resume cannot run, the thread gets the "tell me to continue" note and a
+re-checks that the peer bot, the room and its policy are unchanged and resumes. When the resume cannot run, the thread gets the "tell me to continue" note and a
 `REVIEW_NOTICE` line with one of these outcomes:
 
 - `idle_record_changed`: the record changed after the hand-back;
 - `idle_other_user`: another person's process holds the thread;
 - `idle_moved_to_codex`: the thread moved to Codex;
 - `idle_full`: no work slot opened within 24 hours;
+- `idle_config_changed`: the peer bot, the room or its policy changed while it waited;
 - `idle_resume_failed`: the resume failed before anything was posted;
 - `idle_resume_died`: the resumed process exited without a word.
 
@@ -223,9 +224,12 @@ Logs, session maps, forwards, votes, stderr, and temporary artifacts live under 
 `QUEUE_FULL_REPLY` or `QUEUE_TIMEOUT_REPLY`. A review that
 waited re-checks that the PR is still open, then picks its provider. At the work cap the oldest
 idle work thread is evicted. A thread that asked a peer for a review in the last two hours
-(`REVIEW_WAIT_PROTECTION`) goes only when no other idle thread is left: its conversation is saved, and
-the hand-back resumes it. A thread whose hand-back is being delivered (`LiveSession.waking`) is never
-chosen. When every work session is mid-turn or being woken, a new thread is refused with
+(`REVIEW_WAIT_PROTECTION`) goes only when no other idle thread is left, and only if its hand-back could
+resume the closed session: a configured work room whose session record still names the requester
+(`_unresumable_waiters`, the same test the hand-back applies). Any other asker, such as one in a
+`dm_users` DM or a `default_channel` room, is spared for those two hours as before. A thread whose
+hand-back is being delivered (`LiveSession.waking`) is never chosen. The hand-back's slot wait uses the
+same rule (`_eviction_candidates`). When every work session is mid-turn or being woken, a new thread is refused with
 `SESSIONS_FULL_REPLY`. A hand-back that arrives after a restart, or finds no slot within 24 hours,
 gets only the note. A turn stops after at
 most 15
