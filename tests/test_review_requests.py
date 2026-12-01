@@ -780,6 +780,7 @@ class HandlerTest(unittest.TestCase):
         missing = {name for name, text in texts.items() if text not in REFUSAL_REPLIES} - {"BUSY_REPLY", "USAGE_HINT"}
         self.assertEqual(set(), missing)
         self.assertIn("QUEUE_FULL_REPLY", replies)
+        self.assertIn("QUEUE_TIMEOUT_REPLY", replies)
 
     def test_every_refusal_reply_round_trips_through_the_mention(self):
         for reply in REFUSAL_REPLIES:

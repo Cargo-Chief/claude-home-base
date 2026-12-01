@@ -56,6 +56,7 @@ FUNCTIONS = (
     "_review_still_runnable", "_notice_idle_text", "_start_review_notice", "_codex_notice_user", "_codex_resumes_as",
     "_save_openai_session", "_load_openai_sessions", "_get_openai_session_record", "_take_thread_turn",
     "_claude_notice_user", "_notice_record_user", "_post_notice_idle", "_put_session_record",
+    "_work_slot_open", "_wait_for_work_slot",
 )
 CLASSES = ("_ReviewBusy", "_NoLiveSession", "_CodexReviewDone", "_SessionsFull", "_RerouteAfterTurn")
 PR = "https://github.com/Cargo-Chief/c4/pull/123"
@@ -100,7 +101,7 @@ def load(**overrides):
         "BUSY_REPLY": BUSY_REPLY, "CONFIG_REPLY": CONFIG_REPLY, "ERROR_REPLY": ERROR_REPLY,
         "WRAPPER_REPLY": WRAPPER_REPLY, "PROVIDER_REPLY": "paused",
         "BOT_USER_ID": "ULISA", "MAX_TURN_RUNTIME": 60, "CLAUDE_TIMEOUT": 60, "REVIEW_MAX_RUNTIME": 45,
-        "STOP_WAIT_SECONDS": 1, "MAX_LIVE_SESSIONS": 2,
+        "STOP_WAIT_SECONDS": 1, "MAX_LIVE_SESSIONS": 2, "NOTICE_SLOT_WAIT": 3600, "NOTICE_SLOT_POLL": 30,
         "logger": logging.getLogger("test-review-turn"),
         "audit_logger": logging.getLogger("test-review-turn-audit"),
         "_live_sessions": {}, "_live_sessions_lock": threading.Lock(),
@@ -275,7 +276,7 @@ class ProcessReviewTest(unittest.TestCase):
         self.session = FakeSession()
 
         def create(thread_ts, channel, user_id="", review_policy=None, review_pr="", review_plan=None,
-                   existing_only=False, evict_waiting=False, resume_session=""):
+                   existing_only=False, resume_session=""):
             self.created_plans.append(review_plan)
             self.created.append(review_policy)
             self.created_prs.append(review_pr)
@@ -359,6 +360,15 @@ class ProcessReviewTest(unittest.TestCase):
         self.assertEqual(["refused_queue"], self.outcomes())
         self.assertEqual([], self.sent)
         self.assertEqual(["too many"], self.posts)
+
+    def test_a_review_that_waited_out_the_queue_says_it_timed_out(self):
+        self.ns["_review_slots"] = mock.MagicMock(**{"acquire.return_value": "timeout"})
+        self.ns["REVIEW_QUEUE_FULL_REPLY"] = "too many"
+        self.ns["QUEUE_TIMEOUT_REPLY"] = "timed out"
+        self.run_turn(self.admission())
+        self.assertEqual(["refused_queue"], self.outcomes())
+        self.assertEqual([], self.sent)
+        self.assertEqual(["timed out"], self.posts)
 
     def test_a_queued_review_whose_pr_closed_meanwhile_is_refused(self):
         self.ns["_review_slots"] = mock.MagicMock(**{"acquire.return_value": "queued"})
@@ -595,7 +605,7 @@ class SessionsFullTest(unittest.TestCase):
 
 
 class EvictionTest(unittest.TestCase):
-    """The real eviction rule: waiting and waking threads are spared unless a one-shot turn needs the slot."""
+    """The real eviction rule: idle threads go before waiting ones, and a waking or mid-turn one never goes."""
 
     def setUp(self):
         from session_lifecycle import needs_eviction, oldest_evictable_session
@@ -627,8 +637,14 @@ class EvictionTest(unittest.TestCase):
         self.create()
         self.assertEqual(["new"], self.closed)
 
-    def test_when_every_thread_waits_or_wakes_a_new_thread_is_refused(self):
+    def test_a_waiting_thread_goes_when_no_idle_thread_is_left(self):
         self.waiting = {"old"}
+        self.ns["_live_sessions"]["new"].waking = True
+        self.create()
+        self.assertEqual(["old"], self.closed)
+
+    def test_when_every_thread_is_mid_turn_or_waking_a_new_thread_is_refused(self):
+        self.ns["_live_sessions"]["old"].turn_lock.acquire()
         self.ns["_live_sessions"]["new"].waking = True
         with self.assertRaises(self.ns["_SessionsFull"]):
             self.create()
@@ -664,18 +680,46 @@ class EvictionTest(unittest.TestCase):
                 self.assertEqual(("record_changed",), caught.exception.args)
         self.assertEqual([], spawned, "a notice never spawns an unresumed or substituted process")
 
-    def test_a_notice_resume_spares_waiting_and_waking_threads(self):
-        self.waiting = {"old"}
-        self.ns["_live_sessions"]["new"].waking = True
-        with self.assertRaises(self.ns["_SessionsFull"]):
-            self.create(existing_only=False, evict_waiting=False)
-        self.assertEqual([], self.closed)
-
-    def test_a_one_shot_turn_takes_the_oldest_waiter_but_never_a_waking_one(self):
+    def test_any_turn_takes_the_oldest_waiter_but_never_a_waking_one(self):
         self.waiting = {"old", "new"}
         self.ns["_live_sessions"]["old"].waking = True
-        self.create(evict_waiting=True)
+        self.create()
         self.assertEqual(["new"], self.closed)
+
+
+class WorkSlotWaitTest(unittest.TestCase):
+    """A hand-back waits until some other work session could be evicted, or its deadline passes."""
+
+    def setUp(self):
+        self.ns = load()
+        self.slept = []
+        for thread in ("a", "b"):
+            proc = mock.MagicMock()
+            proc.poll.return_value = None
+            self.ns["_live_sessions"][thread] = mock.MagicMock(
+                proc=proc, review=False, waking=False, turn_lock=threading.Lock())
+        for live in self.ns["_live_sessions"].values():
+            live.turn_lock.acquire()
+
+    def test_a_slot_is_open_under_the_cap_or_when_another_session_is_idle(self):
+        self.assertFalse(self.ns["_work_slot_open"]("fresh"))
+        self.assertTrue(self.ns["_work_slot_open"]("a"), "this thread's own session does not count")
+        self.ns["_live_sessions"]["b"].turn_lock.release()
+        self.assertTrue(self.ns["_work_slot_open"]("fresh"))
+        self.ns["_live_sessions"]["b"].waking = True
+        self.assertFalse(self.ns["_work_slot_open"]("fresh"), "a waking session is never evictable")
+
+    def test_it_returns_once_a_turn_ends(self):
+        def sleep(seconds):
+            self.slept.append(seconds)
+            self.ns["_live_sessions"]["a"].turn_lock.release()
+
+        self.assertTrue(self.ns["_wait_for_work_slot"]("fresh", time.monotonic() + 3600, sleep=sleep))
+        self.assertEqual([30], self.slept)
+
+    def test_it_gives_up_at_the_deadline(self):
+        self.assertFalse(self.ns["_wait_for_work_slot"]("fresh", time.monotonic() - 1, sleep=self.slept.append))
+        self.assertEqual([], self.slept)
 
 
 
@@ -961,7 +1005,6 @@ class ClaudeNoticeResumeTest(unittest.TestCase):
         self.assertEqual(1, len(self.created))
         self.assertEqual("UKIRK", self.created[0]["user_id"])
         self.assertFalse(self.created[0]["existing_only"])
-        self.assertFalse(self.created[0]["evict_waiting"], "a notice never evicts a waiting thread")
         self.assertEqual("claude-1", self.created[0]["resume_session"])
         self.assertEqual("UKIRK", self.session.record_person)
         self.assertEqual(1, len(self.sent))
@@ -976,11 +1019,30 @@ class ClaudeNoticeResumeTest(unittest.TestCase):
         self.assertEqual([], self.sent)
         self.assertEqual([f"ended {PR}"], self.posts)
 
-    def test_sessions_full_leaves_the_note_not_the_busy_reply(self):
+    def test_sessions_full_waits_for_a_slot_then_resumes(self):
+        attempts = []
+
+        def full_once(thread_ts, channel, **kwargs):
+            attempts.append(kwargs)
+            if len(attempts) == 1:
+                raise self.ns["_SessionsFull"]()
+            return self.session
+
+        waited = []
+        self.ns["_get_or_create_live_session"] = full_once
+        self.ns["_wait_for_work_slot"] = lambda thread, deadline: waited.append(thread) or True
+        self.notice()
+        self.assertEqual(["5.1"], waited)
+        self.assertEqual(["claude-1", "claude-1"], [kwargs["resume_session"] for kwargs in attempts])
+        self.assertEqual(1, len(self.sent))
+        self.assertEqual([], self.posts, "neither the busy reply nor the note")
+
+    def test_sessions_full_past_the_deadline_leaves_the_note_not_the_busy_reply(self):
         def full(*args, **kwargs):
             raise self.ns["_SessionsFull"]()
 
         self.ns["_get_or_create_live_session"] = full
+        self.ns["_wait_for_work_slot"] = lambda thread, deadline: False
         with self.assertLogs("test-review-turn-audit", level="INFO") as logs:
             self.notice()
         self.assertEqual([], self.sent)

@@ -69,12 +69,13 @@ WRAPPER_REPLY = "Reviews are unavailable: this agent's GitHub wrapper is out of 
 THROTTLE_REPLY = "Too many review requests right now; try again later."
 ERROR_REPLY = "The review could not start."
 QUEUE_FULL_REPLY = "Too many reviews are waiting here right now; ask again later."
+QUEUE_TIMEOUT_REPLY = "No review slot opened within an hour; ask again later."
 # The fixed replies that end a request without a review turn, so no hand-back will follow. BUSY_REPLY is
 # left out: it answers a follow-up in a thread whose review is still running, which will hand back.
 REFUSAL_REPLIES = frozenset({
     PR_BUSY_REPLY, OWN_PR_REPLY, NOT_OPEN_REPLY, LOOKUP_FAILED_REPLY, CAP_REPLY,
     CAP_STORE_REPLY, CONFIG_REPLY, PROVIDER_REPLY, WRAPPER_REPLY, THROTTLE_REPLY, ERROR_REPLY,
-    QUEUE_FULL_REPLY, CODEX_UNAVAILABLE_REPLY,
+    QUEUE_FULL_REPLY, QUEUE_TIMEOUT_REPLY, CODEX_UNAVAILABLE_REPLY,
 })
 
 # The link must start a token, so a Cargo-Chief URL embedded in another URL never matches.
@@ -346,7 +347,7 @@ class ReviewCapStore:
             self._save(data)
 
 
-NOTICE_WINDOW_SECONDS = 7 * 24 * 3600
+NOTICE_WINDOW_SECONDS = 24 * 3600
 REFUSAL_RECORD_ATTEMPTS = 5  # the sender records its request after its post returns
 REFUSAL_RECORD_WAIT = 2.0
 _SLACK_LINK_RE = re.compile(r"<(https?://[^>|]+)(?:\|[^>]*)?>")

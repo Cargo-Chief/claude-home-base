@@ -140,6 +140,7 @@ from provider_control import (
 from reply_routing import ReplyRouteStore
 from review_requests import (
     QUEUE_FULL_REPLY,
+    QUEUE_TIMEOUT_REPLY,
     BUSY_REPLY,
     LOOKUP_FAILED_REPLY,
     NOT_OPEN_REPLY,
@@ -772,10 +773,10 @@ _turn_admission = TurnAdmission(MAX_LIVE_SESSIONS)
 # Peer reviews wait for their own session slot instead of evicting a work thread; the queue is bounded.
 REVIEW_QUEUE_DEPTH = 2
 REVIEW_QUEUE_WAIT = 3600  # seconds a review may wait for the slot
-REVIEW_WAIT_PROTECTION = 7200  # seconds a thread that asked for a review is never evicted
-SESSIONS_FULL_REPLY = (
-    "All my sessions are busy or waiting on peer reviews right now. Try again in a few minutes."
-)
+REVIEW_WAIT_PROTECTION = 7200  # seconds a thread that asked for a review is evicted only after idle ones
+NOTICE_SLOT_WAIT = 24 * 3600  # seconds a review hand-back waits for a work slot before leaving the note
+NOTICE_SLOT_POLL = 30
+SESSIONS_FULL_REPLY = "All my sessions are busy right now. Try again in a few minutes."
 _review_slots = ReviewSlots(REVIEW_SESSION_SLOTS, max_waiting=REVIEW_QUEUE_DEPTH)
 
 
@@ -1573,13 +1574,12 @@ def _reader_loop(session: LiveSession) -> None:
 def _get_or_create_live_session(
     thread_ts: str, channel: str, user_id: str = "", review_policy: RoomPolicy | None = None,
     review_pr: str = "", review_plan: ReviewPlan | None = None, existing_only: bool = False,
-    evict_waiting: bool = False, resume_session: str = "",
+    resume_session: str = "",
 ) -> LiveSession:
     """Get an existing live session or create a new one.
 
     A review (``review_policy`` set) always gets a fresh, unresumed process under that pinned policy.
-    ``existing_only`` raises _NoLiveSession instead of spawning. ``evict_waiting`` lets a one-shot turn
-    evict a thread waiting on a peer review as a last resort rather than be refused. ``resume_session`` (a
+    ``existing_only`` raises _NoLiveSession instead of spawning. ``resume_session`` (a
     review notice) spawns only that session, and only while the thread's record still names it, this channel
     and ``user_id``; otherwise it raises _NoLiveSession.
     """
@@ -1620,8 +1620,9 @@ def _get_or_create_live_session(
                     or record.get("user") != user_id or not user_id):
                 raise _NoLiveSession("record_changed")
 
-        # At the work cap, evict the oldest idle work thread. One being woken is never chosen, nor one waiting on a
-        # peer's review unless evict_waiting. This thread's own stale entry and exited processes do not count.
+        # At the work cap, evict the oldest idle work thread, sparing threads waiting on a peer's review while
+        # another is idle; a waiter's hand-back resumes it. One being woken is never chosen. This thread's own
+        # stale entry and exited processes do not count.
         work = {
             ts: live for ts, live in _live_sessions.items()
             if ts != thread_ts and not live.review and live.proc.poll() is None
@@ -1630,7 +1631,7 @@ def _get_or_create_live_session(
             waiting = _waiting_threads()
             candidates = {
                 ts: live for ts, live in work.items()
-                if not live.waking and (evict_waiting or ts not in waiting)
+                if not live.waking
             }
             oldest_ts = oldest_evictable_session(candidates, protected=waiting)
             if oldest_ts is None:
@@ -1667,6 +1668,27 @@ def _get_or_create_live_session(
 
         threading.Thread(target=_reader_loop, args=(session,), daemon=True).start()
         return session
+
+
+def _work_slot_open(thread_ts: str) -> bool:
+    """Whether a work session could start now: under the cap, or another work session is idle and not waking."""
+    with _live_sessions_lock:
+        work = [
+            live for ts, live in _live_sessions.items()
+            if ts != thread_ts and not live.review and live.proc.poll() is None
+        ]
+    if len(work) < MAX_LIVE_SESSIONS:
+        return True
+    return any(not live.waking and not live.turn_lock.locked() for live in work)
+
+
+def _wait_for_work_slot(thread_ts: str, deadline: float, sleep=time.sleep) -> bool:
+    """Wait until a work slot could open for this thread; False once ``deadline`` (monotonic) passes."""
+    while time.monotonic() < deadline:
+        if _work_slot_open(thread_ts):
+            return True
+        sleep(min(NOTICE_SLOT_POLL, max(0.0, deadline - time.monotonic())))
+    return False
 
 
 def _waiting_threads() -> set[str]:
@@ -3237,6 +3259,7 @@ def process_message_async(
     first_route = True
     notice_on_codex = use_openai
     woken = None
+    notice_slot_deadline = time.monotonic() + NOTICE_SLOT_WAIT
     while True:
         if not first_route and not review:
             use_openai = _thread_uses_openai(thread_ts)
@@ -3266,6 +3289,7 @@ def process_message_async(
         # One provider works a thread at a time; a Claude work turn holds this lock while it runs.
         held_thread_lock = None
         reroute = False
+        wait_for_slot = False
 
         try:
             if use_openai:
@@ -3332,7 +3356,9 @@ def process_message_async(
                         )
                         if slot in ("full", "timeout"):
                             _clear_eyes(reaction_channel, reaction_msg_ts)
-                            review_admission.refuse("refused_queue", REVIEW_QUEUE_FULL_REPLY)
+                            review_admission.refuse(
+                                "refused_queue", REVIEW_QUEUE_FULL_REPLY if slot == "full" else QUEUE_TIMEOUT_REPLY,
+                            )
                             return
                         review_slot_held = True
                         if slot == "queued" and not _review_still_runnable(review_admission, room_policy, thread_ts):
@@ -3369,8 +3395,6 @@ def process_message_async(
                         review_pr=review_admission.pr if review else "",
                         review_plan=review_admission.plan if review else None,
                         existing_only=bool(review_notice) and not resume_claude,
-                        # A forwarded reply or a handoff is one-shot: refusing it would lose it.
-                        evict_waiting=bool(forward or handoff_from),
                         resume_session=resume_claude,
                     )
                     if resume_claude and session.user_id != process_user:
@@ -3570,15 +3594,17 @@ def process_message_async(
             reroute = True
         except _SessionsFull:
             _clear_eyes(reaction_channel, reaction_msg_ts)
-            logger.info(f"Refused new session for thread {thread_ts}: every work session is busy or waiting")
             if resume_claude:
-                _post_notice_idle(channel, thread_ts, review_notice, "idle_full")
+                # A hand-back waits for a slot rather than leaving the note while every session is mid-turn.
+                logger.info(f"Review hand-back for thread {thread_ts} is waiting for a work session")
+                wait_for_slot = True
+            else:
+                logger.info(f"Refused new session for thread {thread_ts}: every work session is busy")
+                try:
+                    slack_client.chat_postMessage(channel=channel, thread_ts=thread_ts, text=SESSIONS_FULL_REPLY)
+                except Exception as exc:
+                    logger.warning(f"Could not post the busy reply in {thread_ts}: {type(exc).__name__}")
                 return
-            try:
-                slack_client.chat_postMessage(channel=channel, thread_ts=thread_ts, text=SESSIONS_FULL_REPLY)
-            except Exception as exc:
-                logger.warning(f"Could not post the busy reply in {thread_ts}: {type(exc).__name__}")
-            return
         except _NoLiveSession as missing:
             _clear_eyes(reaction_channel, reaction_msg_ts)
             if resume_claude:
@@ -3622,6 +3648,12 @@ def process_message_async(
             if not reroute and woken is not None and woken is not session:
                 woken.waking = False
 
+        if wait_for_slot:
+            if not _wait_for_work_slot(thread_ts, notice_slot_deadline):
+                _post_notice_idle(channel, thread_ts, review_notice, "idle_full")
+                return
+            first_route = False
+            continue
         if reroute:
             _wait_for_thread_turn(thread_ts, queue_notice)
             if review_notice and woken is None:

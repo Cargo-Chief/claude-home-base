@@ -164,10 +164,9 @@ class BotTurnStructureTest(unittest.TestCase):
     def test_a_review_session_uses_its_own_slot_when_deciding_to_evict(self):
         creation = ast.unparse(self._function("_get_or_create_live_session"))
         self.assertIn("needs_eviction(work, max_work_sessions=MAX_LIVE_SESSIONS, new_is_review=fresh)", creation)
-        self.assertIn("if not live.waking and (evict_waiting or ts not in waiting)", creation)
+        self.assertIn("if not live.waking", creation)
+        self.assertNotIn("evict_waiting", creation)
         self.assertIn("oldest_evictable_session(candidates, protected=waiting)", creation)
-        process = ast.unparse(self._function("process_message_async"))
-        self.assertIn("evict_waiting=bool(forward or handoff_from)", process)
         self.assertIn("raise _SessionsFull()", creation)
         self.assertNotIn("live session cap reached", creation)
         self.assertNotIn("len(_live_sessions) >= MAX_LIVE_SESSIONS", creation)
@@ -176,7 +175,10 @@ class BotTurnStructureTest(unittest.TestCase):
     def test_a_queued_review_is_bounded_rechecked_and_always_frees_its_slot(self):
         process = ast.unparse(self._function("process_message_async"))
         self.assertLess(process.index("_review_slots.acquire("), process.index("_turn_admission.acquire("))
-        self.assertIn("review_admission.refuse('refused_queue', REVIEW_QUEUE_FULL_REPLY)", process)
+        self.assertIn(
+            "review_admission.refuse('refused_queue', REVIEW_QUEUE_FULL_REPLY if slot == 'full' else QUEUE_TIMEOUT_REPLY)",
+            process,
+        )
         self.assertIn("slot == 'queued' and (not _review_still_runnable(", process)
         self.assertIn("_turn_admission.acquire(None if review else", process)
         self.assertIn("if review_slot_held:\n                _review_slots.release()", process)
