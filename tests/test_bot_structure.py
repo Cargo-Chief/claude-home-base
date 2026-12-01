@@ -168,7 +168,7 @@ class BotTurnStructureTest(unittest.TestCase):
         self.assertNotIn("evict_waiting", creation)
         self.assertIn("oldest_evictable_session(candidates, protected=waiting)", creation)
         rule = ast.unparse(self._function("_eviction_candidates"))
-        self.assertIn("if not live.waking and ts not in stranded", rule)
+        self.assertIn("if not live.waking and (not live.background_agents.running()) and (ts not in stranded)", rule)
         slot = ast.unparse(self._function("_work_slot_open"))
         self.assertIn("_eviction_candidates(work)", slot, "the slot wait shares the eviction rule")
         self.assertIn("raise _SessionsFull()", creation)

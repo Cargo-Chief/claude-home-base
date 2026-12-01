@@ -1672,11 +1672,15 @@ def _work_sessions(thread_ts: str) -> dict:
 def _eviction_candidates(work: dict) -> tuple[dict, set[str]]:
     """Work sessions eviction may take, and the review askers among them, which go last.
 
-    A session being woken is never taken, nor an asker whose hand-back could not resume it once closed.
+    Never taken: a session being woken, one whose background subagent is still running, or an asker whose
+    hand-back could not resume it once closed.
     """
     waiting = _waiting_threads()
     stranded = _unresumable_waiters(work)
-    candidates = {ts: live for ts, live in work.items() if not live.waking and ts not in stranded}
+    candidates = {
+        ts: live for ts, live in work.items()
+        if not live.waking and not live.background_agents.running() and ts not in stranded
+    }
     return candidates, waiting
 
 
@@ -3288,6 +3292,14 @@ def process_message_async(
         review_notice or handoff_from or forward
     )
     queue_notice = None
+    admission_noted = threading.Event()
+
+    def admission_queue_notice():
+        # Once per message: a hand-back retrying for a work slot may queue for admission more than once.
+        if not admission_noted.is_set():
+            admission_noted.set()
+            _post_queue_notice(channel, thread_ts)
+
     if notify:
         noted = threading.Event()
 
@@ -3412,9 +3424,7 @@ def process_message_async(
                             _defer_review(review_admission)
                             return
                     # A review already said it was queued, so it waits for a turn without a second note.
-                    _turn_admission.acquire(
-                        None if review else lambda: _post_queue_notice(channel, thread_ts)
-                    )
+                    _turn_admission.acquire(None if review else admission_queue_notice)
                     turn_admitted = True
                     if not review:
                         held_thread_lock = _take_thread_turn(thread_ts)

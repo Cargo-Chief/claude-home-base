@@ -228,7 +228,8 @@ idle work thread is evicted. A thread that asked a peer for a review in the last
 resume the closed session: a configured work room whose session record still names the requester
 (`_unresumable_waiters`, the same test the hand-back applies). Any other asker, such as one in a
 `dm_users` DM or a `default_channel` room, is spared for those two hours as before. A thread whose
-hand-back is being delivered (`LiveSession.waking`) is never chosen. The hand-back's slot wait uses the
+hand-back is being delivered (`LiveSession.waking`) is never chosen, nor one whose background subagent
+is still running (`BackgroundAgents.running`, which forgets a subagent after 30 minutes). The hand-back's slot wait uses the
 same rule (`_eviction_candidates`). When every work session is mid-turn or being woken, a new thread is refused with
 `SESSIONS_FULL_REPLY`. A hand-back that arrives after a restart, or finds no slot within 24 hours,
 gets only the note. A turn stops after at
