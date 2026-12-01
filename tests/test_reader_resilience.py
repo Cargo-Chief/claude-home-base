@@ -457,6 +457,8 @@ class OwnerTurnBusyTest(unittest.TestCase):
         session.review = True
         self.assertTrue(busy(session))
         session.background_agents.observe(task_done("a"))
+        self.assertTrue(busy(session), "the owner's wake on the result is still part of the review")
+        session.background_agents.observe({"type": "result"})
         self.assertFalse(busy(session))
 
     def test_a_live_governed_delegate_keeps_the_turn_busy(self):

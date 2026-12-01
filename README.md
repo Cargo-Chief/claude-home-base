@@ -130,10 +130,11 @@ turn it counts as a second sender, so that turn cannot hand off either). Any pro
 runs as the thread's person, never as the peer bot. A notice spawns a Claude process only to resume
 the recorded Claude session as its recorded person (audited `woken_resumed`). Just before the spawn,
 the harness checks that the record still names that same session, channel and person, so the notice
-never resumes a substituted session or starts a fresh one. It evicts like any work turn, never a
-thread being woken. When every work session is mid-turn or being woken, it waits for one to go idle
-(`NOTICE_SLOT_WAIT`, 24 hours, polled every `NOTICE_SLOT_POLL` seconds) rather than give up, then
-re-checks that the peer bot, the room and its policy are unchanged and resumes. When the resume cannot run, the thread gets the "tell me to continue" note and a
+never resumes a substituted session or starts a fresh one. It evicts by the work-eviction rule below
+(`_eviction_candidates`). When that rule leaves nothing to evict, it waits for a session to become
+evictable (`NOTICE_SLOT_WAIT`, 24 hours, polled every `NOTICE_SLOT_POLL` seconds) rather than give up,
+then re-checks that the peer bot, the room and its policy are unchanged and resumes. When the resume
+cannot run, the thread gets the "tell me to continue" note and a
 `REVIEW_NOTICE` line with one of these outcomes:
 
 - `idle_record_changed`: the record changed after the hand-back;
@@ -229,8 +230,9 @@ resume the closed session: a configured work room whose session record still nam
 (`_unresumable_waiters`, the same test the hand-back applies). Any other asker, such as one in a
 `dm_users` DM or a `default_channel` room, is spared for those two hours as before. A thread whose
 hand-back is being delivered (`LiveSession.waking`) is never chosen, nor one whose background subagent
-is still running (`BackgroundAgents.running`, which forgets a subagent after 30 minutes). The hand-back's slot wait uses the
-same rule (`_eviction_candidates`). When every work session is mid-turn or being woken, a new thread is refused with
+is still running or whose owner is still acting on a finished one (`BackgroundAgents.running`, until
+the owner's next `result`, and never longer than 30 minutes). The hand-back's slot wait uses the same
+rule (`_eviction_candidates`). When the rule leaves nothing to evict, a new thread is refused with
 `SESSIONS_FULL_REPLY`. A hand-back that arrives after a restart, or finds no slot within 24 hours,
 gets only the note. A turn stops after at
 most 15

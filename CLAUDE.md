@@ -75,8 +75,9 @@ preflight. Keep broadly useful transport improvements separable so they can be p
   thread's own recorded person with fixed text and `review_notice` authority. Claude records carry `channel`, `user` and `saved_at` like Codex ones, and an old bare-id
   record names no one. Reviews queue (bounded) for their own session slot
   (`_review_slots`) and never evict; work eviction (`_eviction_candidates`) never takes a `waking`
-  session or one with a background subagent running, takes a thread with a recent request (`_waiting_threads`) only after every other idle one, and
-  never takes one its hand-back could not resume (`_unresumable_waiters`, which reuses `_notice_room` and
+  session or one whose background subagent is running or still being acted on
+  (`BackgroundAgents.running`), takes a thread with a recent request (`_waiting_threads`) only after
+  every other idle one, and never takes one its hand-back could not resume (`_unresumable_waiters`, which reuses `_notice_room` and
   `_claude_notice_user`: change them together); with nothing evictable a
   new thread gets `SESSIONS_FULL_REPLY` (`_SessionsFull`), while a notice waits up to `NOTICE_SLOT_WAIT`
   for a slot (`_wait_for_work_slot`, sharing `_eviction_candidates`), re-checks its peer and room
