@@ -628,7 +628,8 @@ class EvictionTest(unittest.TestCase):
         proc = mock.MagicMock(thread=thread)
         proc.poll.return_value = None
         return mock.MagicMock(proc=proc, review=False, waking=False, stop_done=None, bundle_moved=False,
-                              last_activity=at, turn_lock=threading.Lock(), channel="D1")
+                              last_activity=at, turn_lock=threading.Lock(), channel="D1",
+                              background_agents=mock.MagicMock(**{"running.return_value": False}))
 
     def create(self, **kwargs):
         return self.ns["_get_or_create_live_session"]("fresh", "D1", user_id="UKIRK", **kwargs)
@@ -710,6 +711,18 @@ class EvictionTest(unittest.TestCase):
         self.create()
         self.assertEqual(["old"], self.closed)
 
+    def test_a_session_with_a_running_background_subagent_is_never_taken(self):
+        self.ns["_live_sessions"]["old"].background_agents.running.return_value = True
+        self.create()
+        self.assertEqual(["new"], self.closed)
+
+    def test_when_every_idle_session_runs_a_subagent_a_new_thread_is_refused(self):
+        for live in self.ns["_live_sessions"].values():
+            live.background_agents.running.return_value = True
+        with self.assertRaises(self.ns["_SessionsFull"]):
+            self.create()
+        self.assertEqual([], self.closed)
+
     def test_any_turn_takes_the_oldest_waiter_but_never_a_waking_one(self):
         self.waiting = {"old", "new"}
         self.ns["_live_sessions"]["old"].waking = True
@@ -727,7 +740,8 @@ class WorkSlotWaitTest(unittest.TestCase):
             proc = mock.MagicMock()
             proc.poll.return_value = None
             self.ns["_live_sessions"][thread] = mock.MagicMock(
-                proc=proc, review=False, waking=False, turn_lock=threading.Lock())
+                proc=proc, review=False, waking=False, turn_lock=threading.Lock(),
+                background_agents=mock.MagicMock(**{"running.return_value": False}))
         for live in self.ns["_live_sessions"].values():
             live.turn_lock.acquire()
 
@@ -738,6 +752,9 @@ class WorkSlotWaitTest(unittest.TestCase):
         self.assertTrue(self.ns["_work_slot_open"]("fresh"))
         self.ns["_live_sessions"]["b"].waking = True
         self.assertFalse(self.ns["_work_slot_open"]("fresh"), "a waking session is never evictable")
+        self.ns["_live_sessions"]["b"].waking = False
+        self.ns["_live_sessions"]["b"].background_agents.running.return_value = True
+        self.assertFalse(self.ns["_work_slot_open"]("fresh"), "nor one whose background subagent runs")
 
     def test_it_returns_once_a_turn_ends(self):
         def sleep(seconds):
@@ -1084,6 +1101,32 @@ class ClaudeNoticeResumeTest(unittest.TestCase):
         self.assertEqual(deadlines[0], deadlines[1], "the deadline is set once, not per retry")
         self.assertLessEqual(deadlines[0], time.monotonic() + self.ns["NOTICE_SLOT_WAIT"])
         self.assertGreaterEqual(deadlines[0], before + self.ns["NOTICE_SLOT_WAIT"])
+
+    def test_retries_post_the_admission_queue_note_at_most_once(self):
+        attempts = []
+
+        def full_twice(thread_ts, channel, **kwargs):
+            attempts.append(kwargs)
+            if len(attempts) < 3:
+                raise self.ns["_SessionsFull"]()
+            return self.session
+
+        class FullAdmission:
+            def acquire(self, on_queued=None):
+                if on_queued is not None:
+                    on_queued()
+                return True
+
+            def release(self):
+                pass
+
+        self.ns["_turn_admission"] = FullAdmission()
+        self.ns["_post_queue_notice"] = mock.MagicMock()
+        self.ns["_get_or_create_live_session"] = full_twice
+        self.ns["_wait_for_work_slot"] = lambda thread, deadline: True
+        self.notice()
+        self.assertEqual(3, len(attempts))
+        self.assertEqual(1, self.ns["_post_queue_notice"].call_count)
 
     def test_a_config_change_during_the_wait_leaves_the_note(self):
         def full_once(*args, **kwargs):

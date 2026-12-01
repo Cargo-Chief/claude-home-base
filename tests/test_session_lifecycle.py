@@ -406,6 +406,13 @@ class BackgroundAgentsTest(unittest.TestCase):
         agents.observe(notified("a"))
         self.assertTrue(agents.running())
         agents.observe(notified("b"))
+        self.assertTrue(agents.running(), "the owner wakes after the turn to act on the result")
+        agents.observe({"type": "result"})
+        self.assertFalse(agents.running())
+
+    def test_a_notification_for_an_unknown_task_starts_no_wake(self):
+        agents = BackgroundAgents()
+        agents.observe(notified("never-started"))
         self.assertFalse(agents.running())
 
     def test_shell_awaited_subagent_owned_and_ambient_tasks_are_ignored(self):
@@ -432,6 +439,17 @@ class BackgroundAgentsAgeTest(unittest.TestCase):
         clock.now = 59
         self.assertTrue(agents.running())
         clock.now = 60
+        self.assertFalse(agents.running())
+
+    def test_a_wake_whose_result_never_comes_stops_counting(self):
+        clock = FakeClock()
+        agents = BackgroundAgents(max_age=60, clock=clock)
+        agents.observe(started("a"))
+        clock.now = 10
+        agents.observe(notified("a"))
+        clock.now = 69
+        self.assertTrue(agents.running())
+        clock.now = 70
         self.assertFalse(agents.running())
 
 if __name__ == "__main__":
