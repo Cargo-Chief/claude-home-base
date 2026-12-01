@@ -780,6 +780,12 @@ class HandlerTest(unittest.TestCase):
         missing = {name for name, text in texts.items() if text not in REFUSAL_REPLIES} - {"BUSY_REPLY", "USAGE_HINT"}
         self.assertEqual(set(), missing)
         self.assertIn("QUEUE_FULL_REPLY", replies)
+        self.assertIn("QUEUE_TIMEOUT_REPLY", replies)
+
+    def test_the_notice_window_outlasts_a_deferred_review(self):
+        from review_fallback import DEFER_WINDOW_SECONDS
+        queue_wait, review_runtime, poll = 3600, 45 * 60, 60
+        self.assertGreater(NOTICE_WINDOW_SECONDS, DEFER_WINDOW_SECONDS + queue_wait + review_runtime + poll)
 
     def test_every_refusal_reply_round_trips_through_the_mention(self):
         for reply in REFUSAL_REPLIES:

@@ -74,16 +74,20 @@ preflight. Keep broadly useful transport improvements separable so they can be p
   guards against misattribution, not a hostile turn: the bound is that a wake runs only as the
   thread's own recorded person with fixed text and `review_notice` authority. Claude records carry `channel`, `user` and `saved_at` like Codex ones, and an old bare-id
   record names no one. Reviews queue (bounded) for their own session slot
-  (`_review_slots`) and never evict; work eviction never takes a `waking` session or a thread with a
-  recent request (`_waiting_threads`); with nothing evictable a new thread gets `SESSIONS_FULL_REPLY`
-  (`_SessionsFull`), so that session is still live when the hand-back comes. A forwarded reply or a
-  handoff (`evict_waiting`) may still evict a waiter, since refusing a one-shot turn loses it. A peer's
+  (`_review_slots`) and never evict; work eviction (`_eviction_candidates`) never takes a `waking`
+  session, takes a thread with a recent request (`_waiting_threads`) only after every other idle one, and
+  never takes one its hand-back could not resume (`_unresumable_waiters`, which reuses `_notice_room` and
+  `_claude_notice_user`: change them together); with nothing evictable a
+  new thread gets `SESSIONS_FULL_REPLY` (`_SessionsFull`), while a notice waits up to `NOTICE_SLOT_WAIT`
+  for a slot (`_wait_for_work_slot`, sharing `_eviction_candidates`), re-checks its peer and room
+  (`_notice_still_admitted`, else `idle_config_changed`), and only past the wait leaves `idle_full`. A peer's
   refusal mentions a peer-bot requester (`_to_requester`) and ends the wait like a hand-back
   (`refusal_reason`, `_refused_back`, `refused` in the notice); keep `REFUSAL_REPLIES` complete when a
-  refusal reply is added. A notice spawns a Claude process only to resume the session id it validated
+  refusal reply is added, and ship it to both agents together: a peer whose list lacks the text never
+  ends its wait. A notice spawns a Claude process only to resume the session id it validated
   (`resume_claude`, passed as `resume_session`, which alone lifts `existing_only` in
   `_get_or_create_live_session`; there the record must still name that id, channel and person, or it
-  raises `_NoLiveSession`). It never evicts a waiter and never uses another person's process. Every
+  raises `_NoLiveSession`). It never uses another person's process. Every
   idle fallback on that path goes through `_post_notice_idle`, which audits and posts. It never
   starts a Codex session (`resume_only` in `_run_openai_fallback`, checked by `_codex_resumes_as` at
   run time, mid-turn limit replay included). Its processes run as `process_user`, the thread's
