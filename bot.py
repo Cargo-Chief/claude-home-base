@@ -89,7 +89,8 @@ from cargo_chief_safety import (
     jira_wrapper_read_only,
     parse_quick_result,
     quick_lane_config,
-    quick_turn_commands,
+    quick_context,
+    quick_lookup_commands,
     quick_turn_env,
     reply_leaks_secret,
     work_snapshot,
@@ -791,11 +792,12 @@ QUEUED_WORK_POLL = 10
 _work_queue: list = []
 _work_queue_lock = threading.Lock()
 # Quick turns and queued work a "stop" in their thread can cancel.
-_quick_cancels: dict[str, threading.Event] = {}
+_quick_cancels: dict[str, set] = {}
 QUEUED_WORK_EXPIRED = "No work session freed up within a day, so I dropped this. Ask me again when you're ready."
 QUICK_LANE_SLOTS = 2  # concurrent quick-answer turns, separate from work sessions
 QUICK_LANE_QUEUE_WAIT = 60  # seconds a message waits for a quick slot before taking the normal path
 QUICK_LANE_POLL = 2
+QUICK_LOOKUP_TIMEOUT = 15
 _quick_slots = threading.BoundedSemaphore(QUICK_LANE_SLOTS)
 _review_slots = ReviewSlots(REVIEW_SESSION_SLOTS, max_waiting=REVIEW_QUEUE_DEPTH)
 
@@ -3027,18 +3029,45 @@ def _quick_lane_for(event: dict, thread_ts: str, channel: str, *, harness_turn: 
     return _quick_lane()
 
 
-def _quick_snapshot(root) -> str:
-    """This agent's live sessions and worktree bundles, for a quick turn to answer from."""
+def _quick_snapshot(root) -> dict:
+    """This agent's session counts and worktree bundles, for a quick turn to answer from."""
     with _live_sessions_lock:
-        sessions = [
-            (ts, live.channel, live.turn_lock.locked()) for ts, live in _live_sessions.items()
-            if not live.review and live.proc.poll() is None
-        ]
-    return work_snapshot(root, sessions)
+        busy = [live.turn_lock.locked() for live in _live_sessions.values()
+                if not live.review and live.proc.poll() is None]
+    return work_snapshot(root, busy)
+
+
+def _quick_lookups(text: str, root, env: dict, cancelled: threading.Event) -> dict:
+    """Run the harness's fixed read lookups for a message; each result is capped text, or why it failed."""
+    results = {}
+    for label, cmd in quick_lookup_commands(text, root, github=github_wrapper_downscopes(root),
+                                            jira=jira_wrapper_read_only(root)):
+        if cancelled.is_set():
+            break
+        try:
+            done = subprocess.run(cmd, capture_output=True, text=True, timeout=QUICK_LOOKUP_TIMEOUT, env=env,
+                                  cwd=root, stdin=subprocess.DEVNULL)
+            output = done.stdout if done.returncode == 0 else "lookup failed"
+        except (OSError, subprocess.SubprocessError):
+            output = "lookup failed"
+        results[label] = output[:QUICK_LOOKUP_LIMIT]
+    return results
+
+
+def _register_quick_cancel(thread_ts: str, cancel: threading.Event, add: bool) -> None:
+    """Track a quick turn or queued message so a "stop" in its thread reaches it."""
+    with _live_sessions_lock:
+        events = _quick_cancels.setdefault(thread_ts, set())
+        if add:
+            events.add(cancel)
+            return
+        events.discard(cancel)
+        if not events:
+            del _quick_cancels[thread_ts]
 
 
 def _run_quick_turn(*, lane, channel: str, thread_ts: str, user_id: str, room_policy, prompt: str,
-                    cancelled: threading.Event) -> str:
+                    message: str, cancelled: threading.Event) -> str:
     """Run one read-only quick turn: "answered", "skipped", "stopped" or "handoff" (any failure hands off)."""
     if not _quick_slots.acquire(timeout=QUICK_LANE_QUEUE_WAIT):
         audit_logger.info("QUICK_TURN | CHANNEL:%s | THREAD:%s | USER:%s | OUTCOME:busy", channel, thread_ts, user_id)
@@ -3046,21 +3075,21 @@ def _run_quick_turn(*, lane, channel: str, thread_ts: str, user_id: str, room_po
     outcome, posted = "handoff", False
     try:
         root = room_policy.root
-        docs = root / "docs"
         try:
             validate_existing_thread_workspace(root, channel=channel, thread=thread_ts)
         except SafetyError:
             # Only a thread with no workspace yet gets one; an existing one keeps its saved session.
             prepare_thread_workspace(root, channel=channel, thread=thread_ts)
-        commands = quick_turn_commands(
-            root, github=github_wrapper_downscopes(root), jira=jira_wrapper_read_only(root))
-        cmd = build_quick_command(lane, commands=commands, identity_prompt=_identity_prompt())
         env = quick_turn_env(os.environ, root=root, user=user_id, channel=channel, thread=thread_ts)
-        full_prompt = f"{_quick_snapshot(root)}\n\n{prompt}"
+        context = quick_context(_quick_snapshot(root), _quick_lookups(message, root, env, cancelled))
+        if cancelled.is_set():
+            outcome = "stopped"
+            return "stopped"
+        cmd = build_quick_command(lane, identity_prompt=_identity_prompt())
         proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                                text=True, cwd=docs, env=env, start_new_session=True)
+                                text=True, cwd=root / "docs", env=env, start_new_session=True)
         deadline = time.monotonic() + lane.timeout
-        stdout, pending = None, full_prompt
+        stdout, pending = None, f"{prompt}\n\n{context}"
         while stdout is None:
             try:
                 stdout, _ = proc.communicate(pending, timeout=QUICK_LANE_POLL)
@@ -3084,9 +3113,9 @@ def _run_quick_turn(*, lane, channel: str, thread_ts: str, user_id: str, room_po
             # Never post a reply that carried a secret; the normal path answers instead.
             outcome = "leaked"
             return "handoff"
-        if answer:
+        for chunk in chunk_message(answer) if answer else []:
+            post_response(channel, chunk, thread_ts=thread_ts)
             posted = True
-            post_response(channel, answer, thread_ts=thread_ts)
         return outcome
     except Exception as exc:
         logger.warning(f"Quick turn failed in {thread_ts}: {type(exc).__name__}")
@@ -3427,15 +3456,16 @@ def process_message_async(
             authority, sender_id=user_id, sender_name=sender_name, channel_id=channel,
             permission_mode=room_policy.permission_mode, message=text_for_envelope, thread_context=context,
         )
-        with _live_sessions_lock:
-            _quick_cancels[thread_ts] = quick_cancel
+        _register_quick_cancel(thread_ts, quick_cancel, add=True)
         try:
             outcome = _run_quick_turn(lane=lane, channel=channel, thread_ts=thread_ts, user_id=process_user,
-                                      room_policy=room_policy, prompt=quick_prompt, cancelled=quick_cancel)
+                                      room_policy=room_policy, prompt=quick_prompt,
+                                      message=event.get("text", ""), cancelled=quick_cancel)
         finally:
-            with _live_sessions_lock:
-                if _quick_cancels.get(thread_ts) is quick_cancel:
-                    del _quick_cancels[thread_ts]
+            _register_quick_cancel(thread_ts, quick_cancel, add=False)
+        if quick_cancel.is_set():
+            # A stop that landed after the turn's own checks still drops the message.
+            outcome = "stopped"
         if outcome == "skipped" and (has_existing_session or has_live_process):
             # The thread's own session decides what it ignores; a skip never drops its message.
             outcome = "handoff"
@@ -3923,21 +3953,19 @@ def process_message_async(
             first_route = False
             continue
         if wait_for_slot:
-            with _live_sessions_lock:
-                _quick_cancels[thread_ts] = quick_cancel
+            _register_quick_cancel(thread_ts, quick_cancel, add=True)
             try:
                 state = _wait_in_work_queue(thread_ts, notice_slot_deadline, quick_cancel, front=queue_waited)
             finally:
-                with _live_sessions_lock:
-                    if _quick_cancels.get(thread_ts) is quick_cancel:
-                        del _quick_cancels[thread_ts]
+                _register_quick_cancel(thread_ts, quick_cancel, add=False)
             queue_waited = True
             if state != "ready":
-                if state == "expired":
+                note = {"expired": QUEUED_WORK_EXPIRED, "full": SESSIONS_FULL_REPLY}.get(state)
+                if note:
                     try:
-                        slack_client.chat_postMessage(channel=channel, thread_ts=thread_ts, text=QUEUED_WORK_EXPIRED)
+                        slack_client.chat_postMessage(channel=channel, thread_ts=thread_ts, text=note)
                     except Exception as exc:
-                        logger.warning(f"Could not post the expiry note in {thread_ts}: {type(exc).__name__}")
+                        logger.warning(f"Could not post the queue note in {thread_ts}: {type(exc).__name__}")
                 logger.info(f"Queued work for thread {thread_ts} ended: {state}")
                 return
             if not _queued_work_still_admitted(user_id, channel, room_policy):
@@ -4374,9 +4402,9 @@ def _maybe_stop_from_message(event: dict) -> bool:
     with _live_sessions_lock:
         session = _live_sessions.get(thread_ts)
         openai_process = _openai_processes.get(thread_ts)
-        quick_cancel = _quick_cancels.get(thread_ts)
-    if quick_cancel is not None:
-        # A quick answer in progress, or work queued for a slot, ends here too.
+        quick_cancels = list(_quick_cancels.get(thread_ts, ()))
+    for quick_cancel in quick_cancels:
+        # Quick answers in progress, and work queued for a slot, end here too.
         quick_cancel.set()
     if openai_process and openai_process.poll() is None:
         with _live_sessions_lock:
@@ -4404,7 +4432,7 @@ def _maybe_stop_from_message(event: dict) -> bool:
                 text="Stopped: stopped the active governed delegate",
             )
             return True
-        if quick_cancel is not None:
+        if quick_cancels:
             slack_client.chat_postMessage(
                 channel=event.get("channel"), thread_ts=thread_ts,
                 text="Stopped: dropped the quick answer or queued request in this thread",

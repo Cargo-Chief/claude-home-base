@@ -116,18 +116,17 @@ preflight. Keep broadly useful transport improvements separable so they can be p
   ends, a Claude process a timeout could not kill, and Claude background subagents still running
   after their turn ended
 - The quick-answer lane (`quick_lane` in config, off when absent) runs a person's message first as a
-  one-shot `claude -p --restricted` turn in the root's `docs` repo (`build_quick_command`,
-  `quick_turn_env`, `quick_turn_commands`, `QUICK_DENY_RULES`, `work_snapshot`) from
-  `process_message_async`, after the route claim and envelope and before provider and session choice
-  (`_quick_lane_for`, `_run_quick_turn`). It never takes a work slot; a thread with an idle session
-  skips it. Its outcome is `answered`, `skipped`, `stopped` or `handoff` (`parse_quick_result`,
-  `QUICK_HANDOFF_MARKER`), and every failure hands off. A handed-off message that finds every session
-  busy queues in order instead of getting `SESSIONS_FULL_REPLY` (`quick_handed_off`,
-  `_wait_in_work_queue`, `_queued_work_still_admitted`), and `stop` reaches it (`_quick_cancels`).
-  `--restricted` ignores the user settings that carry the credential rails, so the turn brings its own
-  denies, and a reply carrying an environment secret is dropped (`reply_leaks_secret`). A command added
-  to its list must take no option that runs a program or reads outside the docs repo: that is why
-  `git` is not on it. See README
+  one-shot `claude -p --restricted` turn in the root's `docs` repo with Read, Grep and Glob only
+  (`build_quick_command`, `quick_turn_env`, `QUICK_DENY_RULES`) from `process_message_async`, after the
+  route claim and envelope and before provider and session choice (`_quick_lane_for`,
+  `_run_quick_turn`). GitHub, Jira and local work reach it only as harness-built JSON data
+  (`quick_lookup_commands`, `work_snapshot`, `quick_context`). Never give it Bash: every command form
+  tried leaked (git options ran programs and read any file, gh `--jq` printed tokens). It never takes a
+  work slot; a thread with an idle session skips it. Its outcome is `answered`, `skipped`, `stopped` or
+  `handoff` (`parse_quick_result`, `QUICK_HANDOFF_MARKER`), and every failure hands off. A handed-off
+  message that finds every session busy queues in order instead of getting `SESSIONS_FULL_REPLY`
+  (`quick_handed_off`, `_wait_in_work_queue`, `_queued_work_still_admitted`), and `stop` reaches every
+  quick turn and queued message in its thread (`_quick_cancels`, `_register_quick_cancel`). See README
 - A turn's handoff claim (`thread_handoff.py`) is taken by `_take_handoff` inside the turn lock
   and acted on by `_start_handoff` after the turn completes. The handoff turn is never an approver
   and cannot hand off again. The coupled pieces are:

@@ -1744,6 +1744,7 @@ class QuickLaneRoutingTest(unittest.TestCase):
             _work_queue=[],
             _work_queue_lock=threading.Lock(),
             _quick_cancels={},
+            _register_quick_cancel=lambda thread, cancel, add: None,
             needs_relevance_prefix=lambda **kwargs: False,
             relevance_prefix=lambda name, bot, **kwargs: "RELEVANCE\n",
             _queued_work_still_admitted=lambda user, channel, policy: True,
@@ -1828,6 +1829,23 @@ class QuickLaneRoutingTest(unittest.TestCase):
         self.queue_states = ["cancelled"]
         self.message()
         self.assertEqual(["queued"], self.posts)
+        self.assertEqual([], self.sent)
+
+    def test_a_stop_after_the_quick_turn_still_drops_the_message(self):
+        def answer_then_stopped(**kwargs):
+            kwargs["cancelled"].set()
+            return "handoff"
+
+        self.ns["_run_quick_turn"] = answer_then_stopped
+        self.message()
+        self.assertEqual(([], []), (self.created, self.sent))
+
+    def test_a_queue_that_filled_while_noting_gets_the_busy_reply(self):
+        self.outcome = "handoff"
+        self.full_until(99)
+        self.queue_states = ["full"]
+        self.message()
+        self.assertEqual(["queued", "busy"], self.posts)
         self.assertEqual([], self.sent)
 
     def test_a_full_queue_gets_the_busy_reply(self):

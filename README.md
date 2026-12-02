@@ -258,21 +258,20 @@ Harness turns (review requests, hand-backs, handoffs, forwarded replies), button
 Codex threads and a Claude limit pause never use it (`_quick_lane_for`). Up to `QUICK_LANE_SLOTS` (2)
 run at once; a message that finds them busy for `QUICK_LANE_QUEUE_WAIT` (60 s) takes the normal path.
 
-The turn is `claude -p --restricted` run in the root's `docs` repo, so the file tools and the reads
-the CLI auto-allows reach the docs and the workspace instructions, never the repos, worktrees, `work/`
-or other threads' workspaces. User and project settings are ignored, the tools are Read, Grep, Glob and
-Bash, and `--permission-mode dontAsk` refuses any Bash command outside an exact list
-(`quick_turn_commands`): the curated search, `gh pr view|list|diff` through the App wrapper with a
-read-only token, and `jira_service.py get|search|comments|transitions` with
-`CARGO_CHIEF_JIRA_READ_ONLY`. GitHub and Jira are left out when their wrappers do not honour the
-read-only request. There is no `git`: its options can run programs and read any file. The harness
-puts a work snapshot in the prompt instead (`work_snapshot`: live sessions busy or idle, and each
-worktree bundle's branches, uncommitted counts, last commits and the head of its `TASK.md`).
-`QUICK_DENY_RULES` refuses credential-bearing file names and redirects. No rule can stop `$VAR`
-expansion, so the harness drops a reply that carries a secret from the turn's environment, whole,
-reversed or as any 16-character slice (`reply_leaks_secret`), instead of posting it. The environment
-has no AWS identity, Slack or service secrets, and no `CARGO_CHIEF_*` launcher state; Claude's own
-login token stays because the CLI needs it.
+The turn is `claude -p --restricted` run in the root's `docs` repo with only Read, Grep and Glob:
+no shell, so no command can be shaped to print a secret or reach outside. The file tools reach the
+docs and the workspace instructions, never the repos, worktrees, `work/` or other threads' workspaces;
+user and project settings are ignored, `--permission-mode dontAsk` refuses anything else, and
+`QUICK_DENY_RULES` refuses credential-bearing file names. Everything else it needs, the harness looks
+up itself with fixed arguments and passes in as JSON data after the envelope (`quick_context`): a
+work snapshot (`work_snapshot`: how many sessions are working or idle, and each worktree bundle's
+branches, read from the git HEAD files without running git, and the head of its `TASK.md`), the
+agent's open Jira tickets, and up to three `CN-` tickets and two Cargo-Chief PR links the message
+names (`quick_lookup_commands`, with a read-only GitHub token and `CARGO_CHIEF_JIRA_READ_ONLY`; GitHub
+or Jira is skipped when its wrapper does not honour the read-only request). The environment has no AWS
+identity, Slack or service secrets, and no `CARGO_CHIEF_*` launcher state; as defense in depth a reply
+carrying a secret from it, whole, reversed or as any 16-character slice, is dropped
+(`reply_leaks_secret`).
 
 Outside a DM an unmentioned message always carries the relevance rule. The turn answers, replies
 `SKIP`, or ends with `QUICK_HANDOFF_MARKER`; a skip in a thread that already has a session goes to that
