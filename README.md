@@ -309,7 +309,9 @@ they skip the reply-route claim, and they post no queue note. The resume note (`
 relevance rule and the quick lane, never steers a running turn (it waits, like a peer), keeps a handoff
 thread's `handoff_from`, and cannot hand off (`from_handoff`); a redelivered message keeps the relevance rule
 and the quick lane, as it had live. An entry stays in the journal until the turn that replaces it starts, a
-failed write never leaves an orphan, and an unreadable journal is kept aside as `turn-journal.json.corrupt-*`.
+failed write never leaves an orphan or brings back the entry it replaced, an unparseable journal is kept
+aside as `turn-journal.json.corrupt-*`, and one that cannot be read or set aside is left untouched for the run.
+A resume note still waiting at a second restart goes again as a note (`note` in the entry).
 Review, review-notice and peer turns are not journaled, and a forwarded reply leaves the journal
 (`_journal_forget`). A message steered into a running turn is covered by that turn's resume only if the CLI
 took it before the restart, and a message the receiver acknowledged in the instant before the restart, before

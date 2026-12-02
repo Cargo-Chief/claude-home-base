@@ -3335,6 +3335,7 @@ def _journaled(func):
                 "add", event, handoff_from=handoff_from,
                 attempt=(restart_resume or {}).get("attempt", 0),
                 replaces=(restart_resume or {}).get("replaces"),
+                note=bool((restart_resume or {}).get("note")),
             )
         previous = getattr(_journal_turn, "entry", None)
         _journal_turn.entry = entry
@@ -5466,19 +5467,16 @@ def _recover_thread(plan: dict, restarted_at: str) -> None:
             slack_client.chat_postMessage(channel=channel, thread_ts=thread_ts, text=note)
         except Exception as exc:
             logger.warning(f"Could not post the restart note in {thread_ts}: {type(exc).__name__}")
-    if resume:
-        event = {key: value for key, value in resume["event"].items() if key != "files"}
-        event["text"] = RESTART_RESUME_NOTE.format(at=restarted_at)
-        process_message_async(
-            event, handoff_from=resume.get("handoff_from"),
-            restart_resume={"at": restarted_at, "attempt": resume["attempt"] + 1, "replaces": resume["id"],
-                            "note": True},
-        )
-    for entry in redeliver:
-        process_message_async(
-            dict(entry["event"]), handoff_from=entry.get("handoff_from"),
-            restart_resume={"at": restarted_at, "attempt": entry["attempt"] + 1, "replaces": entry["id"]},
-        )
+    for entry in ([resume] if resume else []) + redeliver:
+        # A running turn resumes with the note; a note that was still waiting goes again as a note, never as a person's message.
+        note = entry is resume or bool(entry.get("note"))
+        event = {key: value for key, value in entry["event"].items() if not (note and key == "files")}
+        if note:
+            event["text"] = RESTART_RESUME_NOTE.format(at=restarted_at)
+        restart = {"at": restarted_at, "attempt": entry["attempt"] + 1, "replaces": entry["id"]}
+        if note:
+            restart["note"] = True
+        process_message_async(event, handoff_from=entry.get("handoff_from"), restart_resume=restart)
 
 
 def main():

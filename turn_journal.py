@@ -28,26 +28,38 @@ class TurnJournal:
         self._path = Path(path)
         self._lock = threading.Lock()
         self._entries: dict[str, dict] = {}
+        # Set when the previous run's journal could not be read or set aside: this run writes nothing over it.
+        self._frozen = False
 
     def start(self) -> list[dict]:
         """What the previous run left behind. Each stays recorded until the turn that replaces it starts
         (``add(..., replaces=)``) or it is removed, so a second restart before then finds it again."""
         with self._lock:
             try:
-                data = json.loads(self._path.read_text(encoding="utf-8"))
-                previous = [entry for entry in data.get("entries", []) if _valid(entry)]
+                text = self._path.read_text(encoding="utf-8")
             except FileNotFoundError:
-                previous = []
-            except (OSError, ValueError, AttributeError, TypeError):
-                # Kept aside for a person to read, never overwritten.
-                os.replace(self._path, self._path.with_name(f"{self._path.name}.corrupt-{int(time.time())}"))
-                previous = []
+                text = None
+            except OSError:
+                self._frozen = True
+                raise
+            previous = []
+            if text is not None:
+                try:
+                    data = json.loads(text)
+                    previous = [entry for entry in data.get("entries", []) if _valid(entry)]
+                except (ValueError, AttributeError, TypeError):
+                    # Kept aside for a person to read, never overwritten.
+                    try:
+                        os.replace(self._path, self._path.with_name(f"{self._path.name}.corrupt-{int(time.time())}"))
+                    except OSError:
+                        self._frozen = True
+                        raise
             self._entries = {entry["id"]: entry for entry in previous}
             self._write()
             return [json.loads(json.dumps(entry)) for entry in previous]
 
     def add(self, event: dict, *, handoff_from: str | None = None, attempt: int = 0,
-            replaces: str | None = None) -> str:
+            replaces: str | None = None, note: bool = False) -> str:
         entry_id = uuid.uuid4().hex
         entry = {
             "id": entry_id,
@@ -56,6 +68,7 @@ class TurnJournal:
             "thread_ts": event.get("thread_ts") or event.get("ts") or "",
             "handoff_from": handoff_from,
             "attempt": attempt,
+            "note": note,
             "state": "waiting",
             "status_ts": None,
             "added_at": time.time(),
@@ -66,10 +79,9 @@ class TurnJournal:
             try:
                 self._write()
             except Exception:
-                # A failed add leaves no orphan for a later write to persist, and the replaced entry stays.
+                # A failed add leaves no orphan for a later write to persist. The replaced entry stays gone:
+                # its turn runs now, and an unrecorded turn is better than one that runs twice.
                 del self._entries[entry_id]
-                if replaced is not None:
-                    self._entries[replaces] = replaced
                 raise
         return entry_id
 
@@ -99,6 +111,8 @@ class TurnJournal:
                 self._write()
 
     def _write(self) -> None:
+        if self._frozen:
+            return
         self._path.parent.mkdir(parents=True, exist_ok=True)
         tmp = self._path.with_name(f"{self._path.name}.{os.getpid()}.writing")
         try:

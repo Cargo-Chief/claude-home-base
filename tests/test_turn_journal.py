@@ -112,15 +112,43 @@ class JournalWriteFailureTest(unittest.TestCase):
 	def tearDown(self):
 		self.dir.cleanup()
 
-	def test_a_failed_add_leaves_no_orphan_and_keeps_what_it_would_replace(self):
+	def test_a_failed_add_leaves_no_orphan_and_never_brings_back_what_it_replaced(self):
 		old = self.journal.add(event("100.2"))
 		with mock.patch("turn_journal.json.dump", side_effect=OSError("disk full")):
 			with self.assertRaises(OSError):
 				self.journal.add(event("100.3"), replaces=old)
 		self.journal.add(event("100.4"))
 		kept = sorted(entry["event"]["ts"] for entry in json.loads(self.path.read_text())["entries"])
-		self.assertEqual(["100.2", "100.4"], kept, "the failed add is not persisted by a later write")
+		self.assertEqual(["100.4"], kept, "neither the failed add nor the entry whose turn now runs comes back")
 		self.assertEqual([], list(self.path.parent.glob("*.writing")), "no temp file with message text is left")
+
+
+class JournalStartFailureTest(unittest.TestCase):
+	def setUp(self):
+		self.dir = tempfile.TemporaryDirectory()
+		self.path = Path(self.dir.name) / "turn-journal.json"
+
+	def tearDown(self):
+		self.dir.cleanup()
+
+	def test_an_unreadable_journal_is_never_written_over(self):
+		self.path.write_text(json.dumps({"entries": []}))
+		journal = TurnJournal(self.path)
+		with mock.patch.object(Path, "read_text", side_effect=PermissionError("denied")):
+			with self.assertRaises(PermissionError):
+				journal.start()
+		journal.add(event("100.2"))
+		self.assertEqual({"entries": []}, json.loads(self.path.read_text()))
+		self.assertEqual([], list(self.path.parent.glob("*.corrupt-*")), "a read failure is not corruption")
+
+	def test_a_corrupt_journal_that_cannot_be_set_aside_is_never_written_over(self):
+		self.path.write_text("{not json")
+		journal = TurnJournal(self.path)
+		with mock.patch("turn_journal.os.replace", side_effect=OSError("busy")):
+			with self.assertRaises(OSError):
+				journal.start()
+		journal.add(event("100.2"))
+		self.assertEqual("{not json", self.path.read_text())
 
 
 class PlanRecoveryTest(unittest.TestCase):
@@ -196,7 +224,7 @@ class JournaledWrapperTest(unittest.TestCase):
 
 	def test_a_person_turn_is_journaled_for_its_lifetime(self):
 		self.wrapped({"ts": "1"}, handoff_from="9")
-		self.journal.add.assert_called_once_with({"ts": "1"}, handoff_from="9", attempt=0, replaces=None)
+		self.journal.add.assert_called_once_with({"ts": "1"}, handoff_from="9", attempt=0, replaces=None, note=False)
 		self.assertEqual("E1", self.calls[0][1], "the turn sees its own entry")
 		self.journal.remove.assert_called_once_with("E1")
 
@@ -214,9 +242,9 @@ class JournaledWrapperTest(unittest.TestCase):
 		self.journal.add.assert_not_called()
 
 	def test_a_restart_turn_replaces_the_entry_it_recovers(self):
-		self.wrapped({"ts": "1"}, restart_resume={"at": "now", "attempt": 1, "replaces": "OLD"})
-		self.journal.add.assert_called_once_with({"ts": "1"}, handoff_from=None, attempt=1, replaces="OLD")
-		self.assertEqual({"at": "now", "attempt": 1, "replaces": "OLD"}, self.calls[0][0][5])
+		self.wrapped({"ts": "1"}, restart_resume={"at": "now", "attempt": 1, "replaces": "OLD", "note": True})
+		self.journal.add.assert_called_once_with({"ts": "1"}, handoff_from=None, attempt=1, replaces="OLD", note=True)
+		self.assertEqual({"at": "now", "attempt": 1, "replaces": "OLD", "note": True}, self.calls[0][0][5])
 
 	def test_a_turn_the_shutdown_unwinds_keeps_its_entry(self):
 		def unwound_by_shutdown(*args):
@@ -278,6 +306,16 @@ class RecoverThreadTest(unittest.TestCase):
 		self.assertEqual(["parked"], self.posts)
 		self.assertEqual(["w"], [kwargs["restart_resume"]["replaces"] for _, kwargs in self.turns])
 		self.journal.remove.assert_called_once_with("r")
+
+	def test_a_resume_note_still_waiting_at_a_second_restart_goes_again_as_a_note(self):
+		waiting_note = self.full("n", "100.2", attempt=1)
+		waiting_note["note"] = True
+		waiting_note["event"]["text"] = "restarted at 13:29"
+		self.ns["_recover_thread"](self.plan(redeliver=[waiting_note]), "14:05")
+		[(sent, kwargs)] = self.turns
+		self.assertEqual("restarted at 14:05", sent["text"])
+		self.assertNotIn("files", sent)
+		self.assertEqual({"at": "14:05", "attempt": 2, "replaces": "n", "note": True}, kwargs["restart_resume"])
 
 	def test_a_resumed_handoff_thread_keeps_its_handoff_origin(self):
 		resume = self.full("r", "100.2")
