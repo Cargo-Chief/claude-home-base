@@ -83,7 +83,7 @@ class HandlePeerMentionTest(unittest.TestCase):
 		self.ns = load_functions(
 			("_handle_peer_mention",), _peer_turn_allowed=lambda thread: self.allowed, slack_client=slack,
 			PEER_LIMIT_NOTE="limit", _live_session_for=lambda thread, channel: self.session,
-			process_message_async=lambda event, **kwargs: self.delivered.append(kwargs),
+			process_message_async=lambda event, **kwargs: self.delivered.append(kwargs), PEER_QUICK_TAG="_(quick answer)_",
 			_run_peer_quick_turn=lambda event: self.quick.append(event),
 		)
 		self.event = {"user": "UPEER", "channel": "C1", "thread_ts": "1.0", "ts": "1.5", "text": "<@UME> on dev?"}
@@ -98,6 +98,19 @@ class HandlePeerMentionTest(unittest.TestCase):
 		self.ns["_handle_peer_mention"](self.event)
 		self.assertEqual([self.event], self.quick)
 		self.assertEqual([], self.delivered)
+
+	def test_a_peers_quick_answer_with_no_session_here_ends_the_exchange(self):
+		self.event["text"] = "<@UME> dev is free\n_(quick answer)_"
+		self.ns["_handle_peer_mention"](self.event)
+		self.assertEqual(([], []), (self.delivered, self.quick))
+		self.session = mock.MagicMock(user_id="UKIRK")
+		self.ns["_handle_peer_mention"](self.event)
+		self.assertEqual(1, len(self.delivered), "a live session still hears it")
+
+	def test_files_never_travel_with_a_peer_message(self):
+		self.event["files"] = [{"id": "F1"}]
+		self.ns["_handle_peer_mention"](self.event)
+		self.assertNotIn("files", self.quick[0])
 
 	def test_past_the_cap_nothing_runs_and_the_note_posts_once(self):
 		self.allowed = (False, True)
@@ -180,9 +193,10 @@ class PeerRoomsConfigTest(unittest.TestCase):
 		self.assertEqual(frozenset(), safety.peer_review_config({"peer_review": dict(self.BASE)}).peer_rooms)
 		rooms = safety.peer_review_config({"peer_review": dict(self.BASE, peer_rooms=["C94N0C69E", "G1"])}).peer_rooms
 		self.assertEqual(frozenset({"C94N0C69E", "G1"}), rooms)
-		for bad in (["D123"], "C1", [1], ["c1"]):
-			with self.assertRaises(SafetyError, msg=bad):
-				safety.peer_review_config({"peer_review": dict(self.BASE, peer_rooms=bad)})
+		for bad in (["D123"], "C1", [1], ["c1"], ["#eng"]):
+			config = safety.peer_review_config({"peer_review": dict(self.BASE, peer_rooms=bad, peer_bot_user_ids=["UPEER"])})
+			self.assertEqual(frozenset(), config.peer_rooms, bad)
+			self.assertEqual(frozenset({"UPEER"}), config.peer_bot_user_ids, "peer review keeps working")
 
 
 class PeerRoundTwoWiringTest(unittest.TestCase):

@@ -1936,3 +1936,43 @@ class PeerTurnRoutingTest(unittest.TestCase):
         self.ns["_get_or_create_live_session"] = gone
         self.peer()
         self.assertEqual(([], []), (self.posts, self.sent))
+
+
+class PeerTurnWaitsForIdleTest(unittest.TestCase):
+    """A peer's message to a busy session waits for the thread's turn, then runs as its own turn."""
+
+    def test_it_waits_once_then_runs_without_steering(self):
+        room = Room(review_only=False)
+        self.addCleanup(room.close)
+        session = FakeSession(locked=True)
+        session.user_id = "UKIRK"
+        thread_lock = threading.Lock()
+        thread_lock.acquire()
+        sent, waits, queued = [], [], []
+
+        def wait(thread_ts, queue_notice):
+            waits.append(queue_notice)
+            session.turn_lock.release()
+            thread_lock.release()
+
+        ns = load(
+            resolve_room_policy=lambda config, channel, user: room.policy,
+            peer_review_config=lambda config: mock.MagicMock(peer_bot_user_ids=frozenset({"UPEER"})),
+            _send_to_claude=lambda s, text: sent.append((text, s.turn_lock.locked())),
+            wait_for_turn_completion=lambda *args, **kwargs: True,
+            _take_handoff=lambda *args, **kwargs: None,
+            _openai_turn_lock=lambda thread: thread_lock,
+            _thread_turn_running=lambda thread: thread_lock.locked(),
+            _wait_for_thread_turn=wait,
+            _thread_uses_openai=lambda thread: False,
+            slack_client=mock.MagicMock(),
+        )
+        ns["_get_or_create_live_session"] = lambda *args, **kwargs: session
+        event = {"type": "app_mention", "user": "UPEER", "channel": "C1", "channel_type": "channel",
+                 "thread_ts": "5.1", "ts": "5.9", "text": "<@UME> done with dev"}
+        with mock.patch.dict(os.environ, ENV, clear=True):
+            ns["process_message_async"](event, peer_turn={"room_user": "UKIRK"})
+        self.assertEqual([None], waits, "one silent wait")
+        self.assertEqual(1, len(sent))
+        self.assertTrue(sent[0][1], "it ran inside its own turn, not steered into the person's")
+        self.assertFalse(thread_lock.locked())

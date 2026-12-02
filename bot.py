@@ -91,6 +91,7 @@ from cargo_chief_safety import (
     quick_lane_config,
     QUICK_LOOKUP_LIMIT,
     PEER_AGENTS_ENV,
+    QUICK_HANDOFF_MARKER,
     quick_context,
     quick_lookup_commands,
     quick_turn_env,
@@ -803,6 +804,7 @@ QUICK_LOOKUP_TIMEOUT = 10
 PEER_TURNS_PER_HOUR = 6  # peer-agent turns one thread may start in a rolling hour
 PEER_LIMIT_NOTE = "My peer agent and I have gone back and forth a lot in this thread; a person should take it from here."
 PEER_NO_WORK_NOTE = "I can't take work from another agent. Ask a person to give it to me."
+PEER_QUICK_TAG = "_(quick answer)_"  # marks a quick answer to a peer, which the peer never quick-answers
 _peer_turns: dict[str, list[float]] = {}
 _peer_turns_lock = threading.Lock()
 _peer_limit_noted: set[str] = set()
@@ -3131,9 +3133,11 @@ def _run_quick_turn(*, lane, channel: str, thread_ts: str, user_id: str, room_po
             outcome = "stopped"
             return "stopped"
         outcome, answer = parse_quick_result(stdout)
+        if peer and answer and outcome != "handoff":
+            answer = f"{answer}\n{PEER_QUICK_TAG}"
         if peer and outcome == "handoff":
-            # Nothing picks up a peer's request, so it is told plainly instead of "picking it up".
-            answer = PEER_NO_WORK_NOTE
+            # Nothing picks up a peer's request: a deliberate hand-off says so plainly, a failure says nothing.
+            answer = PEER_NO_WORK_NOTE if QUICK_HANDOFF_MARKER in stdout else ""
         if answer and reply_leaks_secret(answer, env):
             # Never post a reply that carried a secret; the normal path answers instead.
             outcome = "leaked"
@@ -3186,6 +3190,11 @@ def _handle_peer_mention(event: dict) -> None:
         return
     event = {key: value for key, value in event.items() if key != "files"}
     session = _live_session_for(thread_ts, channel)
+    if session is None and PEER_QUICK_TAG in event.get("text", ""):
+        # A peer's quick answer with no session here to hear it ends the exchange; quick lanes never chat.
+        audit_logger.info("PEER_TURN | CHANNEL:%s | THREAD:%s | PEER:%s | OUTCOME:quick_reply_dropped",
+                          channel, thread_ts, peer)
+        return
     if session is not None:
         audit_logger.info("PEER_TURN | CHANNEL:%s | THREAD:%s | PEER:%s | OUTCOME:session", channel, thread_ts, peer)
         process_message_async(event, peer_turn={"room_user": session.user_id})
@@ -3766,7 +3775,7 @@ def process_message_async(
                             _defer_review(review_admission)
                             return
                     # A review already said it was queued, so it waits for a turn without a second note.
-                    _turn_admission.acquire(None if review else admission_queue_notice)
+                    _turn_admission.acquire(None if review or peer_turn else admission_queue_notice)
                     turn_admitted = True
                     if not review:
                         held_thread_lock = _take_thread_turn(thread_ts)

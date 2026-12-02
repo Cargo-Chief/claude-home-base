@@ -131,7 +131,8 @@ preflight. Keep broadly useful transport improvements separable so they can be p
   `process_message_async` gate). Its mention is heard only in `peer_review.peer_rooms` (`_peer_room`) and
   goes to `_handle_peer_mention`: this thread's live Claude session gets it as `peer_turn`, or else a
   read-only quick turn (`_run_peer_quick_turn`; `peer=True` skips the workspace and swaps a hand-off for
-  `PEER_NO_WORK_NOTE`). The `peer_turn` bypasses in `process_message_async` sit beside the `review_notice`
+  `PEER_NO_WORK_NOTE` only when the marker was written; its answers end in `PEER_QUICK_TAG`, and a tagged
+  mention with no live session is dropped, so ship both agents together). The `peer_turn` bypasses in `process_message_async` sit beside the `review_notice`
   ones: route claim, relevance prefix, notify, room and process user, `existing_only`, the owner re-check,
   `from_handoff`, the Codex refusal on every pass, no steering (it reroutes until idle), the limit-replay
   branch and the `_NoLiveSession` exit; change them together. `peer_agent` authority is never an approver;

@@ -271,7 +271,8 @@ def peer_review_config(config: object) -> PeerReviewConfig:
         raise SafetyError("peer_review.github_logins must map Slack user IDs to GitHub logins")
     rooms = raw.get("peer_rooms", [])
     if not isinstance(rooms, list) or not all(isinstance(room, str) and _PEER_ROOM_RE.fullmatch(room) for room in rooms):
-        raise SafetyError("peer_review.peer_rooms must be a list of Slack channel IDs")
+        # A bad optional list turns peer talk off without taking peer review down with it.
+        rooms = []
     return PeerReviewConfig(
         self_github_login=login, peer_bot_user_ids=frozenset(peers), max_reviews_per_pr=cap,
         github_logins=dict(logins), peer_rooms=frozenset(rooms),
