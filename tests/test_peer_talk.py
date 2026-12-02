@@ -171,7 +171,7 @@ class PeerWiringTest(unittest.TestCase):
 	def test_a_peer_turn_never_spawns_a_session_or_hands_off(self):
 		process = ast.unparse(bot_function("process_message_async"))
 		self.assertIn("existing_only=bool(review_notice) and (not resume_claude) or bool(peer_turn)", process)
-		self.assertEqual(2, process.count("from_handoff=bool(handoff_from or review_notice or peer_turn)"))
+		self.assertEqual(2, process.count("from_handoff=bool(handoff_from or review_notice or peer_turn or restart_note)"))
 		self.assertIn("peer_agent=bool(peer_turn)", process)
 		self.assertLess(process.index("if peer_turn and use_openai:"), process.index("_run_openai_fallback("))
 
@@ -204,7 +204,7 @@ class PeerRoundTwoWiringTest(unittest.TestCase):
 		self.process = ast.unparse(bot_function("process_message_async"))
 
 	def test_a_peer_waits_instead_of_steering_a_running_turn(self):
-		steer = self.process.index("if session and session.turn_lock.locked() and peer_turn:\n                raise _RerouteAfterTurn()")
+		steer = self.process.index("if session and session.turn_lock.locked() and (peer_turn or restart_note):\n                raise _RerouteAfterTurn()")
 		self.assertLess(steer, self.process.index("session.turn_senders.add(user_id)"))
 
 	def test_a_peer_is_rechecked_against_codex_on_every_pass_and_never_replays_there(self):

@@ -355,7 +355,7 @@ class BotTurnStructureTest(unittest.TestCase):
         self.assertLess(notice, process.index("elif not authority.allows(user_id) or _is_peer_bot(user_id):"))
         self.assertIn("if user_id not in peer_ids:", process[notice:notice + 300])
         self.assertIn("review_notice=review_notice['pr'] if review_notice else None", process)
-        self.assertEqual(2, process.count("from_handoff=bool(handoff_from or review_notice or peer_turn)"))
+        self.assertEqual(2, process.count("from_handoff=bool(handoff_from or review_notice or peer_turn or restart_note)"))
         self.assertLess(process.index("if review_notice and use_openai and (_get_openai_session(thread_ts) is None or resume_claude):"),
                         process.index("_run_openai_fallback("))
         self.assertIn("process_user = (review_notice or peer_turn)['room_user'] if review_notice or peer_turn else user_id", process)

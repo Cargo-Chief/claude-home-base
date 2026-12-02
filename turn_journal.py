@@ -36,7 +36,11 @@ class TurnJournal:
             try:
                 data = json.loads(self._path.read_text(encoding="utf-8"))
                 previous = [entry for entry in data.get("entries", []) if _valid(entry)]
-            except (FileNotFoundError, json.JSONDecodeError, AttributeError, TypeError):
+            except FileNotFoundError:
+                previous = []
+            except (OSError, ValueError, AttributeError, TypeError):
+                # Kept aside for a person to read, never overwritten.
+                os.replace(self._path, self._path.with_name(f"{self._path.name}.corrupt-{int(time.time())}"))
                 previous = []
             self._entries = {entry["id"]: entry for entry in previous}
             self._write()
@@ -57,16 +61,25 @@ class TurnJournal:
             "added_at": time.time(),
         }
         with self._lock:
+            replaced = self._entries.pop(replaces or "", None)
             self._entries[entry_id] = entry
-            self._entries.pop(replaces or "", None)
-            self._write()
+            try:
+                self._write()
+            except Exception:
+                # A failed add leaves no orphan for a later write to persist, and the replaced entry stays.
+                del self._entries[entry_id]
+                if replaced is not None:
+                    self._entries[replaces] = replaced
+                raise
         return entry_id
 
-    def mark_running(self, entry_id: str | None) -> None:
+    def mark_running(self, entry_id: str | None, provider: str) -> None:
+        """The turn started on ``provider`` ("claude" or "codex"); only that provider's session can resume it."""
         with self._lock:
             entry = self._entries.get(entry_id or "")
-            if entry is not None and entry["state"] != "running":
+            if entry is not None and (entry["state"], entry.get("provider")) != ("running", provider):
                 entry["state"] = "running"
+                entry["provider"] = provider
                 self._write()
 
     def set_status(self, channel: str, thread_ts: str, status_ts: str | None) -> None:
@@ -88,10 +101,15 @@ class TurnJournal:
     def _write(self) -> None:
         self._path.parent.mkdir(parents=True, exist_ok=True)
         tmp = self._path.with_name(f"{self._path.name}.{os.getpid()}.writing")
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            json.dump({"version": 1, "entries": list(self._entries.values())}, handle)
-        os.replace(tmp, self._path)
+        try:
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+            os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                json.dump({"version": 1, "entries": list(self._entries.values())}, handle)
+            os.replace(tmp, self._path)
+        except BaseException:
+            tmp.unlink(missing_ok=True)
+            raise
 
 
 def _valid(entry: object) -> bool:
@@ -109,11 +127,11 @@ def _valid(entry: object) -> bool:
 def plan_recovery(entries: list[dict], has_session) -> list[dict]:
     """One plan per thread, in arrival order.
 
-    A plan has the thread's stale status lines, then exactly one of: ``park`` (its running turn was
-    already a recovery, so a person decides), or an optional ``resume`` entry (a running turn whose
-    session is saved) followed by ``redeliver`` entries (messages that never ran, or a running turn
-    with no saved session to resume, re-delivered as sent). ``dropped`` counts messages over the
-    re-delivery cap. ``entries`` is everything the thread left, for removing what nothing replaces.
+    A plan has the thread's stale status lines; ``park`` when its running turn was already a recovery
+    (a person decides whether it goes on), otherwise an optional ``resume`` entry (a running turn whose
+    provider still has its session: ``has_session(thread_ts, provider)``); then ``redeliver`` entries
+    (messages that never ran, and a running turn with nothing to resume, sent again as sent).
+    ``dropped`` counts messages over the re-delivery cap. ``entries`` is everything the thread left.
     """
     threads: dict[tuple[str, str], list[dict]] = {}
     for entry in sorted(entries, key=lambda item: (_ts(item), item.get("added_at", 0))):
@@ -128,11 +146,10 @@ def plan_recovery(entries: list[dict], has_session) -> list[dict]:
         running = [entry for entry in group if entry["state"] == "running"]
         waiting = [entry for entry in group if entry["state"] == "waiting"]
         if any(entry["attempt"] > 0 for entry in running):
+            # The recovery itself was cut off: it does not run a third time, but messages that never ran still do.
             plan["park"] = True
-            plans.append(plan)
-            continue
-        if running:
-            if has_session(thread_ts):
+        elif running:
+            if has_session(thread_ts, running[-1].get("provider", "claude")):
                 plan["resume"] = running[-1]
             else:
                 waiting = running + waiting
