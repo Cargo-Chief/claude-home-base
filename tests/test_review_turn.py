@@ -1769,12 +1769,14 @@ class QuickLaneRoutingTest(unittest.TestCase):
         self.assertEqual(([], []), (self.created, self.sent))
         self.assertEqual({}, self.ns["_quick_cancels"], "the stop hook is removed after the turn")
 
-    def test_an_unmentioned_channel_message_always_carries_the_relevance_rule(self):
+    def test_an_unmentioned_channel_message_carries_the_relevance_rule_and_gets_no_lookups(self):
         self.message(channel="C1", channel_type="channel")
         self.assertTrue(self.quick[0]["prompt"].startswith("RELEVANCE"))
+        self.assertFalse(self.quick[0]["lookups"], "a message that may not be for the agent costs no API calls")
         self.quick.clear()
         self.message(channel="C1", channel_type="channel", event_type="app_mention")
         self.assertFalse(self.quick[0]["prompt"].startswith("RELEVANCE"))
+        self.assertTrue(self.quick[0]["lookups"])
 
     def test_a_skip_is_silent_in_a_new_thread(self):
         self.outcome = "skipped"

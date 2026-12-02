@@ -89,6 +89,7 @@ from cargo_chief_safety import (
     jira_wrapper_read_only,
     parse_quick_result,
     quick_lane_config,
+    QUICK_LOOKUP_LIMIT,
     quick_context,
     quick_lookup_commands,
     quick_turn_env,
@@ -797,7 +798,7 @@ QUEUED_WORK_EXPIRED = "No work session freed up within a day, so I dropped this.
 QUICK_LANE_SLOTS = 2  # concurrent quick-answer turns, separate from work sessions
 QUICK_LANE_QUEUE_WAIT = 60  # seconds a message waits for a quick slot before taking the normal path
 QUICK_LANE_POLL = 2
-QUICK_LOOKUP_TIMEOUT = 15
+QUICK_LOOKUP_TIMEOUT = 10
 _quick_slots = threading.BoundedSemaphore(QUICK_LANE_SLOTS)
 _review_slots = ReviewSlots(REVIEW_SESSION_SLOTS, max_waiting=REVIEW_QUEUE_DEPTH)
 
@@ -3047,10 +3048,10 @@ def _quick_lookups(text: str, root, env: dict, cancelled: threading.Event) -> di
         try:
             done = subprocess.run(cmd, capture_output=True, text=True, timeout=QUICK_LOOKUP_TIMEOUT, env=env,
                                   cwd=root, stdin=subprocess.DEVNULL)
-            output = done.stdout if done.returncode == 0 else "lookup failed"
+            output = done.stdout if done.returncode == 0 and len(done.stdout) <= QUICK_LOOKUP_LIMIT else ""
         except (OSError, subprocess.SubprocessError):
-            output = "lookup failed"
-        results[label] = output[:QUICK_LOOKUP_LIMIT]
+            output = ""
+        results[label] = output
     return results
 
 
@@ -3067,7 +3068,7 @@ def _register_quick_cancel(thread_ts: str, cancel: threading.Event, add: bool) -
 
 
 def _run_quick_turn(*, lane, channel: str, thread_ts: str, user_id: str, room_policy, prompt: str,
-                    message: str, cancelled: threading.Event) -> str:
+                    message: str, cancelled: threading.Event, lookups: bool = True) -> str:
     """Run one read-only quick turn: "answered", "skipped", "stopped" or "handoff" (any failure hands off)."""
     if not _quick_slots.acquire(timeout=QUICK_LANE_QUEUE_WAIT):
         audit_logger.info("QUICK_TURN | CHANNEL:%s | THREAD:%s | USER:%s | OUTCOME:busy", channel, thread_ts, user_id)
@@ -3081,7 +3082,9 @@ def _run_quick_turn(*, lane, channel: str, thread_ts: str, user_id: str, room_po
             # Only a thread with no workspace yet gets one; an existing one keeps its saved session.
             prepare_thread_workspace(root, channel=channel, thread=thread_ts)
         env = quick_turn_env(os.environ, root=root, user=user_id, channel=channel, thread=thread_ts)
-        context = quick_context(_quick_snapshot(root), _quick_lookups(message, root, env, cancelled))
+        # Lookups cost Jira and GitHub calls, so a message that may not be for the agent gets none.
+        found = _quick_lookups(message, root, env, cancelled) if lookups else {}
+        context = quick_context(_quick_snapshot(root), found)
         if cancelled.is_set():
             outcome = "stopped"
             return "stopped"
@@ -3460,7 +3463,8 @@ def process_message_async(
         try:
             outcome = _run_quick_turn(lane=lane, channel=channel, thread_ts=thread_ts, user_id=process_user,
                                       room_policy=room_policy, prompt=quick_prompt,
-                                      message=event.get("text", ""), cancelled=quick_cancel)
+                                      message=event.get("text", ""), cancelled=quick_cancel,
+                                      lookups=not quick_prefix)
         finally:
             _register_quick_cancel(thread_ts, quick_cancel, add=False)
         if quick_cancel.is_set():
