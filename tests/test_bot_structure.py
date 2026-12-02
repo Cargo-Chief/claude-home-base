@@ -59,7 +59,7 @@ class BotTurnStructureTest(unittest.TestCase):
         source = ast.unparse(self._function("process_message_async"))
         self.assertIn(
             "notify = addressed_to_bot(event_type=event.get('type', ''), is_dm=is_dm) and "
-            "(not (review_notice or handoff_from or forward))",
+            "(not (review_notice or handoff_from or forward or peer_turn))",
             source,
         )
         self.assertIn("hold_thread_turn(_openai_turn_lock(thread_ts), queue_notice)", source)
@@ -184,7 +184,7 @@ class BotTurnStructureTest(unittest.TestCase):
             process,
         )
         self.assertIn("slot == 'queued' and (not _review_still_runnable(", process)
-        self.assertIn("_turn_admission.acquire(None if review else", process)
+        self.assertIn("_turn_admission.acquire(None if review or peer_turn else", process)
         self.assertIn("if review_slot_held:\n                _review_slots.release()", process)
 
     def test_a_woken_thread_is_unevictable_until_its_turn_runs(self):
@@ -344,21 +344,21 @@ class BotTurnStructureTest(unittest.TestCase):
 
     def test_review_turns_never_touch_reply_routes(self):
         process = ast.unparse(self._function("process_message_async"))
-        self.assertIn("elif not authority.allows(user_id):", process)
-        self.assertLess(process.index("if not review and (not handoff_from) and (not review_notice):"), process.index("_reply_routes.claim("))
+        self.assertIn("elif not authority.allows(user_id) or _is_peer_bot(user_id):", process)
+        self.assertLess(process.index("if not review and (not handoff_from) and (not review_notice) and (not peer_turn):"), process.index("_reply_routes.claim("))
         self.assertNotIn("_reply_routes.add", process)
         self.assertLess(process.index("raise _ReviewBusy()"), process.index("_send_to_claude(session, text)"))
 
     def test_a_review_notice_turn_is_the_peer_bot_with_no_routes_or_handoff(self):
         process = ast.unparse(self._function("process_message_async"))
-        notice = process.index("elif review_notice:")
-        self.assertLess(notice, process.index("elif not authority.allows(user_id):"))
+        notice = process.index("elif review_notice or peer_turn:")
+        self.assertLess(notice, process.index("elif not authority.allows(user_id) or _is_peer_bot(user_id):"))
         self.assertIn("if user_id not in peer_ids:", process[notice:notice + 300])
         self.assertIn("review_notice=review_notice['pr'] if review_notice else None", process)
-        self.assertEqual(2, process.count("from_handoff=bool(handoff_from or review_notice)"))
+        self.assertEqual(2, process.count("from_handoff=bool(handoff_from or review_notice or peer_turn)"))
         self.assertLess(process.index("if review_notice and use_openai and (_get_openai_session(thread_ts) is None or resume_claude):"),
                         process.index("_run_openai_fallback("))
-        self.assertIn("process_user = review_notice['room_user'] if review_notice else user_id", process)
+        self.assertIn("process_user = (review_notice or peer_turn)['room_user'] if review_notice or peer_turn else user_id", process)
         # Both notice runs of Codex are resume-only, as the thread's person.
         self.assertEqual(2, process.count("resume_only="))
         self.assertIn("resume_only=bool(review_notice)", process)
@@ -380,7 +380,7 @@ class BotTurnStructureTest(unittest.TestCase):
         self.assertIn("resume_claude = (review_notice or {}).get('resume_claude') or ''", process)
         self.assertIn("resume_session=resume_claude)", process)
         self.assertIn("thread_ts, channel, user_id=process_user,", process)
-        self.assertIn("if resume_claude and session.user_id != process_user:\n                        raise _NoLiveSession('other_user')", process)
+        self.assertIn("if (resume_claude or peer_turn) and session.user_id != process_user:\n                        raise _NoLiveSession('other_user')", process)
         self.assertIn("except _NoLiveSession:", process)
         factory = ast.unparse(self._function("_get_or_create_live_session"))
         self.assertLess(factory.index("raise _NoLiveSession()"), factory.index("_spawn_claude_process("))
