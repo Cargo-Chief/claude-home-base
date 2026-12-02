@@ -250,6 +250,32 @@ at startup, and refuses file transfer or transcript search. Additional Slack thr
 the two active turns and start automatically when capacity is available; requests are not
 discarded at the session cap.
 
+**Quick-answer lane.** With a `quick_lane` block in `model-config.json` (`model`, a Claude model;
+`effort`; optional `timeout`, 30–900 s, default 240), a person's message is first answered by a short
+read-only turn that never takes, closes or waits for a work slot. It applies to a new thread and to a
+thread whose session is mid-turn or closed; a thread whose session is idle goes to that session as
+before. Harness turns (review requests, hand-backs, handoffs, forwarded replies), button clicks, file
+uploads, Codex threads and a Claude limit pause never use it. Up to `QUICK_LANE_SLOTS` (2) run at once;
+a message that finds them busy for `QUICK_LANE_QUEUE_WAIT` (60 s) takes the normal path.
+
+The turn is `claude -p --restricted` in the workspace root: user and project settings are ignored,
+the file tools reach only the root, the tools are Read, Grep, Glob and Bash, and `--permission-mode
+dontAsk` refuses any Bash command outside an exact list (`quick_turn_commands`: the curated search,
+`git -C` reads, `gh pr view|list|checks|diff` through the App wrapper with a read-only token, and
+`jira_service.py get|search|comments|transitions` with `CARGO_CHIEF_JIRA_READ_ONLY`). GitHub and Jira
+are left out when their wrappers do not honour the read-only request. Commands the CLI itself treats
+as read-only also run, confined to the root, so `QUICK_DENY_RULES` refuses credential-bearing file
+names; because no rule can stop `$VAR` expansion, the harness drops a reply that carries a secret
+value from the turn's environment (`redact_secret_values`) instead of posting it. The environment has
+no AWS identity, Slack or service secrets, and no `CARGO_CHIEF_*` launcher state.
+
+The turn answers, replies `SKIP`, or ends with `QUICK_HANDOFF_MARKER`, and the message then takes the
+normal path: a steer into a mid-turn session, or a work session for a new or closed thread. A handed-off
+message that finds every work session busy is queued instead of refused (`QUEUED_WORK_NOTE`, once),
+waits up to `NOTICE_SLOT_WAIT` (`_wait_for_work_slot`), re-checks that its sender is still authorized,
+and past the wait posts `QUEUED_WORK_EXPIRED`. Any failure, timeout or unexpected result hands off, so
+the lane can only add an answer, never lose a message. Each turn writes a `QUICK_TURN` audit line.
+
 Thread sessions get a headless browser when it is installed: the harness passes the
 `@playwright/mcp` server pinned in `mcp/playwright/` with `--mcp-config`, headless, with an
 in-memory profile and WebMCP off. Unnamed snapshots and screenshots go to the thread's own

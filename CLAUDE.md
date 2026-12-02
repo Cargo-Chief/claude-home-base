@@ -114,6 +114,16 @@ preflight. Keep broadly useful transport improvements separable so they can be p
   Steering takes no lock; review turns never take it. Not covered: a message steered in as a turn
   ends, a Claude process a timeout could not kill, and Claude background subagents still running
   after their turn ended
+- The quick-answer lane (`quick_lane` in config, off when absent) runs a person's message first as a
+  one-shot `claude -p --restricted` turn (`build_quick_command`, `quick_turn_env`,
+  `quick_turn_commands`, `QUICK_DENY_RULES`) from `process_message_async`, after the route claim and
+  envelope and before provider and session choice (`_quick_lane_eligible`, `_run_quick_turn`). It
+  never takes a work slot; a thread with an idle session skips it. Its outcome is `answered`,
+  `skipped` or `handoff` (`parse_quick_result`, `QUICK_HANDOFF_MARKER`), and every failure hands off.
+  A handed-off message waits for a work slot instead of `SESSIONS_FULL_REPLY` (`quick_handed_off`,
+  `QUEUED_WORK_NOTE`). `--restricted` ignores the user settings that carry the credential rails, so the
+  turn brings its own denies, and a reply carrying an environment secret is dropped
+  (`redact_secret_values`). A Bash command added to its list must be read-only. See README
 - A turn's handoff claim (`thread_handoff.py`) is taken by `_take_handoff` inside the turn lock
   and acted on by `_start_handoff` after the turn completes. The handoff turn is never an approver
   and cannot hand off again. The coupled pieces are:
