@@ -1,0 +1,281 @@
+import ast
+import json
+import os
+from pathlib import Path
+import stat
+import sys
+import tempfile
+import threading
+import unittest
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).parents[1]))
+
+import cargo_chief_safety as safety
+from cargo_chief_safety import AuthorityPolicy, build_authority_envelope
+from turn_journal import MAX_REDELIVERIES, TurnJournal, plan_recovery
+
+BOT = Path(__file__).parents[1] / "bot.py"
+
+
+def bot_source(name):
+	tree = ast.parse(BOT.read_text(encoding="utf-8"))
+	node = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == name)
+	return ast.unparse(node)
+
+
+def load_functions(names, **namespace):
+	tree = ast.parse(BOT.read_text(encoding="utf-8"))
+	nodes = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in names]
+	ns = {"threading": threading, "functools": __import__("functools"), "plan_recovery": plan_recovery,
+	      "logger": mock.MagicMock(), "audit_logger": mock.MagicMock()}
+	ns.update(namespace)
+	exec(compile(ast.Module(body=nodes, type_ignores=[]), str(BOT), "exec"), ns)
+	return ns
+
+
+def event(ts, thread="100.1", text="hi", user="UKIRK"):
+	return {"type": "app_mention", "user": user, "channel": "C1", "channel_type": "channel",
+	        "thread_ts": thread, "ts": ts, "text": text, "blocks": ["dropped"]}
+
+
+class TurnJournalTest(unittest.TestCase):
+	def setUp(self):
+		self.dir = tempfile.TemporaryDirectory()
+		self.path = Path(self.dir.name) / "turn-journal.json"
+		self.journal = TurnJournal(self.path)
+		self.journal.start()
+
+	def tearDown(self):
+		self.dir.cleanup()
+
+	def entries(self):
+		return json.loads(self.path.read_text())["entries"]
+
+	def test_an_entry_lives_from_arrival_to_removal(self):
+		entry_id = self.journal.add(event("100.2"), handoff_from="99.9")
+		[entry] = self.entries()
+		self.assertEqual(("waiting", "100.1", "99.9", 0), (entry["state"], entry["thread_ts"], entry["handoff_from"], entry["attempt"]))
+		self.assertNotIn("blocks", entry["event"], "only the keys a re-delivery needs are kept")
+		self.journal.mark_running(entry_id)
+		self.journal.set_status("C1", "100.1", "100.3")
+		[entry] = self.entries()
+		self.assertEqual(("running", "100.3"), (entry["state"], entry["status_ts"]))
+		self.journal.remove(entry_id)
+		self.assertEqual([], self.entries())
+
+	def test_the_file_is_private(self):
+		self.journal.add(event("100.2"))
+		self.assertEqual(0o600, stat.S_IMODE(os.stat(self.path).st_mode))
+
+	def test_a_status_line_attaches_only_to_a_running_turn_in_that_thread(self):
+		waiting = self.journal.add(event("100.2"))
+		self.journal.set_status("C1", "100.1", "100.3")
+		self.assertIsNone(self.entries()[0]["status_ts"])
+		self.journal.mark_running(waiting)
+		self.journal.set_status("C2", "100.1", "100.3")
+		self.assertIsNone(self.entries()[0]["status_ts"])
+
+	def test_leftovers_survive_until_a_turn_replaces_them(self):
+		first = self.journal.add(event("100.2"))
+		self.journal.mark_running(first)
+		restarted = TurnJournal(self.path)
+		[left] = restarted.start()
+		self.assertEqual((first, "running"), (left["id"], left["state"]))
+		self.assertEqual(1, len(self.entries()), "a second restart before the resume still finds it")
+		restarted.add(event("100.2"), attempt=1, replaces=first)
+		[entry] = self.entries()
+		self.assertEqual(1, entry["attempt"])
+		self.assertNotEqual(first, entry["id"])
+
+	def test_a_corrupt_or_malformed_journal_starts_empty(self):
+		self.path.write_text("{not json")
+		self.assertEqual([], TurnJournal(self.path).start())
+		self.path.write_text(json.dumps({"entries": [{"id": "x", "state": "running"}, "junk"]}))
+		self.assertEqual([], TurnJournal(self.path).start())
+
+
+def entry(entry_id, ts, state="waiting", attempt=0, thread="100.1", status=None):
+	return {"id": entry_id, "event": {"ts": ts, "thread_ts": thread}, "channel": "C1", "thread_ts": thread,
+	        "handoff_from": None, "attempt": attempt, "state": state, "status_ts": status, "added_at": 0}
+
+
+class PlanRecoveryTest(unittest.TestCase):
+	def test_a_running_turn_with_a_saved_session_resumes_then_waiting_messages_follow_in_order(self):
+		entries = [entry("w2", "100.5"), entry("r", "100.2", "running", status="100.3"), entry("w1", "100.4")]
+		[plan] = plan_recovery(entries, lambda thread: True)
+		self.assertEqual("r", plan["resume"]["id"])
+		self.assertEqual(["w1", "w2"], [item["id"] for item in plan["redeliver"]])
+		self.assertEqual(["100.3"], plan["status"])
+		self.assertFalse(plan["park"])
+
+	def test_a_running_turn_with_no_saved_session_is_delivered_again_first(self):
+		[plan] = plan_recovery([entry("w", "100.4"), entry("r", "100.2", "running")], lambda thread: False)
+		self.assertIsNone(plan["resume"])
+		self.assertEqual(["r", "w"], [item["id"] for item in plan["redeliver"]])
+
+	def test_a_recovery_cut_off_again_parks_the_thread(self):
+		[plan] = plan_recovery([entry("r", "100.2", "running", attempt=1), entry("w", "100.4")], lambda thread: True)
+		self.assertEqual((True, None, []), (plan["park"], plan["resume"], plan["redeliver"]))
+		self.assertEqual(2, len(plan["entries"]))
+
+	def test_a_message_that_never_ran_is_redelivered_up_to_the_cap(self):
+		entries = [entry("ok", "100.2", attempt=MAX_REDELIVERIES - 1), entry("over", "100.3", attempt=MAX_REDELIVERIES)]
+		[plan] = plan_recovery(entries, lambda thread: True)
+		self.assertEqual(["ok"], [item["id"] for item in plan["redeliver"]])
+		self.assertEqual(1, plan["dropped"])
+
+	def test_each_thread_gets_its_own_plan(self):
+		plans = plan_recovery([entry("a", "100.2", thread="100.1"), entry("b", "200.2", thread="200.1")], lambda t: True)
+		self.assertEqual(["100.1", "200.1"], [plan["thread_ts"] for plan in plans])
+
+
+class RestartEnvelopeTest(unittest.TestCase):
+	def test_a_restart_turn_runs_as_the_person_but_never_as_an_approver(self):
+		authority = AuthorityPolicy(frozenset({"UKIRK"}), frozenset({"UKIRK"}))
+		text = build_authority_envelope(authority, sender_id="UKIRK", sender_name="Kirk", channel_id="C1",
+		                                permission_mode="auto", message="note", restart_resume="2026-12-02 13:29 PST")
+		payload = json.loads(text.split("\n")[1])
+		self.assertEqual(("authorized_operator", False), (payload["current_sender"]["authority"], payload["current_sender"]["named_approver"]))
+		self.assertEqual("2026-12-02 13:29 PST", payload["restart_resume_at"])
+
+	def test_an_unauthorized_person_gets_no_restart_turn(self):
+		with self.assertRaises(safety.SafetyError):
+			build_authority_envelope(AuthorityPolicy(frozenset({"UKIRK"}), frozenset()), sender_id="UGONE", sender_name="x",
+			                         channel_id="C1", permission_mode="auto", message="note", restart_resume="now")
+
+	def test_the_harness_prompt_explains_the_restart_turn(self):
+		source = Path(safety.__file__).read_text(encoding="utf-8")
+		self.assertIn("A turn whose envelope has restart_resume_at", source)
+		self.assertIn("never satisfies an approval gate: ask again", source)
+
+
+class JournaledWrapperTest(unittest.TestCase):
+	def setUp(self):
+		self.journal = mock.MagicMock()
+		self.journal.add.return_value = "E1"
+		self.calls = []
+		self.ns = load_functions({"_journaled", "_journal"}, _turn_journal=self.journal, _journal_turn=threading.local())
+
+		def turn(*args):
+			self.calls.append((args, getattr(self.ns["_journal_turn"], "entry", None)))
+
+		self.wrapped = self.ns["_journaled"](turn)
+
+	def test_a_person_turn_is_journaled_for_its_lifetime(self):
+		self.wrapped({"ts": "1"}, handoff_from="9")
+		self.journal.add.assert_called_once_with({"ts": "1"}, handoff_from="9", attempt=0, replaces=None)
+		self.assertEqual("E1", self.calls[0][1], "the turn sees its own entry")
+		self.journal.remove.assert_called_once_with("E1")
+
+	def test_an_exception_still_removes_the_entry(self):
+		def boom(*args):
+			raise RuntimeError("x")
+		with self.assertRaises(RuntimeError):
+			self.ns["_journaled"](boom)({"ts": "1"})
+		self.journal.remove.assert_called_once_with("E1")
+
+	def test_review_notice_and_peer_turns_are_never_journaled(self):
+		self.wrapped({"ts": "1"}, review_admission=object())
+		self.wrapped({"ts": "1"}, review_notice={"pr": "x"})
+		self.wrapped({"ts": "1"}, peer_turn={"room_user": "U"})
+		self.journal.add.assert_not_called()
+
+	def test_a_restart_turn_replaces_the_entry_it_recovers(self):
+		self.wrapped({"ts": "1"}, restart_resume={"at": "now", "attempt": 1, "replaces": "OLD"})
+		self.journal.add.assert_called_once_with({"ts": "1"}, handoff_from=None, attempt=1, replaces="OLD")
+		self.assertEqual({"at": "now", "attempt": 1, "replaces": "OLD"}, self.calls[0][0][5])
+
+	def test_a_journal_failure_never_breaks_the_turn(self):
+		self.journal.add.side_effect = OSError("disk")
+		self.wrapped({"ts": "1"})
+		self.assertEqual(1, len(self.calls))
+
+
+class RecoverThreadTest(unittest.TestCase):
+	def setUp(self):
+		self.journal = mock.MagicMock()
+		self.turns, self.posts, self.updates = [], [], []
+		slack = mock.MagicMock()
+		slack.chat_postMessage.side_effect = lambda **kwargs: self.posts.append(kwargs["text"])
+		self.ns = load_functions(
+			{"_recover_thread", "_journal"}, _turn_journal=self.journal, slack_client=slack,
+			_update_status_line=lambda channel, ts, text: self.updates.append((ts, text)),
+			process_message_async=lambda event, **kwargs: self.turns.append((event, kwargs)),
+			RESTART_STATUS_LINE="interrupted", RESTART_RESUMING_NOTE="resuming", RESTART_PARK_NOTE="parked",
+			RESTART_DROPPED_NOTE="dropped", RESTART_RESUME_NOTE="restarted at {at}",
+		)
+
+	def plan(self, **overrides):
+		base = {"channel": "C1", "thread_ts": "100.1", "status": [], "park": False, "resume": None,
+		        "redeliver": [], "dropped": 0, "entries": []}
+		base.update(overrides)
+		base["entries"] = base["entries"] or [item for item in [base["resume"], *base["redeliver"]] if item]
+		return base
+
+	def full(self, entry_id, ts, attempt=0):
+		item = entry(entry_id, ts, attempt=attempt)
+		item["event"] = event(ts)
+		item["event"]["files"] = [{"id": "F1"}]
+		return item
+
+	def test_a_resume_marks_the_status_line_says_so_and_resumes_before_redelivering(self):
+		resume, waiting = self.full("r", "100.2"), self.full("w", "100.4")
+		self.ns["_recover_thread"](self.plan(status=["100.3"], resume=resume, redeliver=[waiting]), "13:29")
+		self.assertEqual([("100.3", "interrupted")], self.updates)
+		self.assertEqual(["resuming"], self.posts)
+		(first, first_kwargs), (second, second_kwargs) = self.turns
+		self.assertEqual("restarted at 13:29", first["text"])
+		self.assertNotIn("files", first, "the resume note carries no attachments")
+		self.assertEqual({"at": "13:29", "attempt": 1, "replaces": "r"}, first_kwargs["restart_resume"])
+		self.assertEqual("hi", second["text"], "a message that never ran goes again as sent")
+		self.assertEqual({"at": "13:29", "attempt": 1, "replaces": "w"}, second_kwargs["restart_resume"])
+		self.journal.remove.assert_not_called()
+
+	def test_a_parked_thread_says_so_and_runs_nothing(self):
+		running = self.full("r", "100.2", attempt=1)
+		self.ns["_recover_thread"](self.plan(park=True, entries=[running]), "13:29")
+		self.assertEqual((["parked"], []), (self.posts, self.turns))
+		self.journal.remove.assert_called_once_with("r")
+
+	def test_messages_over_the_cap_leave_the_journal_before_anything_runs(self):
+		over, ok = self.full("over", "100.2", attempt=2), self.full("ok", "100.3")
+		order = []
+		self.journal.remove.side_effect = lambda entry_id: order.append(("remove", entry_id))
+		self.ns["process_message_async"] = lambda event, **kwargs: order.append(("turn", kwargs["restart_resume"]["replaces"]))
+		self.ns["_recover_thread"](self.plan(redeliver=[ok], dropped=1, entries=[over, ok]), "13:29")
+		self.assertEqual([("remove", "over"), ("turn", "ok")], order)
+		self.assertEqual(["dropped"], self.posts)
+
+
+class RestartWiringTest(unittest.TestCase):
+	def setUp(self):
+		self.source = BOT.read_text(encoding="utf-8")
+		self.process = bot_source("process_message_async")
+
+	def test_every_turn_goes_through_the_journal(self):
+		self.assertIn("\nprocess_message_async = _journaled(process_message_async)\n", self.source)
+
+	def test_a_turn_is_marked_running_just_before_either_provider_starts(self):
+		self.assertLess(self.process.index("_journal_running()\n                    audit_session_id, fallback_workspace = _run_openai_fallback("),
+		                self.process.index("_send_to_claude(session, text)\n                    if not wait_for_turn_completion("))
+		self.assertIn("_journal_running()\n                    _send_to_claude(session, text)\n                    if not wait_for_turn_completion(", self.process)
+
+	def test_a_forwarded_reply_leaves_the_journal(self):
+		self.assertIn("if forward:\n        _journal_forget()", self.process)
+
+	def test_a_restart_turn_skips_routes_the_relevance_rule_the_quick_lane_and_the_queue_note(self):
+		self.assertIn("(not peer_turn) and (not restart_resume):\n        route_result = _reply_routes.claim(", self.process)
+		self.assertIn("(not restart_resume) and needs_relevance_prefix(", self.process)
+		self.assertIn("harness_turn=bool(review or handoff_from or review_notice or peer_turn or forward or restart_resume)", self.process)
+		self.assertIn("restart_resume=(restart_resume or {}).get('at')", self.process)
+
+	def test_the_status_line_is_journaled_and_startup_recovers_once_ready(self):
+		self.assertIn("_journal('set_status', channel, thread_ts, result['ts'])", bot_source("_post_status_line"))
+		main = bot_source("main")
+		self.assertLess(main.index("interrupted = _journal('start') or []"), main.index("serve_http("))
+		self.assertIn("target=_recover_interrupted_turns, args=(interrupted, restarted_at)", main)
+
+
+if __name__ == "__main__":
+	unittest.main()

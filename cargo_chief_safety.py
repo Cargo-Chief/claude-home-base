@@ -160,11 +160,13 @@ def build_authority_envelope(
     handoff_from: str | None = None,
     review_notice: str | None = None,
     peer_agent: bool = False,
+    restart_resume: str | None = None,
 ) -> str:
     """Wrap untrusted Slack content in harness-authenticated sender metadata.
 
     A review requester in a review-only room never carries operator or approver authority. A turn
-    the agent's own handoff started carries the requester's operator authority, never approval.
+    the agent's own handoff started, or one home-base starts after a restart, carries the
+    requester's operator authority, never approval.
     """
     if review_requester or review_notice or peer_agent:
         if not sender_id:
@@ -174,7 +176,7 @@ def build_authority_envelope(
         named_approver = False
     elif not authority.allows(sender_id):
         raise SafetyError("cannot build an authority envelope for an unauthorized sender")
-    elif handoff_from:
+    elif handoff_from or restart_resume:
         named_approver = False
         sender_authority = "authorized_operator"
     else:
@@ -204,6 +206,8 @@ def build_authority_envelope(
         payload["handoff_from_thread"] = handoff_from
     if review_notice:
         payload["review_notice_pr"] = review_notice
+    if restart_resume:
+        payload["restart_resume_at"] = restart_resume
     return (
         "[CARGO_CHIEF_AUTHORITY_ENVELOPE v1]\n"
         + json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
@@ -1881,6 +1885,14 @@ def _build_harness_prompt(
         "in a DM; it answers from what it can see and takes no work from you. Mention it only when you need "
         "an answer, never to acknowledge, and never push to a branch or PR it opened: comment on the PR or "
         "ask.\n"
+        "- A turn whose envelope has restart_resume_at was started by home-base, not by a new message: "
+        "home-base restarted at that time while work in this thread was running or waiting, and this turn "
+        "picks it back up. Its untrusted_message is either home-base's resume note or the person's earlier "
+        "message delivered again because it never ran. Every process you had started (builds, test runs, "
+        "deploys, subagents, background jobs) was killed. Check where things stand before you continue, "
+        "redo nothing that already finished, and look again at anything that was mid-write (a deploy, a "
+        "push, a migration). The person's operator authority covers carrying on with the work, but the "
+        "turn never satisfies an approval gate: ask again in this thread.\n"
         "- A turn whose current_sender.authority is review_notice is a wake-up from home-base: "
         "the peer agent's review turn on the PR in review_notice_pr ended, or the peer declined the "
         "request (the message says which; a declined request left nothing on the PR and is not a "

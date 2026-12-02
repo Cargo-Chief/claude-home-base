@@ -127,6 +127,12 @@ preflight. Keep broadly useful transport improvements separable so they can be p
   message that finds every session busy queues in order instead of getting `SESSIONS_FULL_REPLY`
   (`quick_handed_off`, `_wait_in_work_queue`, `_queued_work_still_admitted`), and `stop` reaches every
   quick turn and queued message in its thread (`_quick_cancels`, `_register_quick_cancel`). See README
+- Person turns are journaled for their lifetime (`turn_journal.py`, `_journaled`, applied to
+  `process_message_async` by assignment so the source-loading tests get the bare function) and recovered
+  at startup (`_recover_interrupted_turns`, `_recover_thread`). The `restart_resume` bypasses in
+  `process_message_async` (route claim, relevance prefix, quick lane, notify, envelope) sit beside the
+  `handoff_from` ones, and `build_authority_envelope` treats both as operator-never-approver: change them
+  together. A new kind of harness turn must decide whether `_journaled` records it. See README
 - A listed peer bot is never a person (`_is_peer_bot` in `handle_mention`, `is_authorized` and the
   `process_message_async` gate). Its mention is heard only in `peer_review.peer_rooms` (`_peer_room`) and
   goes to `_handle_peer_mention`: this thread's live Claude session gets it as `peer_turn`, or else a

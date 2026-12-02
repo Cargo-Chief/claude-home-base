@@ -285,6 +285,27 @@ wait it posts `QUEUED_WORK_EXPIRED`. `stop` in the thread ends a running quick t
 (`_quick_cancels`). Any failure, timeout or unexpected result hands off, and a failure after part of an
 answer posted counts as answered. Each turn writes a `QUICK_TURN` audit line.
 
+**A restart picks interrupted work back up.** Every person turn, and every message waiting for one, is
+recorded in `turn-journal.json` in the state directory (`turn_journal.py`, private to the agent) from the
+moment it arrives until `process_message_async` returns; it is marked running when its Claude or Codex turn
+starts, along with its live status line. A restart kills the process without that cleanup, so what is left
+at startup is work the restart cut off. Once the receiver is ready (`_recover_interrupted_turns`), each
+thread gets one worker (`_recover_thread`) that marks the stuck status line `RESTART_STATUS_LINE`, then:
+
+- a turn that was running, with a saved session, resumes in that session with `RESTART_RESUME_NOTE`
+  after `RESTART_RESUMING_NOTE` posts;
+- a running turn with no saved session, and a message that never ran, is delivered again as sent;
+- a thread whose running turn was itself a recovery parks with `RESTART_PARK_NOTE` instead of trying a
+  third time, and a message re-delivered `MAX_REDELIVERIES` times is dropped with `RESTART_DROPPED_NOTE`.
+
+These turns run in order, as the person, with `restart_resume` in `process_message_async`: the envelope
+carries `restart_resume_at` and operator authority but never approval (a redelivered "approved" asks again),
+and they skip the reply-route claim, the relevance rule, the quick lane and the queue note. An entry stays
+in the journal until the turn that replaces it starts, so a second restart in between finds it again.
+Review, review-notice and peer turns are not journaled, and a forwarded reply leaves the journal
+(`_journal_forget`). A message steered into a running turn is covered by that turn's resume only if the
+CLI took it before the restart. Each thread writes a `RESTART_RECOVERY` audit line.
+
 **Peer agents talk to each other.** Two agents that list each other in
 `peer_review.peer_bot_user_ids` can coordinate related code and dev deploys by mentioning each other in a
 thread of a channel listed in `peer_review.peer_rooms` (channel ids; empty, absent or malformed means
