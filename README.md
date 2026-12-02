@@ -235,7 +235,7 @@ hand-back is being delivered (`LiveSession.waking`) is never chosen, nor one who
 is still running or whose owner is still acting on a finished one (`BackgroundAgents.running`, until
 the owner's next `result`, and never longer than 30 minutes). The hand-back's slot wait uses the same
 rule (`_eviction_candidates`). When the rule leaves nothing to evict, a new thread is refused with
-`SESSIONS_FULL_REPLY`. A hand-back that arrives after a restart, or finds no slot within 24 hours,
+`SESSIONS_FULL_REPLY`, unless the quick-answer lane handed it off, in which case it queues (below). A hand-back that arrives after a restart, or finds no slot within 24 hours,
 gets only the note. A turn stops after at
 most 15
 minutes without owner output; a native subagent's streamed events count as output, and so does an
@@ -249,6 +249,41 @@ slots forever; the status line and progress notices show a long turn is moving. 
 at startup, and refuses file transfer or transcript search. Additional Slack threads wait behind
 the two active turns and start automatically when capacity is available; requests are not
 discarded at the session cap.
+
+**Quick-answer lane.** With a `quick_lane` block in `model-config.json` (`model`, a Claude model;
+`effort`; optional `timeout`, 30–900 s, default 240), a person's message is first answered by a short
+read-only turn that never takes or closes a work slot. It applies to a new thread and to a thread
+whose session is mid-turn or closed; a thread whose session is idle goes to that session as before.
+Harness turns (review requests, hand-backs, handoffs, forwarded replies), button clicks, file uploads,
+Codex threads and a Claude limit pause never use it (`_quick_lane_for`). Up to `QUICK_LANE_SLOTS` (2)
+run at once; a message that finds them busy for `QUICK_LANE_QUEUE_WAIT` (60 s) takes the normal path.
+
+The turn is `claude -p --restricted` run in the root's `docs` repo with only Read, Grep and Glob:
+no shell, so no command can be shaped to print a secret or reach outside. The file tools reach the
+docs and the workspace instructions, never the repos, worktrees, `work/` or other threads' workspaces;
+user and project settings are ignored, `--permission-mode dontAsk` refuses anything else, and
+`QUICK_DENY_RULES` refuses credential-bearing file names. Everything else it needs, the harness looks
+up itself with fixed arguments and passes in as JSON data after the envelope (`quick_context`): a
+work snapshot (`work_snapshot`: how many sessions are working or idle, and each worktree bundle's
+branches, read from the git HEAD files without running git, and the head of its `TASK.md`), the
+agent's open Jira tickets, and up to three `CN-` tickets and two Cargo-Chief PR links the message
+names (`quick_lookup_commands`, with a read-only GitHub token and `CARGO_CHIEF_JIRA_READ_ONLY`; GitHub
+or Jira is skipped when its wrapper does not honour the read-only request). The environment has no AWS
+identity, Slack or service secrets, and no `CARGO_CHIEF_*` launcher state; as defense in depth a reply
+carrying a secret from it, whole, reversed or as any 16-character slice, is dropped
+(`reply_leaks_secret`).
+
+Outside a DM an unmentioned message always carries the relevance rule. The turn answers, replies
+`SKIP`, or ends with `QUICK_HANDOFF_MARKER`; a skip in a thread that already has a session goes to that
+session instead of being dropped. A handed-off message takes the normal path: a steer into a mid-turn
+session, or a work session for a new or closed thread. If every work session is busy it queues
+(`QUEUED_WORK_NOTE`, once) in order (`_wait_in_work_queue`; a message that loses the race for a freed
+slot goes back in at the front) for up to `NOTICE_SLOT_WAIT`, at most `QUEUED_WORK_MAX` (8) at once,
+beyond which it gets `SESSIONS_FULL_REPLY`. After the wait it runs only if its sender is still
+authorized and the room still resolves to the same policy (`_queued_work_still_admitted`); past the
+wait it posts `QUEUED_WORK_EXPIRED`. `stop` in the thread ends a running quick turn or drops queued work
+(`_quick_cancels`). Any failure, timeout or unexpected result hands off, and a failure after part of an
+answer posted counts as answered. Each turn writes a `QUICK_TURN` audit line.
 
 Thread sessions get a headless browser when it is installed: the harness passes the
 `@playwright/mcp` server pinned in `mcp/playwright/` with `--mcp-config`, headless, with an

@@ -80,7 +80,8 @@ preflight. Keep broadly useful transport improvements separable so they can be p
   every other idle one, and never takes one its hand-back could not resume (`_unresumable_waiters`, which reuses `_notice_room` and
   `_claude_notice_user`: change them together; `_notice_room` takes a `default_channel` thread only
   through `_known_default_thread`); with nothing evictable a
-  new thread gets `SESSIONS_FULL_REPLY` (`_SessionsFull`), while a notice waits up to `NOTICE_SLOT_WAIT`
+  new thread gets `SESSIONS_FULL_REPLY` (`_SessionsFull`) unless the quick-answer lane handed it off
+  (it then queues, below), while a notice waits up to `NOTICE_SLOT_WAIT`
   for a slot (`_wait_for_work_slot`, sharing `_eviction_candidates`), re-checks its peer and room
   (`_notice_still_admitted`, else `idle_config_changed`), and only past the wait leaves `idle_full`. A peer's
   refusal mentions a peer-bot requester (`_to_requester`) and ends the wait like a hand-back
@@ -114,6 +115,18 @@ preflight. Keep broadly useful transport improvements separable so they can be p
   Steering takes no lock; review turns never take it. Not covered: a message steered in as a turn
   ends, a Claude process a timeout could not kill, and Claude background subagents still running
   after their turn ended
+- The quick-answer lane (`quick_lane` in config, off when absent) runs a person's message first as a
+  one-shot `claude -p --restricted` turn in the root's `docs` repo with Read, Grep and Glob only
+  (`build_quick_command`, `quick_turn_env`, `QUICK_DENY_RULES`) from `process_message_async`, after the
+  route claim and envelope and before provider and session choice (`_quick_lane_for`,
+  `_run_quick_turn`). GitHub, Jira and local work reach it only as harness-built JSON data
+  (`quick_lookup_commands`, `work_snapshot`, `quick_context`). Never give it Bash: every command form
+  tried leaked (git options ran programs and read any file, gh `--jq` printed tokens). It never takes a
+  work slot; a thread with an idle session skips it. Its outcome is `answered`, `skipped`, `stopped` or
+  `handoff` (`parse_quick_result`, `QUICK_HANDOFF_MARKER`), and every failure hands off. A handed-off
+  message that finds every session busy queues in order instead of getting `SESSIONS_FULL_REPLY`
+  (`quick_handed_off`, `_wait_in_work_queue`, `_queued_work_still_admitted`), and `stop` reaches every
+  quick turn and queued message in its thread (`_quick_cancels`, `_register_quick_cancel`). See README
 - A turn's handoff claim (`thread_handoff.py`) is taken by `_take_handoff` inside the turn lock
   and acted on by `_start_handoff` after the turn completes. The handoff turn is never an approver
   and cannot hand off again. The coupled pieces are:
