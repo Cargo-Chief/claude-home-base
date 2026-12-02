@@ -91,7 +91,8 @@ from cargo_chief_safety import (
     quick_lane_config,
     quick_turn_commands,
     quick_turn_env,
-    redact_secret_values,
+    reply_leaks_secret,
+    work_snapshot,
     validate_parking_claim,
     validate_codex_runtime,
     write_private_json,
@@ -784,10 +785,17 @@ REVIEW_WAIT_PROTECTION = 7200  # seconds a review asker is evicted last, or neve
 NOTICE_SLOT_WAIT = 24 * 3600  # seconds a review hand-back waits for a work slot before leaving the note
 NOTICE_SLOT_POLL = 30
 SESSIONS_FULL_REPLY = "All my sessions are busy right now. Try again in a few minutes."
-QUEUED_WORK_NOTE = "Both of my work sessions are busy, so this is queued and starts as soon as one frees up."
+QUEUED_WORK_NOTE = "My work sessions are all busy, so this is queued and starts as soon as one frees up."
+QUEUED_WORK_MAX = 8  # handed-off messages that may wait for a work slot at once
+QUEUED_WORK_POLL = 10
+_work_queue: list = []
+_work_queue_lock = threading.Lock()
+# Quick turns and queued work a "stop" in their thread can cancel.
+_quick_cancels: dict[str, threading.Event] = {}
 QUEUED_WORK_EXPIRED = "No work session freed up within a day, so I dropped this. Ask me again when you're ready."
 QUICK_LANE_SLOTS = 2  # concurrent quick-answer turns, separate from work sessions
 QUICK_LANE_QUEUE_WAIT = 60  # seconds a message waits for a quick slot before taking the normal path
+QUICK_LANE_POLL = 2
 _quick_slots = threading.BoundedSemaphore(QUICK_LANE_SLOTS)
 _review_slots = ReviewSlots(REVIEW_SESSION_SLOTS, max_waiting=REVIEW_QUEUE_DEPTH)
 
@@ -3004,32 +3012,41 @@ def _quick_lane():
         return None
 
 
-def _quick_lane_eligible(event: dict, thread_ts: str, channel: str, *, harness_turn: bool, use_openai: bool,
-                         review_only: bool) -> bool:
-    """A person's message goes to the quick lane unless its thread has an idle session to take it."""
+def _quick_lane_for(event: dict, thread_ts: str, channel: str, *, harness_turn: bool, use_openai: bool,
+                    review_only: bool):
+    """The lane a person's message should go to first, or None: off, a harness turn, or an idle session's thread."""
     if harness_turn or use_openai or review_only or event.get("files") or event.get("harness_action"):
-        return False
-    if _limit_paused() or _quick_lane() is None:
-        return False
+        return None
+    if _limit_paused():
+        return None
     with _live_sessions_lock:
         live = _live_sessions.get(thread_ts)
     if (live is not None and live.proc.poll() is None and not live.review and live.channel == channel
             and not live.turn_lock.locked()):
-        return False
-    return True
+        return None
+    return _quick_lane()
 
 
-def _run_quick_turn(*, channel: str, thread_ts: str, user_id: str, room_policy, prompt: str) -> str:
-    """Run one read-only quick turn; returns "answered", "skipped" or "handoff" (any failure hands off)."""
-    lane = _quick_lane()
-    if lane is None:
-        return "handoff"
+def _quick_snapshot(root) -> str:
+    """This agent's live sessions and worktree bundles, for a quick turn to answer from."""
+    with _live_sessions_lock:
+        sessions = [
+            (ts, live.channel, live.turn_lock.locked()) for ts, live in _live_sessions.items()
+            if not live.review and live.proc.poll() is None
+        ]
+    return work_snapshot(root, sessions)
+
+
+def _run_quick_turn(*, lane, channel: str, thread_ts: str, user_id: str, room_policy, prompt: str,
+                    cancelled: threading.Event) -> str:
+    """Run one read-only quick turn: "answered", "skipped", "stopped" or "handoff" (any failure hands off)."""
     if not _quick_slots.acquire(timeout=QUICK_LANE_QUEUE_WAIT):
         audit_logger.info("QUICK_TURN | CHANNEL:%s | THREAD:%s | USER:%s | OUTCOME:busy", channel, thread_ts, user_id)
         return "handoff"
-    outcome = "handoff"
+    outcome, posted = "handoff", False
     try:
         root = room_policy.root
+        docs = root / "docs"
         try:
             validate_existing_thread_workspace(root, channel=channel, thread=thread_ts)
         except SafetyError:
@@ -3039,35 +3056,86 @@ def _run_quick_turn(*, channel: str, thread_ts: str, user_id: str, room_policy, 
             root, github=github_wrapper_downscopes(root), jira=jira_wrapper_read_only(root))
         cmd = build_quick_command(lane, commands=commands, identity_prompt=_identity_prompt())
         env = quick_turn_env(os.environ, root=root, user=user_id, channel=channel, thread=thread_ts)
+        full_prompt = f"{_quick_snapshot(root)}\n\n{prompt}"
         proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                                text=True, cwd=root, env=env, start_new_session=True)
-        try:
-            stdout, _ = proc.communicate(prompt, timeout=lane.timeout)
-        except subprocess.TimeoutExpired:
+                                text=True, cwd=docs, env=env, start_new_session=True)
+        deadline = time.monotonic() + lane.timeout
+        stdout, pending = None, full_prompt
+        while stdout is None:
             try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except OSError:
-                pass
-            proc.communicate()
-            outcome = "timeout"
-            return "handoff"
+                stdout, _ = proc.communicate(pending, timeout=QUICK_LANE_POLL)
+            except subprocess.TimeoutExpired:
+                pending = None
+                if cancelled.is_set() or time.monotonic() >= deadline:
+                    stop_process_tree(proc)
+                    for pipe in (proc.stdout, proc.stdin):
+                        try:
+                            if pipe:
+                                pipe.close()
+                        except OSError:
+                            pass
+                    outcome = "stopped" if cancelled.is_set() else "timeout"
+                    return "stopped" if cancelled.is_set() else "handoff"
+        if cancelled.is_set():
+            outcome = "stopped"
+            return "stopped"
         outcome, answer = parse_quick_result(stdout)
-        answer, leaked = redact_secret_values(answer, env)
-        if leaked:
+        if answer and reply_leaks_secret(answer, env):
             # Never post a reply that carried a secret; the normal path answers instead.
-            outcome = "redacted"
+            outcome = "leaked"
             return "handoff"
         if answer:
+            posted = True
             post_response(channel, answer, thread_ts=thread_ts)
         return outcome
     except Exception as exc:
         logger.warning(f"Quick turn failed in {thread_ts}: {type(exc).__name__}")
         outcome = f"failed_{type(exc).__name__}"
-        return "handoff"
+        # Once any of the answer reached the thread, answering again would repeat it.
+        return "answered" if posted else "handoff"
     finally:
         _quick_slots.release()
         audit_logger.info("QUICK_TURN | CHANNEL:%s | THREAD:%s | USER:%s | OUTCOME:%s",
                           channel, thread_ts, user_id, outcome)
+
+
+def _queued_work_still_admitted(user_id: str, channel: str, room_policy) -> bool:
+    """After a wait, the sender is still authorized and the room still resolves to the same policy."""
+    try:
+        return is_authorized(user_id) and resolve_room_policy(_load_model_config(), channel, user_id) == room_policy
+    except SafetyError:
+        return False
+
+
+def _wait_in_work_queue(thread_ts: str, deadline: float, cancelled: threading.Event, *, front: bool,
+                        sleep=time.sleep) -> str:
+    """Wait in order for a work slot: "ready", "expired", "cancelled", or "full" when the queue is at its cap.
+
+    A message that lost the race for a freed slot goes back in at the front.
+    """
+    ticket = object()
+    with _work_queue_lock:
+        if not front and len(_work_queue) >= QUEUED_WORK_MAX:
+            return "full"
+        if front:
+            _work_queue.insert(0, ticket)
+        else:
+            _work_queue.append(ticket)
+    try:
+        while True:
+            if cancelled.is_set():
+                return "cancelled"
+            if time.monotonic() >= deadline:
+                return "expired"
+            with _work_queue_lock:
+                first = _work_queue[0] is ticket
+            if first and _work_slot_open(thread_ts):
+                return "ready"
+            sleep(min(QUEUED_WORK_POLL, max(0.0, deadline - time.monotonic())))
+    finally:
+        with _work_queue_lock:
+            if ticket in _work_queue:
+                _work_queue.remove(ticket)
 
 
 def process_message_async(
@@ -3342,20 +3410,35 @@ def process_message_async(
 
     # A person's message is answered read-only first, unless an idle session in the thread can take it.
     quick_handed_off = False
-    if _quick_lane_eligible(event, thread_ts, channel,
-                            harness_turn=bool(review or handoff_from or review_notice or forward),
-                            use_openai=use_openai, review_only=room_policy.review_only):
-        quick_prompt = text
-        if thread_context is None and is_thread_reply:
+    quick_cancel = threading.Event()
+    lane = _quick_lane_for(event, thread_ts, channel,
+                           harness_turn=bool(review or handoff_from or review_notice or forward),
+                           use_openai=use_openai, review_only=room_policy.review_only)
+    if lane is not None:
+        # A fresh one-shot turn has no session context, so outside a DM an unmentioned message always
+        # carries the relevance rule.
+        quick_prefix = prefix
+        if not quick_prefix and not is_dm and event.get("type") != "app_mention":
+            quick_prefix = relevance_prefix(_get_channel_name(channel), BOT_DISPLAY_NAME)
+        context = thread_context
+        if context is None and is_thread_reply:
             context = _fetch_thread_context(channel, thread_ts, msg_ts)
-            if context:
-                quick_prompt = prefix + build_authority_envelope(
-                    authority, sender_id=user_id, sender_name=sender_name, channel_id=channel,
-                    permission_mode=room_policy.permission_mode, message=text_for_envelope,
-                    thread_context=context,
-                )
-        outcome = _run_quick_turn(channel=channel, thread_ts=thread_ts, user_id=process_user,
-                                  room_policy=room_policy, prompt=quick_prompt)
+        quick_prompt = quick_prefix + build_authority_envelope(
+            authority, sender_id=user_id, sender_name=sender_name, channel_id=channel,
+            permission_mode=room_policy.permission_mode, message=text_for_envelope, thread_context=context,
+        )
+        with _live_sessions_lock:
+            _quick_cancels[thread_ts] = quick_cancel
+        try:
+            outcome = _run_quick_turn(lane=lane, channel=channel, thread_ts=thread_ts, user_id=process_user,
+                                      room_policy=room_policy, prompt=quick_prompt, cancelled=quick_cancel)
+        finally:
+            with _live_sessions_lock:
+                if _quick_cancels.get(thread_ts) is quick_cancel:
+                    del _quick_cancels[thread_ts]
+        if outcome == "skipped" and (has_existing_session or has_live_process):
+            # The thread's own session decides what it ignores; a skip never drops its message.
+            outcome = "handoff"
         if outcome != "handoff":
             _clear_eyes(reaction_channel, reaction_msg_ts)
             return
@@ -3423,6 +3506,7 @@ def process_message_async(
     woken = None
     notice_slot_deadline = time.monotonic() + NOTICE_SLOT_WAIT
     queued_noted = False
+    queue_waited = False
     while True:
         if not first_route and not review:
             use_openai = _thread_uses_openai(thread_ts)
@@ -3760,15 +3844,25 @@ def process_message_async(
                 logger.info(f"Review hand-back for thread {thread_ts} is waiting for a work session")
                 wait_for_slot = True
             elif quick_handed_off:
-                # A message the quick lane handed on is work: it waits for a slot instead of being refused.
-                logger.info(f"Queued work for thread {thread_ts} until a work session frees up")
-                if not queued_noted:
-                    queued_noted = True
+                # A message the quick lane handed on is work: it queues for a slot instead of being refused.
+                with _work_queue_lock:
+                    queue_full = not queued_noted and len(_work_queue) >= QUEUED_WORK_MAX
+                if not queue_full:
+                    logger.info(f"Queued work for thread {thread_ts} until a work session frees up")
+                    if not queued_noted:
+                        queued_noted = True
+                        try:
+                            slack_client.chat_postMessage(channel=channel, thread_ts=thread_ts, text=QUEUED_WORK_NOTE)
+                        except Exception as exc:
+                            logger.warning(f"Could not post the queued note in {thread_ts}: {type(exc).__name__}")
+                    wait_for_slot = True
+                else:
+                    logger.info(f"Refused queued work for thread {thread_ts}: the work queue is full")
                     try:
-                        slack_client.chat_postMessage(channel=channel, thread_ts=thread_ts, text=QUEUED_WORK_NOTE)
+                        slack_client.chat_postMessage(channel=channel, thread_ts=thread_ts, text=SESSIONS_FULL_REPLY)
                     except Exception as exc:
-                        logger.warning(f"Could not post the queued note in {thread_ts}: {type(exc).__name__}")
-                wait_for_slot = True
+                        logger.warning(f"Could not post the busy reply in {thread_ts}: {type(exc).__name__}")
+                    return
             else:
                 logger.info(f"Refused new session for thread {thread_ts}: every work session is busy")
                 try:
@@ -3819,20 +3913,34 @@ def process_message_async(
             if not reroute and woken is not None and woken is not session:
                 woken.waking = False
 
-        if wait_for_slot:
+        if wait_for_slot and review_notice:
             if not _wait_for_work_slot(thread_ts, notice_slot_deadline):
-                if review_notice:
-                    _post_notice_idle(channel, thread_ts, review_notice, "idle_full")
-                else:
+                _post_notice_idle(channel, thread_ts, review_notice, "idle_full")
+                return
+            if not _notice_still_admitted(user_id, channel, thread_ts, room_user, room_policy):
+                _post_notice_idle(channel, thread_ts, review_notice, "idle_config_changed")
+                return
+            first_route = False
+            continue
+        if wait_for_slot:
+            with _live_sessions_lock:
+                _quick_cancels[thread_ts] = quick_cancel
+            try:
+                state = _wait_in_work_queue(thread_ts, notice_slot_deadline, quick_cancel, front=queue_waited)
+            finally:
+                with _live_sessions_lock:
+                    if _quick_cancels.get(thread_ts) is quick_cancel:
+                        del _quick_cancels[thread_ts]
+            queue_waited = True
+            if state != "ready":
+                if state == "expired":
                     try:
                         slack_client.chat_postMessage(channel=channel, thread_ts=thread_ts, text=QUEUED_WORK_EXPIRED)
                     except Exception as exc:
                         logger.warning(f"Could not post the expiry note in {thread_ts}: {type(exc).__name__}")
+                logger.info(f"Queued work for thread {thread_ts} ended: {state}")
                 return
-            if review_notice and not _notice_still_admitted(user_id, channel, thread_ts, room_user, room_policy):
-                _post_notice_idle(channel, thread_ts, review_notice, "idle_config_changed")
-                return
-            if not review_notice and not is_authorized(user_id):
+            if not _queued_work_still_admitted(user_id, channel, room_policy):
                 log_unauthorized(event)
                 return
             first_route = False
@@ -4266,6 +4374,10 @@ def _maybe_stop_from_message(event: dict) -> bool:
     with _live_sessions_lock:
         session = _live_sessions.get(thread_ts)
         openai_process = _openai_processes.get(thread_ts)
+        quick_cancel = _quick_cancels.get(thread_ts)
+    if quick_cancel is not None:
+        # A quick answer in progress, or work queued for a slot, ends here too.
+        quick_cancel.set()
     if openai_process and openai_process.poll() is None:
         with _live_sessions_lock:
             _openai_stopped.add(thread_ts)
@@ -4290,6 +4402,12 @@ def _maybe_stop_from_message(event: dict) -> bool:
             slack_client.chat_postMessage(
                 channel=event.get("channel"), thread_ts=thread_ts,
                 text="Stopped: stopped the active governed delegate",
+            )
+            return True
+        if quick_cancel is not None:
+            slack_client.chat_postMessage(
+                channel=event.get("channel"), thread_ts=thread_ts,
+                text="Stopped: dropped the quick answer or queued request in this thread",
             )
             return True
         return False  # nothing running here — treat as a normal message

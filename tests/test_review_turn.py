@@ -93,7 +93,7 @@ def load(**overrides):
     namespace.update({
         "json": json, "os": os, "re": re, "sys": sys, "time": time, "threading": threading,
         "tempfile": tempfile, "subprocess": subprocess, "Path": Path,
-        "_quick_lane_eligible": lambda *args, **kwargs: False,
+        "_quick_lane_for": lambda *args, **kwargs: None,
         "AuthorityPolicy": AuthorityPolicy, "RoomPolicy": RoomPolicy, "SafetyError": SafetyError,
         "ReviewAdmission": ReviewAdmission, "ThreadWorkspace": object, "LiveSession": object,
         "build_authority_envelope": build_authority_envelope,
@@ -1704,22 +1704,29 @@ class NoticeRoomTest(unittest.TestCase):
         self.assertEqual([("CENG", "1.0", "channel"), ("CENG", "2.0", "channel")], self.known)
 
 
+
 class QuickLaneRoutingTest(unittest.TestCase):
     """A person's message answered by the quick lane never reaches a work session; a hand-off queues for one."""
 
     def setUp(self):
         self.room = Room(review_only=False)
         self.addCleanup(self.room.close)
-        self.posts, self.sent, self.created, self.quick = [], [], [], []
+        self.posts, self.sent, self.created, self.quick, self.waits = [], [], [], [], []
         self.slack = mock.MagicMock()
         self.slack.chat_postMessage.side_effect = lambda **kwargs: self.posts.append(kwargs["text"])
         self.session = FakeSession()
         self.session.user_id = "UKIRK"
         self.outcome = "answered"
+        self.queue_states = []
+        self.existing_session = None
 
         def create(thread_ts, channel, **kwargs):
             self.created.append(kwargs)
             return self.session
+
+        def wait(thread, deadline, cancelled, front):
+            self.waits.append(front)
+            return self.queue_states.pop(0)
 
         self.ns = load(
             resolve_room_policy=lambda config, channel, user: self.room.policy,
@@ -1728,19 +1735,26 @@ class QuickLaneRoutingTest(unittest.TestCase):
             _take_handoff=lambda *args, **kwargs: None,
             _thread_uses_openai=lambda thread: False,
             _get_openai_session=lambda thread: None,
+            _get_session=lambda thread: self.existing_session,
             slack_client=self.slack,
             SESSIONS_FULL_REPLY="busy",
             QUEUED_WORK_NOTE="queued",
             QUEUED_WORK_EXPIRED="expired",
-            is_authorized=lambda user: True,
+            QUEUED_WORK_MAX=8,
+            _work_queue=[],
+            _work_queue_lock=threading.Lock(),
+            _quick_cancels={},
             needs_relevance_prefix=lambda **kwargs: False,
+            relevance_prefix=lambda name, bot, **kwargs: "RELEVANCE\n",
+            _queued_work_still_admitted=lambda user, channel, policy: True,
+            _wait_in_work_queue=wait,
         )
         self.ns["_get_or_create_live_session"] = create
-        self.ns["_quick_lane_eligible"] = lambda *args, **kwargs: True
+        self.ns["_quick_lane_for"] = lambda *args, **kwargs: "lane"
         self.ns["_run_quick_turn"] = lambda **kwargs: self.quick.append(kwargs) or self.outcome
 
-    def message(self):
-        event = {"type": "message", "user": "UKIRK", "channel": "D1", "channel_type": "im",
+    def message(self, channel="D1", channel_type="im", event_type="message"):
+        event = {"type": event_type, "user": "UKIRK", "channel": channel, "channel_type": channel_type,
                  "thread_ts": "5.1", "ts": "5.1", "text": "what are you working on?"}
         with mock.patch.dict(os.environ, ENV, clear=True):
             self.ns["process_message_async"](event)
@@ -1748,14 +1762,34 @@ class QuickLaneRoutingTest(unittest.TestCase):
     def test_an_answered_question_never_touches_a_work_session(self):
         self.message()
         self.assertEqual(1, len(self.quick))
-        self.assertEqual("UKIRK", self.quick[0]["user_id"])
+        self.assertEqual(("UKIRK", "lane"), (self.quick[0]["user_id"], self.quick[0]["lane"]))
         self.assertIn("CARGO_CHIEF_AUTHORITY_ENVELOPE", self.quick[0]["prompt"])
+        self.assertNotIn("RELEVANCE", self.quick[0]["prompt"], "a DM is always addressed to the agent")
         self.assertEqual(([], []), (self.created, self.sent))
+        self.assertEqual({}, self.ns["_quick_cancels"], "the stop hook is removed after the turn")
 
-    def test_a_skip_is_silent_too(self):
+    def test_an_unmentioned_channel_message_always_carries_the_relevance_rule(self):
+        self.message(channel="C1", channel_type="channel")
+        self.assertTrue(self.quick[0]["prompt"].startswith("RELEVANCE"))
+        self.quick.clear()
+        self.message(channel="C1", channel_type="channel", event_type="app_mention")
+        self.assertFalse(self.quick[0]["prompt"].startswith("RELEVANCE"))
+
+    def test_a_skip_is_silent_in_a_new_thread(self):
         self.outcome = "skipped"
         self.message()
         self.assertEqual(([], [], []), (self.created, self.sent, self.posts))
+
+    def test_a_skip_in_a_thread_with_a_session_goes_to_that_session(self):
+        self.outcome = "skipped"
+        self.existing_session = {"session_id": "claude-1"}
+        self.message()
+        self.assertEqual(1, len(self.sent), "the thread's own session decides what to ignore")
+
+    def test_a_stopped_quick_turn_ends_the_message(self):
+        self.outcome = "stopped"
+        self.message()
+        self.assertEqual(([], []), (self.created, self.sent))
 
     def test_a_hand_off_goes_to_a_work_session(self):
         self.outcome = "handoff"
@@ -1763,59 +1797,59 @@ class QuickLaneRoutingTest(unittest.TestCase):
         self.assertEqual(1, len(self.created))
         self.assertEqual(1, len(self.sent))
 
-    def test_a_hand_off_with_every_session_busy_queues_once_instead_of_refusing(self):
-        self.outcome = "handoff"
-        attempts, waited = [], []
+    def full_until(self, attempts_needed):
+        attempts = []
 
-        def full_twice(thread_ts, channel, **kwargs):
+        def full(thread_ts, channel, **kwargs):
             attempts.append(kwargs)
-            if len(attempts) < 3:
+            if len(attempts) < attempts_needed:
                 raise self.ns["_SessionsFull"]()
             return self.session
 
-        self.ns["_get_or_create_live_session"] = full_twice
-        self.ns["_wait_for_work_slot"] = lambda thread, deadline: waited.append(thread) or True
+        self.ns["_get_or_create_live_session"] = full
+        return attempts
+
+    def test_a_hand_off_with_every_session_busy_queues_once_and_retries_at_the_front(self):
+        self.outcome = "handoff"
+        self.full_until(3)
+        self.queue_states = ["ready", "ready"]
         self.message()
-        self.assertEqual(["5.1", "5.1"], waited)
+        self.assertEqual([False, True], self.waits, "a lost race goes back in at the front")
         self.assertEqual(["queued"], self.posts)
         self.assertEqual(1, len(self.sent))
 
-    def test_queued_work_past_the_deadline_says_so(self):
+    def test_queued_work_past_the_deadline_says_so_and_a_stop_is_silent(self):
         self.outcome = "handoff"
-
-        def full(thread_ts, channel, **kwargs):
-            raise self.ns["_SessionsFull"]()
-
-        self.ns["_get_or_create_live_session"] = full
-        self.ns["_wait_for_work_slot"] = lambda thread, deadline: False
+        self.full_until(99)
+        self.queue_states = ["expired"]
         self.message()
         self.assertEqual(["queued", "expired"], self.posts)
+        self.posts.clear()
+        self.queue_states = ["cancelled"]
+        self.message()
+        self.assertEqual(["queued"], self.posts)
         self.assertEqual([], self.sent)
 
-    def test_queued_work_from_a_person_no_longer_authorized_is_dropped(self):
+    def test_a_full_queue_gets_the_busy_reply(self):
         self.outcome = "handoff"
-        attempts = []
+        self.full_until(99)
+        self.ns["_work_queue"].extend(object() for _ in range(8))
+        self.message()
+        self.assertEqual(["busy"], self.posts)
+        self.assertEqual([], self.waits)
 
-        def full_once(thread_ts, channel, **kwargs):
-            attempts.append(kwargs)
-            if len(attempts) == 1:
-                raise self.ns["_SessionsFull"]()
-            return self.session
-
-        self.ns["_get_or_create_live_session"] = full_once
-        self.ns["_wait_for_work_slot"] = lambda thread, deadline: True
-        self.ns["is_authorized"] = lambda user: False
+    def test_queued_work_whose_room_changed_is_dropped(self):
+        self.outcome = "handoff"
+        attempts = self.full_until(2)
+        self.queue_states = ["ready"]
+        self.ns["_queued_work_still_admitted"] = lambda user, channel, policy: False
         self.message()
         self.assertEqual(1, len(attempts))
         self.assertEqual([], self.sent)
 
     def test_without_the_quick_lane_a_full_house_still_gets_the_busy_reply(self):
-        self.ns["_quick_lane_eligible"] = lambda *args, **kwargs: False
-
-        def full(thread_ts, channel, **kwargs):
-            raise self.ns["_SessionsFull"]()
-
-        self.ns["_get_or_create_live_session"] = full
+        self.ns["_quick_lane_for"] = lambda *args, **kwargs: None
+        self.full_until(99)
         self.message()
         self.assertEqual([], self.quick)
         self.assertEqual(["busy"], self.posts)
