@@ -344,6 +344,16 @@ class RunQuickTurnTest(unittest.TestCase):
 		self.run_turn()
 		self.assertEqual(["1.0"], self.prepared, "an existing workspace keeps its saved session")
 
+	def test_a_reply_prefix_goes_on_the_first_chunk_only(self):
+		self.proc = FakeProc(result("It is on dev, all done."))
+		policy = mock.MagicMock(root=self.root)
+		with mock.patch.dict(os.environ, {"PATH": "/bin"}, clear=True):
+			self.ns["_run_quick_turn"](lane=LANE, channel="C1", thread_ts="1.0", user_id="UPEER", room_policy=policy,
+			                           prompt="envelope", message="m", cancelled=self.cancel, reply_prefix="<@UPEER> ")
+		self.assertTrue(self.posts[0].startswith("<@UPEER> "))
+		self.assertFalse(any("<@UPEER>" in post for post in self.posts[1:]))
+		self.assertGreater(len(self.posts), 1)
+
 	def test_a_hand_off_posts_its_note_and_hands_off(self):
 		self.proc = FakeProc(result(f"Picking this up.\n{QUICK_HANDOFF_MARKER}"))
 		self.assertEqual("handoff", self.run_turn())

@@ -127,6 +127,13 @@ preflight. Keep broadly useful transport improvements separable so they can be p
   message that finds every session busy queues in order instead of getting `SESSIONS_FULL_REPLY`
   (`quick_handed_off`, `_wait_in_work_queue`, `_queued_work_still_admitted`), and `stop` reaches every
   quick turn and queued message in its thread (`_quick_cancels`, `_register_quick_cancel`). See README
+- A peer agent's mention in a non-review channel (`_is_peer_bot` in `handle_mention`,
+  `_handle_peer_mention`) reaches this thread's live Claude session as `peer_turn` (its bypasses in
+  `process_message_async` sit beside the `review_notice` ones: route claim, relevance prefix, notify,
+  room and process user, `existing_only`, `from_handoff`, the Codex refusal and the `_NoLiveSession`
+  exit; change them together), or else a read-only quick turn (`_run_peer_quick_turn`, `reply_prefix`).
+  The envelope's `peer_agent` authority is never an approver; the prompt lines for it live in
+  `_build_harness_prompt` and `QUICK_HARNESS_PROMPT`. `_peer_turn_allowed` caps the exchange. See README
 - A turn's handoff claim (`thread_handoff.py`) is taken by `_take_handoff` inside the turn lock
   and acted on by `_start_handoff` after the turn completes. The handoff turn is never an approver
   and cannot hand off again. The coupled pieces are:

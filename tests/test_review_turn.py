@@ -1873,3 +1873,65 @@ class QuickLaneRoutingTest(unittest.TestCase):
         self.message()
         self.assertEqual([], self.quick)
         self.assertEqual(["busy"], self.posts)
+
+
+class PeerTurnRoutingTest(unittest.TestCase):
+    """A peer agent's mention reaches only this thread's live Claude session, as its person, with no authority."""
+
+    def setUp(self):
+        self.room = Room(review_only=False)
+        self.addCleanup(self.room.close)
+        self.posts, self.sent, self.created = [], [], []
+        self.slack = mock.MagicMock()
+        self.slack.chat_postMessage.side_effect = lambda **kwargs: self.posts.append(kwargs["text"])
+        self.session = FakeSession()
+        self.session.user_id = "UKIRK"
+        self.openai = False
+
+        def existing(thread_ts, channel, **kwargs):
+            self.created.append(kwargs)
+            return self.session
+
+        self.ns = load(
+            resolve_room_policy=lambda config, channel, user: self.room.policy,
+            peer_review_config=lambda config: mock.MagicMock(peer_bot_user_ids=frozenset({"UPEER"})),
+            _send_to_claude=lambda session, text: self.sent.append(text),
+            wait_for_turn_completion=lambda *args, **kwargs: True,
+            _take_handoff=lambda *args, **kwargs: None,
+            _thread_uses_openai=lambda thread: self.openai,
+            _get_openai_session=lambda thread: None,
+            slack_client=self.slack,
+        )
+        self.ns["_get_or_create_live_session"] = existing
+
+    def peer(self, user="UPEER"):
+        event = {"type": "app_mention", "user": user, "channel": "C1", "channel_type": "channel",
+                 "thread_ts": "5.1", "ts": "5.9", "text": "<@UME> I am done with booking-agent dev"}
+        with mock.patch.dict(os.environ, ENV, clear=True):
+            self.ns["process_message_async"](event, peer_turn={"room_user": "UKIRK"})
+
+    def test_it_reaches_the_live_session_as_its_person_with_peer_authority(self):
+        self.peer()
+        self.assertEqual(1, len(self.created))
+        self.assertTrue(self.created[0]["existing_only"], "a peer never spawns a session")
+        self.assertEqual("UKIRK", self.created[0]["user_id"])
+        self.assertEqual(1, len(self.sent))
+        sender = json.loads(self.sent[0].split("[CARGO_CHIEF_AUTHORITY_ENVELOPE v1]\n")[1].split("\n")[0])["current_sender"]
+        self.assertEqual(("UPEER", "peer_agent", False), (sender["slack_user_id"], sender["authority"], sender["named_approver"]))
+
+    def test_only_a_listed_peer_bot_is_admitted(self):
+        self.peer(user="USTRANGER")
+        self.assertEqual(([], []), (self.created, self.sent))
+
+    def test_a_codex_thread_is_not_woken(self):
+        self.openai = True
+        self.peer()
+        self.assertEqual(([], []), (self.created, self.sent))
+
+    def test_a_session_that_closed_meanwhile_is_left_quietly(self):
+        def gone(thread_ts, channel, **kwargs):
+            raise self.ns["_NoLiveSession"]()
+
+        self.ns["_get_or_create_live_session"] = gone
+        self.peer()
+        self.assertEqual(([], []), (self.posts, self.sent))
