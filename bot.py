@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import functools
 import json
 import logging
 import logging.handlers
@@ -150,6 +151,7 @@ from provider_control import (
     use_openai_provider,
 )
 from reply_routing import ReplyRouteStore
+from turn_journal import TurnJournal, plan_recovery
 from review_requests import (
     QUEUE_FULL_REPLY,
     QUEUE_TIMEOUT_REPLY,
@@ -737,6 +739,11 @@ def _set_provider_override(thread_ts: str, provider: str | None) -> None:
 FORWARDS_FILE = STATE_DIR / "forwards.json"
 FORWARDS_MAX_AGE_SECONDS = 14 * 24 * 3600
 _reply_routes = ReplyRouteStore(FORWARDS_FILE, max_age_seconds=FORWARDS_MAX_AGE_SECONDS)
+# Person turns in flight, so a restart resumes them instead of dropping them (turn_journal.py).
+_turn_journal = TurnJournal(STATE_DIR / "turn-journal.json")
+_journal_turn = threading.local()
+# Set by the exit signal: a turn the shutdown itself unwinds keeps its entry for the next start.
+_shutting_down = threading.Event()
 
 
 def _add_forward(
@@ -790,6 +797,20 @@ NOTICE_SLOT_WAIT = 24 * 3600  # seconds a review hand-back waits for a work slot
 NOTICE_SLOT_POLL = 30
 SESSIONS_FULL_REPLY = "All my sessions are busy right now. Try again in a few minutes."
 QUEUED_WORK_NOTE = "My work sessions are all busy, so this is queued and starts as soon as one frees up."
+RESTART_RESUME_NOTE = (
+    "Home-base restarted at {at} while you were working in this thread, and the restart cut your turn "
+    "off. Pick the work back up from where it stopped."
+)
+RESTART_STATUS_LINE = ":warning: _interrupted by a home-base restart_"
+RESTART_RESUMING_NOTE = "Home-base restarted and cut off my turn here; picking the work back up."
+RESTART_PARK_NOTE = (
+    "Home-base restarted again while I was picking this thread's work back up, so I won't pick it up a "
+    "third time. Reply in this thread to have me continue it."
+)
+RESTART_DROPPED_NOTE = (
+    "A message here was cut off by home-base restarting more than once, so I've dropped it. Send it again "
+    "if it still needs doing."
+)
 QUEUED_WORK_MAX = 8  # handed-off messages that may wait for a work slot at once
 QUEUED_WORK_POLL = 10
 _work_queue: list = []
@@ -1180,6 +1201,7 @@ def _post_status_line(channel: str, thread_ts: str, text: str) -> str | None:
     result = slack_client.chat_postMessage(
         channel=channel, thread_ts=thread_ts, text=text, blocks=_context_blocks(text),
     )
+    _journal("set_status", channel, thread_ts, result["ts"])
     return result["ts"]
 
 
@@ -3279,12 +3301,61 @@ def _wait_in_work_queue(thread_ts: str, deadline: float, cancelled: threading.Ev
                 _work_queue.remove(ticket)
 
 
+def _journal(method: str, *args, **kwargs):
+    """A journal write never breaks a turn; a failure only costs that turn's recovery after a restart."""
+    if _shutting_down.is_set():
+        return None
+    try:
+        return getattr(_turn_journal, method)(*args, **kwargs)
+    except Exception as exc:
+        logger.warning(f"Turn journal {method} failed: {type(exc).__name__}")
+        return None
+
+
+def _journal_running(provider: str) -> None:
+    """The journaled turn on this thread has started its provider turn ("claude" or "codex")."""
+    _journal("mark_running", getattr(_journal_turn, "entry", None), provider)
+
+
+def _journal_forget() -> None:
+    """Drop this thread's journal entry: a forwarded reply is not resumed after a restart."""
+    _journal("remove", getattr(_journal_turn, "entry", None))
+    _journal_turn.entry = None
+
+
+def _journaled(func):
+    """Journal a person's turn for as long as it runs or waits; a restart leaves the entry behind."""
+
+    @functools.wraps(func)
+    def wrapper(event, review_admission=None, handoff_from=None, review_notice=None, peer_turn=None,
+                restart_resume=None):
+        entry = None
+        if review_admission is None and review_notice is None and peer_turn is None:
+            entry = _journal(
+                "add", event, handoff_from=handoff_from,
+                attempt=(restart_resume or {}).get("attempt", 0),
+                replaces=(restart_resume or {}).get("replaces"),
+                note=bool((restart_resume or {}).get("note")),
+            )
+        previous = getattr(_journal_turn, "entry", None)
+        _journal_turn.entry = entry
+        try:
+            return func(event, review_admission, handoff_from, review_notice, peer_turn, restart_resume)
+        finally:
+            if getattr(_journal_turn, "entry", None):
+                _journal("remove", _journal_turn.entry)
+            _journal_turn.entry = previous
+
+    return wrapper
+
+
 def process_message_async(
     event: dict,
     review_admission: ReviewAdmission | None = None,
     handoff_from: str | None = None,
     review_notice: dict | None = None,
     peer_turn: dict | None = None,
+    restart_resume: dict | None = None,
 ) -> None:
     """Process a message in a background thread.
 
@@ -3308,6 +3379,9 @@ def process_message_async(
     ``peer_turn`` marks a peer agent's mention delivered to this thread's live session: the sender is the
     peer bot with ``peer_agent`` authority, never an approver or operator, and it never spawns a session.
 
+    ``restart_resume`` marks a turn home-base started after a restart cut off this thread's work: the
+    resume note, or a message that never ran, sent again as the person but never as an approver.
+
     A message that finds another turn holding the thread waits for it without a work slot, then
     routes again (the loop around the turn), so its provider and session are chosen after the wait.
     A notice stays on the provider, and for Claude the session, it was first routed to.
@@ -3320,6 +3394,8 @@ def process_message_async(
     reaction_channel = channel
     reaction_msg_ts = msg_ts
     review = review_admission is not None
+    # Home-base's own resume note, as against a person's message sent again after a restart.
+    restart_note = bool((restart_resume or {}).get("note"))
 
     # Defense in depth: every ingress path (including forwarded replies and
     # mid-turn steering) must pass the current Slack sender, before downloads
@@ -3356,7 +3432,7 @@ def process_message_async(
     # into a new DM session. A review turn never consumes or creates a route.
     forward = None
     original_thread = None
-    if not review and not handoff_from and not review_notice and not peer_turn:
+    if not review and not handoff_from and not review_notice and not peer_turn and not restart_resume:
         route_result = _reply_routes.claim(
             from_channel=channel,
             from_thread=thread_ts,
@@ -3385,6 +3461,7 @@ def process_message_async(
             return
         forward = route_result.route if route_result.status == "routed" else None
     if forward:
+        _journal_forget()
         original_thread = thread_ts
         thread_ts = forward["thread"]
         channel = forward["channel"]
@@ -3517,7 +3594,7 @@ def process_message_async(
             show_reminder = True
 
     prefix = ""
-    if not review and not handoff_from and not review_notice and not peer_turn and needs_relevance_prefix(
+    if not review and not handoff_from and not review_notice and not peer_turn and not restart_note and needs_relevance_prefix(
         event_type=event.get("type", ""),
         is_dm=is_dm,
         has_existing_session=has_existing_session,
@@ -3545,6 +3622,7 @@ def process_message_async(
         handoff_from=handoff_from,
         review_notice=review_notice["pr"] if review_notice else None,
         peer_agent=bool(peer_turn),
+        restart_resume=(restart_resume or {}).get("at"),
     )
     text = f"{build_review_task(review_admission.pr, room_policy.root, review_admission.plan)}\n\n{envelope}" if review else prefix + envelope
 
@@ -3562,7 +3640,7 @@ def process_message_async(
     quick_handed_off = False
     quick_cancel = threading.Event()
     lane = _quick_lane_for(event, thread_ts, channel,
-                           harness_turn=bool(review or handoff_from or review_notice or peer_turn or forward),
+                           harness_turn=bool(review or handoff_from or review_notice or peer_turn or forward or restart_note),
                            use_openai=use_openai, review_only=room_policy.review_only)
     if lane is not None:
         # A fresh one-shot turn has no session context, so outside a DM an unmentioned message always
@@ -3633,7 +3711,7 @@ def process_message_async(
     start = time.time()
     # Only a person's own message to the bot (DM or @mention) gets the note, once; harness turns stay silent.
     notify = addressed_to_bot(event_type=event.get("type", ""), is_dm=is_dm) and not (
-        review_notice or handoff_from or forward or peer_turn
+        review_notice or handoff_from or forward or peer_turn or restart_resume
     )
     queue_notice = None
     admission_noted = threading.Event()
@@ -3704,6 +3782,7 @@ def process_message_async(
                             raise _NoLiveSession()
                         raise _RerouteAfterTurn()
                     turn_deadline = time.monotonic() + MAX_TURN_RUNTIME
+                    _journal_running("codex")
                     audit_session_id, fallback_workspace = _run_openai_fallback(
                         policy=room_policy,
                         channel=channel,
@@ -3717,7 +3796,7 @@ def process_message_async(
                     )
                     handoff_request = _take_handoff(
                         fallback_workspace, user_id=user_id, channel=channel, thread_ts=thread_ts,
-                        review=review, from_handoff=bool(handoff_from or review_notice or peer_turn), forwarded=bool(forward),
+                        review=review, from_handoff=bool(handoff_from or review_notice or peer_turn or restart_note), forwarded=bool(forward),
                     )
                     handoff_source = fallback_workspace
                 session = None
@@ -3815,8 +3894,8 @@ def process_message_async(
             # starts the next turn, and its eyes reaction is still drained by the
             # reader on that turn's result. `stop`/`esc` remains the hard
             # interrupt for aborting a slow tool call outright.
-            if session and session.turn_lock.locked() and peer_turn:
-                # A peer never steers a person's running turn; it waits and runs as its own turn.
+            if session and session.turn_lock.locked() and (peer_turn or restart_note):
+                # A peer, or a resume note, never steers a running turn; it waits and runs as its own turn.
                 raise _RerouteAfterTurn()
             if session and session.turn_lock.locked():
                 if handoff_from:
@@ -3863,6 +3942,7 @@ def process_message_async(
                         discard_handoff_claim(session.workspace.handoff_claim_file)
                         discard_handoff_claim(bundle_release_file(session.workspace.bundle_claim_file))
 
+                    _journal_running("claude")
                     _send_to_claude(session, text)
 
                     if not wait_for_turn_completion(
@@ -3945,6 +4025,7 @@ def process_message_async(
                             all_texts.append(note)
                             post_response(channel, note, thread_ts=thread_ts)
                     elif fallback_requested:
+                        _journal_running("codex")
                         fallback_context = _fetch_thread_context(channel, thread_ts, msg_ts)
                         fallback_prompt = text
                         if fallback_context:
@@ -3988,7 +4069,7 @@ def process_message_async(
                             _handoff_stops.discard(thread_ts)
                         handoff_request = _take_handoff(
                             handoff_workspace, user_id=user_id, channel=channel, thread_ts=thread_ts,
-                            review=review, from_handoff=bool(handoff_from or review_notice or peer_turn), forwarded=bool(forward),
+                            review=review, from_handoff=bool(handoff_from or review_notice or peer_turn or restart_note), forwarded=bool(forward),
                             stopped=stopped, senders=len(session.turn_senders),
                         )
                         handoff_source = handoff_workspace
@@ -4142,6 +4223,10 @@ def process_message_async(
             handoff_request, user_id=user_id, channel=channel, channel_type=channel_type,
             source_thread=thread_ts, source_workspace=handoff_source,
         )
+
+
+# Applied here rather than as a decorator, so the source-loading tests get the bare turn.
+process_message_async = _journaled(process_message_async)
 
 
 def _delegation_blocked(workspace: ThreadWorkspace) -> bool:
@@ -5327,6 +5412,73 @@ def _post_daily_status(raw_dir: str) -> None:
     print(f"daily status {outcome}")
 
 
+def _has_saved_session(thread_ts: str, provider: str) -> bool:
+    """The thread still routes to the provider the turn ran on, and that provider saved a session for it."""
+    if _thread_uses_openai(thread_ts) != (provider == "codex"):
+        return False
+    return (_get_openai_session(thread_ts) if provider == "codex" else _get_session(thread_ts)) is not None
+
+
+def _recovery_admitted(entry: dict) -> bool:
+    """The person is still authorized and the room still runs work turns for them; checked before any post."""
+    user, channel = entry["event"].get("user", ""), entry["channel"]
+    try:
+        if not AuthorityPolicy.from_env().allows(user) or _is_peer_bot(user):
+            return False
+        policy = resolve_room_policy(_load_model_config(), channel, user)
+    except SafetyError:
+        return False
+    return not policy.review_only and _channel_allowed(channel, entry["event"].get("channel_type", ""))
+
+
+def _recover_interrupted_turns(entries: list[dict], restarted_at: str) -> None:
+    """Resume, re-deliver or park each thread's interrupted work; one worker per thread keeps its order."""
+    for plan in plan_recovery(entries, _has_saved_session):
+        threading.Thread(target=_recover_thread, args=(plan, restarted_at), daemon=True).start()
+
+
+def _recover_thread(plan: dict, restarted_at: str) -> None:
+    channel, thread_ts = plan["channel"], plan["thread_ts"]
+    admitted = [entry for entry in plan["entries"] if _recovery_admitted(entry)]
+    resume = plan["resume"] if any(entry is plan["resume"] for entry in admitted) else None
+    redeliver = [entry for entry in plan["redeliver"] if any(entry is item for item in admitted)]
+    for entry in plan["entries"]:
+        # Refused, parked or over the cap: nothing replaces these, so they leave the journal now.
+        if entry is not resume and not any(entry is item for item in redeliver):
+            _journal("remove", entry["id"])
+    action = ("refused" if not admitted else "park" if plan["park"] else "resume" if resume
+              else "redeliver" if redeliver else "drop")
+    audit_logger.info(
+        "RESTART_RECOVERY | CHANNEL:%s | THREAD:%s | ACTION:%s | REDELIVER:%d | DROPPED:%d",
+        channel, thread_ts, action, len(redeliver), plan["dropped"],
+    )
+    if not admitted:
+        # The person or the room no longer qualifies, so this thread hears nothing from the recovery.
+        return
+    for status_ts in plan["status"]:
+        try:
+            _update_status_line(channel, status_ts, RESTART_STATUS_LINE)
+        except Exception as exc:
+            logger.warning(f"Could not mark the interrupted status line in {thread_ts}: {type(exc).__name__}")
+    notes = ([RESTART_PARK_NOTE] if plan["park"] else []) + ([RESTART_DROPPED_NOTE] if plan["dropped"] else []) \
+        + ([RESTART_RESUMING_NOTE] if resume else [])
+    for note in notes:
+        try:
+            slack_client.chat_postMessage(channel=channel, thread_ts=thread_ts, text=note)
+        except Exception as exc:
+            logger.warning(f"Could not post the restart note in {thread_ts}: {type(exc).__name__}")
+    for entry in ([resume] if resume else []) + redeliver:
+        # A running turn resumes with the note; a note that was still waiting goes again as a note, never as a person's message.
+        note = entry is resume or bool(entry.get("note"))
+        event = {key: value for key, value in entry["event"].items() if not (note and key == "files")}
+        if note:
+            event["text"] = RESTART_RESUME_NOTE.format(at=restarted_at)
+        restart = {"at": restarted_at, "attempt": entry["attempt"] + 1, "replaces": entry["id"]}
+        if note:
+            restart["note"] = True
+        process_message_async(event, handoff_from=entry.get("handoff_from"), restart_resume=restart)
+
+
 def main():
     parser = argparse.ArgumentParser(description="AI Employee — Slack Bot powered by Claude Code")
     parser.add_argument(
@@ -5600,8 +5752,12 @@ def main():
         logger.error("Missing SLACK_BOT_TOKEN or SLACK_SIGNING_SECRET in .env")
         raise SystemExit(1)
 
-    signal.signal(signal.SIGTERM, lambda s, f: sys.exit(0))
-    signal.signal(signal.SIGINT, lambda s, f: sys.exit(0))
+    def exit_on_signal(signum, frame):
+        _shutting_down.set()
+        sys.exit(0)
+
+    signal.signal(signal.SIGTERM, exit_on_signal)
+    signal.signal(signal.SIGINT, exit_on_signal)
 
     logger.info(f"{BOT_DISPLAY_NAME} starting on port {PORT}")
     logger.info(f"Authorized users: {sorted(authority.authorized_users)}")
@@ -5622,6 +5778,10 @@ def main():
     if removed_workspaces:
         logger.info(f"Removed {removed_workspaces} stale thread workspace(s)")
 
+    # Work the last run left in flight; it is picked back up once the receiver is ready.
+    interrupted = _journal("start") or []
+    restarted_at = time.strftime("%Y-%m-%d %H:%M %Z")
+
     # Garbage-collect stale forward entries (>14 days old) from prior runs
     _gc_forwards()
 
@@ -5636,6 +5796,11 @@ def main():
         nonlocal runtime_ready
         runtime_ready = True
         status_reporter.ready_async()
+        if interrupted:
+            logger.info(f"Recovering {len(interrupted)} turn(s) a restart interrupted")
+            threading.Thread(
+                target=_recover_interrupted_turns, args=(interrupted, restarted_at), daemon=True,
+            ).start()
 
     try:
         serve_http(flask_app, PORT, on_ready=announce_ready)

@@ -59,7 +59,7 @@ class BotTurnStructureTest(unittest.TestCase):
         source = ast.unparse(self._function("process_message_async"))
         self.assertIn(
             "notify = addressed_to_bot(event_type=event.get('type', ''), is_dm=is_dm) and "
-            "(not (review_notice or handoff_from or forward or peer_turn))",
+            "(not (review_notice or handoff_from or forward or peer_turn or restart_resume))",
             source,
         )
         self.assertIn("hold_thread_turn(_openai_turn_lock(thread_ts), queue_notice)", source)
@@ -345,7 +345,7 @@ class BotTurnStructureTest(unittest.TestCase):
     def test_review_turns_never_touch_reply_routes(self):
         process = ast.unparse(self._function("process_message_async"))
         self.assertIn("elif not authority.allows(user_id) or _is_peer_bot(user_id):", process)
-        self.assertLess(process.index("if not review and (not handoff_from) and (not review_notice) and (not peer_turn):"), process.index("_reply_routes.claim("))
+        self.assertLess(process.index("if not review and (not handoff_from) and (not review_notice) and (not peer_turn) and (not restart_resume):"), process.index("_reply_routes.claim("))
         self.assertNotIn("_reply_routes.add", process)
         self.assertLess(process.index("raise _ReviewBusy()"), process.index("_send_to_claude(session, text)"))
 
@@ -355,7 +355,7 @@ class BotTurnStructureTest(unittest.TestCase):
         self.assertLess(notice, process.index("elif not authority.allows(user_id) or _is_peer_bot(user_id):"))
         self.assertIn("if user_id not in peer_ids:", process[notice:notice + 300])
         self.assertIn("review_notice=review_notice['pr'] if review_notice else None", process)
-        self.assertEqual(2, process.count("from_handoff=bool(handoff_from or review_notice or peer_turn)"))
+        self.assertEqual(2, process.count("from_handoff=bool(handoff_from or review_notice or peer_turn or restart_note)"))
         self.assertLess(process.index("if review_notice and use_openai and (_get_openai_session(thread_ts) is None or resume_claude):"),
                         process.index("_run_openai_fallback("))
         self.assertIn("process_user = (review_notice or peer_turn)['room_user'] if review_notice or peer_turn else user_id", process)

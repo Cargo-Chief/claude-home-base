@@ -285,6 +285,38 @@ wait it posts `QUEUED_WORK_EXPIRED`. `stop` in the thread ends a running quick t
 (`_quick_cancels`). Any failure, timeout or unexpected result hands off, and a failure after part of an
 answer posted counts as answered. Each turn writes a `QUICK_TURN` audit line.
 
+**A restart picks interrupted work back up.** Every person turn, and every message waiting for one, is
+recorded in `turn-journal.json` in the state directory (`turn_journal.py`, file mode 0600) from the moment
+it arrives until `process_message_async` returns. It is marked running, with the provider it runs on, when
+its Claude or Codex turn starts (`_journal_running`, including a mid-turn limit replay to Codex), and its
+live status line is recorded. A restart kills the process without that cleanup, and the exit signal sets
+`_shutting_down` so a turn the shutdown itself unwinds cannot clear its own entry; what is left at startup
+is work the restart cut off. Once the receiver is ready (`_recover_interrupted_turns`), each thread gets one
+worker (`_recover_thread`). It first checks that the person is still authorized and the room still runs
+work turns for them (`_recovery_admitted`); a thread that fails hears nothing. Otherwise it marks the stuck
+status line `RESTART_STATUS_LINE`, then:
+
+- a running turn whose provider the thread still routes to, with that provider's session saved
+  (`_has_saved_session`), resumes in that session with `RESTART_RESUME_NOTE` after `RESTART_RESUMING_NOTE`;
+- a running turn with nothing to resume, and every message that never ran, is delivered again as sent;
+- a thread whose running turn was itself a recovery parks with `RESTART_PARK_NOTE` instead of running it a
+  third time, though its messages that never ran still go; a message re-delivered `MAX_REDELIVERIES` times
+  is dropped with `RESTART_DROPPED_NOTE`.
+
+These turns run in order, as the person, with `restart_resume` in `process_message_async`: the envelope
+carries `restart_resume_at` and operator authority but never approval (a redelivered "approved" asks again),
+they skip the reply-route claim, and they post no queue note. The resume note (`restart_note`) also skips the
+relevance rule and the quick lane, never steers a running turn (it waits, like a peer), keeps a handoff
+thread's `handoff_from`, and cannot hand off (`from_handoff`); a redelivered message keeps the relevance rule
+and the quick lane, as it had live. An entry stays in the journal until the turn that replaces it starts, a
+failed write never leaves an orphan or brings back the entry it replaced, an unparseable journal is kept
+aside as `turn-journal.json.corrupt-*`, and one that cannot be read or set aside is left untouched for the run.
+A resume note still waiting at a second restart goes again as a note (`note` in the entry).
+Review, review-notice and peer turns are not journaled, and a forwarded reply leaves the journal
+(`_journal_forget`). A message steered into a running turn is covered by that turn's resume only if the CLI
+took it before the restart, and a message the receiver acknowledged in the instant before the restart, before
+its turn thread ran, is not journaled. Each thread writes a `RESTART_RECOVERY` audit line.
+
 **Peer agents talk to each other.** Two agents that list each other in
 `peer_review.peer_bot_user_ids` can coordinate related code and dev deploys by mentioning each other in a
 thread of a channel listed in `peer_review.peer_rooms` (channel ids; empty, absent or malformed means
