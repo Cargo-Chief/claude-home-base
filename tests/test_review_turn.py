@@ -685,7 +685,7 @@ class EvictionTest(unittest.TestCase):
     def stranded(self, resumable):
         self.ns["_review_notices"] = mock.MagicMock(**{"waiting_entries.return_value": [
             {"thread": "old", "channel": "D1", "at": 5.0, "user": "UKIRK"}]})
-        self.ns["_notice_room"] = lambda channel: True
+        self.ns["_notice_room"] = lambda channel, thread: True
         self.ns["_claude_notice_user"] = lambda *args: ("UKIRK", "claude-1") if resumable else ("", "")
 
     def test_a_waiter_its_hand_back_cannot_resume_is_never_taken(self):
@@ -699,7 +699,7 @@ class EvictionTest(unittest.TestCase):
     def test_a_waiter_outside_a_notice_room_is_never_taken(self):
         self.waiting = {"old"}
         self.stranded(resumable=True)
-        self.ns["_notice_room"] = lambda channel: False
+        self.ns["_notice_room"] = lambda channel, thread: False
         self.ns["_live_sessions"]["new"].waking = True
         with self.assertRaises(self.ns["_SessionsFull"]):
             self.create()
@@ -789,7 +789,7 @@ class StartReviewNoticeTest(unittest.TestCase):
         self.turns = []
         self.live = None
         self.ns = load(
-            slack_client=self.slack, _review_notices=self.notices, _notice_room=lambda channel: True,
+            slack_client=self.slack, _review_notices=self.notices, _notice_room=lambda channel, thread: True,
             _live_session_for=lambda thread, channel: self.live,
             REVIEW_NOTICE_IDLE="ended {pr}", REVIEW_NOTICE_MESSAGE="read {pr}",
             REVIEW_REFUSED_NOTE="declined {pr}: {reason}", REVIEW_REFUSED_MESSAGE="declined {pr}: {reason}",
@@ -874,7 +874,7 @@ class StartReviewNoticeTest(unittest.TestCase):
 
     def test_a_claude_resume_is_only_considered_in_a_work_room(self):
         self.claude_user = "UKIRK"
-        self.ns["_notice_room"] = lambda channel: False
+        self.ns["_notice_room"] = lambda channel, thread: False
         self.start()
         self.assertEqual([], self.turns)
         self.slack.chat_postMessage.assert_not_called()
@@ -1672,3 +1672,32 @@ class OneProviderPerThreadTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class NoticeRoomTest(unittest.TestCase):
+    """A hand-back may land in a configured work room, or in a default-served thread the agent works in."""
+
+    def setUp(self):
+        tree = ast.parse(BOT.read_text(encoding="utf-8"))
+        node = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "_notice_room")
+        self.config = {"channels": {"CWORK": {"name": "#work"}, "CREV": {"review_only": True}, "CBAD": "x"}}
+        self.known = []
+        self.ns = {
+            "_load_model_config": lambda: self.config,
+            "_known_default_thread": lambda channel, thread, kind: self.known.append((channel, thread, kind)) or thread == "1.0",
+        }
+        exec(compile(ast.Module(body=[node], type_ignores=[]), str(BOT), "exec"), self.ns)
+
+    def test_a_listed_work_room_is_a_notice_room(self):
+        self.assertTrue(self.ns["_notice_room"]("CWORK", "9.0"))
+        self.assertEqual([], self.known)
+
+    def test_a_listed_review_or_malformed_room_never_is(self):
+        self.assertFalse(self.ns["_notice_room"]("CREV", "1.0"))
+        self.assertFalse(self.ns["_notice_room"]("CBAD", "1.0"))
+        self.assertEqual([], self.known, "a listed room never falls through to the default entry")
+
+    def test_a_default_served_room_needs_a_thread_the_agent_works_in(self):
+        self.assertTrue(self.ns["_notice_room"]("CENG", "1.0"))
+        self.assertFalse(self.ns["_notice_room"]("CENG", "2.0"))
+        self.assertEqual([("CENG", "1.0", "channel"), ("CENG", "2.0", "channel")], self.known)

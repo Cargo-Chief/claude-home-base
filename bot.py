@@ -1699,7 +1699,7 @@ def _unresumable_waiters(work: dict) -> set[str]:
             continue
         requested_at, requester = entry.get("at"), entry.get("user")
         resumable = (
-            _notice_room(channel) and isinstance(requested_at, (int, float)) and isinstance(requester, str)
+            _notice_room(channel, thread) and isinstance(requested_at, (int, float)) and isinstance(requester, str)
             and bool(requester) and bool(_claude_notice_user(thread, channel, requested_at, requester)[0])
         )
         if not resumable:
@@ -1726,11 +1726,11 @@ def _wait_for_work_slot(thread_ts: str, deadline: float, sleep=time.sleep) -> bo
     return False
 
 
-def _notice_still_admitted(sender: str, channel: str, room_user: str, room_policy) -> bool:
+def _notice_still_admitted(sender: str, channel: str, thread: str, room_user: str, room_policy) -> bool:
     """After a long wait, the peer is still a configured peer bot and the room and its policy are unchanged."""
     try:
         config = _load_model_config()
-        return (sender in peer_review_config(config).peer_bot_user_ids and _notice_room(channel)
+        return (sender in peer_review_config(config).peer_bot_user_ids and _notice_room(channel, thread)
                 and resolve_room_policy(config, channel, room_user) == room_policy)
     except SafetyError:
         return False
@@ -3703,7 +3703,7 @@ def process_message_async(
             if not _wait_for_work_slot(thread_ts, notice_slot_deadline):
                 _post_notice_idle(channel, thread_ts, review_notice, "idle_full")
                 return
-            if not _notice_still_admitted(user_id, channel, room_user, room_policy):
+            if not _notice_still_admitted(user_id, channel, thread_ts, room_user, room_policy):
                 _post_notice_idle(channel, thread_ts, review_notice, "idle_config_changed")
                 return
             first_route = False
@@ -4445,11 +4445,14 @@ def _claude_notice_user(thread: str, channel: str, requested_at: float, requeste
     return (user, record["session_id"]) if user else ("", "")
 
 
-def _notice_room(channel: str) -> bool:
-    """A configured, non-review work room: the only place an idle note may go."""
+def _notice_room(channel: str, thread: str) -> bool:
+    """A non-review work room the thread may hear back in: a configured room, or a default-served thread this agent works in."""
     config = _load_model_config()
-    entry = (config.get("channels") or {}).get(channel) if isinstance(config, dict) else None
-    return isinstance(entry, dict) and entry.get("review_only", False) is False
+    channels = (config.get("channels") or {}) if isinstance(config, dict) else {}
+    if channel in channels:
+        entry = channels[channel]
+        return isinstance(entry, dict) and entry.get("review_only", False) is False
+    return _known_default_thread(channel, thread, "channel")
 
 
 def _start_review_notice(entry: dict, event: dict) -> None:
@@ -4487,7 +4490,7 @@ def _start_review_notice(entry: dict, event: dict) -> None:
         if session is not None:
             # Its notice record is gone now, so mark it unevictable until its turn runs.
             session.waking = True
-        elif _notice_room(channel):
+        elif _notice_room(channel, thread):
             # A notice filed without its requester's person never resumes a recorded session.
             requested_at, requester = entry.get("at"), entry.get("user")
             if isinstance(requested_at, (int, float)) and isinstance(requester, str) and requester:
@@ -4495,7 +4498,7 @@ def _start_review_notice(entry: dict, event: dict) -> None:
                 if not codex_user:
                     claude_user, claude_session = _claude_notice_user(thread, channel, requested_at, requester)
         if session is None and not codex_user and not claude_user:
-            if _notice_room(channel):
+            if _notice_room(channel, thread):
                 slack_client.chat_postMessage(channel=channel, thread_ts=thread, text=_notice_idle_text(review_notice))
             audit("idle")
             return

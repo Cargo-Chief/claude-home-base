@@ -149,8 +149,8 @@ It never
 starts a Codex session: on Codex it runs only if the recorded session resumes in the thread's current
 directory as that same person, checked again when it runs (`resume_only`). That also holds when a
 Claude notice turn hits a credit limit mid-turn and replays on Codex. In every other case, and for a
-stopping or review session, a configured work room (a non-review `channels` entry) gets only a "tell
-me to continue" note. A failure before the thread hears anything puts the record
+stopping or review session, a work room (a non-review `channels` entry, or a `default_channel` room
+thread the agent already has a workspace for: `_notice_room`) gets only a "tell me to continue" note. A failure before the thread hears anything puts the record
 back. Each outcome writes a `REVIEW_NOTICE` audit line. If charging the sender cap fails after the
 request posts, the CLI still reports it requested, with a warning not to request again.
 
@@ -226,9 +226,11 @@ Logs, session maps, forwards, votes, stderr, and temporary artifacts live under 
 waited re-checks that the PR is still open, then picks its provider. At the work cap the oldest
 idle work thread is evicted. A thread that asked a peer for a review in the last two hours
 (`REVIEW_WAIT_PROTECTION`) goes only when no other idle thread is left, and only if its hand-back could
-resume the closed session: a configured work room whose session record still names the requester
-(`_unresumable_waiters`, the same test the hand-back applies). Any other asker, such as one in a
-`dm_users` DM or a `default_channel` room, is spared for those two hours as before. A thread whose
+resume the closed session: a work room (`_notice_room`) whose session record still names the requester
+(`_unresumable_waiters`, the same test the hand-back applies). A `default_channel` room counts only for a
+thread the agent already has a workspace for, the same check that lets it answer unmentioned replies
+there (`_known_default_thread`). Any other asker, such as one in a `dm_users` DM, is spared for those two
+hours as before. A thread whose
 hand-back is being delivered (`LiveSession.waking`) is never chosen, nor one whose background subagent
 is still running or whose owner is still acting on a finished one (`BackgroundAgents.running`, until
 the owner's next `result`, and never longer than 30 minutes). The hand-back's slot wait uses the same
