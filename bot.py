@@ -802,6 +802,7 @@ QUICK_LANE_POLL = 2
 QUICK_LOOKUP_TIMEOUT = 10
 PEER_TURNS_PER_HOUR = 6  # peer-agent turns one thread may start in a rolling hour
 PEER_LIMIT_NOTE = "My peer agent and I have gone back and forth a lot in this thread; a person should take it from here."
+PEER_NO_WORK_NOTE = "I can't take work from another agent. Ask a person to give it to me."
 _peer_turns: dict[str, list[float]] = {}
 _peer_turns_lock = threading.Lock()
 _peer_limit_noted: set[str] = set()
@@ -1873,8 +1874,9 @@ def _cleanup_idle_sessions() -> None:
 
 
 def is_authorized(user_id: str) -> bool:
+    """A person this agent serves; a listed peer agent never is, even if the env lists it."""
     try:
-        return AuthorityPolicy.from_env().allows(user_id)
+        return AuthorityPolicy.from_env().allows(user_id) and not _is_peer_bot(user_id)
     except SafetyError:
         return False
 
@@ -2524,6 +2526,10 @@ def _run_openai_fallback(
         "CARGO_CHIEF_CURRENT_USER": user_id,
         "CARGO_CHIEF_DELEGATE_TIMEOUT": str(DELEGATE_TIMEOUT),
     })
+    try:
+        proc_env[PEER_AGENTS_ENV] = ",".join(sorted(peer_review_config(_load_model_config()).peer_bot_user_ids))
+    except SafetyError:
+        pass
     if bundle:
         proc_env["CARGO_CHIEF_THREAD_BUNDLE_DIR"] = str(bundle)
     started = time.time()
@@ -3080,7 +3086,7 @@ def _register_quick_cancel(thread_ts: str, cancel: threading.Event, add: bool) -
 
 def _run_quick_turn(*, lane, channel: str, thread_ts: str, user_id: str, room_policy, prompt: str,
                     message: str, cancelled: threading.Event, lookups: bool = True,
-                    reply_prefix: str = "") -> str:
+                    reply_prefix: str = "", peer: bool = False) -> str:
     """Run one read-only quick turn: "answered", "skipped", "stopped" or "handoff" (any failure hands off)."""
     if not _quick_slots.acquire(timeout=QUICK_LANE_QUEUE_WAIT):
         audit_logger.info("QUICK_TURN | CHANNEL:%s | THREAD:%s | USER:%s | OUTCOME:busy", channel, thread_ts, user_id)
@@ -3091,8 +3097,9 @@ def _run_quick_turn(*, lane, channel: str, thread_ts: str, user_id: str, room_po
         try:
             validate_existing_thread_workspace(root, channel=channel, thread=thread_ts)
         except SafetyError:
-            # Only a thread with no workspace yet gets one; an existing one keeps its saved session.
-            prepare_thread_workspace(root, channel=channel, thread=thread_ts)
+            # Only a person's new thread gets one; a peer never enrolls this agent in a thread.
+            if not peer:
+                prepare_thread_workspace(root, channel=channel, thread=thread_ts)
         env = quick_turn_env(os.environ, root=root, user=user_id, channel=channel, thread=thread_ts)
         # Lookups cost Jira and GitHub calls, so a message that may not be for the agent gets none.
         found = _quick_lookups(message, root, env, cancelled) if lookups else {}
@@ -3124,6 +3131,9 @@ def _run_quick_turn(*, lane, channel: str, thread_ts: str, user_id: str, room_po
             outcome = "stopped"
             return "stopped"
         outcome, answer = parse_quick_result(stdout)
+        if peer and outcome == "handoff":
+            # Nothing picks up a peer's request, so it is told plainly instead of "picking it up".
+            answer = PEER_NO_WORK_NOTE
         if answer and reply_leaks_secret(answer, env):
             # Never post a reply that carried a secret; the normal path answers instead.
             outcome = "leaked"
@@ -3147,6 +3157,9 @@ def _peer_turn_allowed(thread_ts: str, now: float | None = None) -> tuple[bool, 
     """(allowed, first refusal): at most PEER_TURNS_PER_HOUR peer turns per thread in a rolling hour."""
     now = time.time() if now is None else now
     with _peer_turns_lock:
+        for stale in [thread for thread, times in _peer_turns.items() if not times or now - times[-1] >= 3600]:
+            del _peer_turns[stale]
+            _peer_limit_noted.discard(stale)
         recent = [at for at in _peer_turns.get(thread_ts, []) if now - at < 3600]
         if len(recent) >= PEER_TURNS_PER_HOUR:
             _peer_turns[thread_ts] = recent
@@ -3171,6 +3184,7 @@ def _handle_peer_mention(event: dict) -> None:
             except Exception as exc:
                 logger.warning(f"Could not post the peer limit note in {thread_ts}: {type(exc).__name__}")
         return
+    event = {key: value for key, value in event.items() if key != "files"}
     session = _live_session_for(thread_ts, channel)
     if session is not None:
         audit_logger.info("PEER_TURN | CHANNEL:%s | THREAD:%s | PEER:%s | OUTCOME:session", channel, thread_ts, peer)
@@ -3209,7 +3223,7 @@ def _run_peer_quick_turn(event: dict) -> None:
     try:
         outcome = _run_quick_turn(lane=lane, channel=channel, thread_ts=thread_ts, user_id=peer,
                                   room_policy=room_policy, prompt=envelope, message=text, cancelled=cancel,
-                                  reply_prefix=f"<@{peer}> ")
+                                  reply_prefix=f"<@{peer}> ", peer=True)
     finally:
         _register_quick_cancel(thread_ts, cancel, add=False)
         _clear_eyes(channel, msg_ts)
@@ -3322,7 +3336,7 @@ def process_message_async(
         if user_id not in peer_ids:
             log_unauthorized(event)
             return
-    elif not authority.allows(user_id):
+    elif not authority.allows(user_id) or _is_peer_bot(user_id):
         log_unauthorized(event)
         return
 
@@ -3639,6 +3653,11 @@ def process_message_async(
     while True:
         if not first_route and not review:
             use_openai = _thread_uses_openai(thread_ts)
+            if peer_turn and use_openai:
+                _clear_eyes(reaction_channel, reaction_msg_ts)
+                audit_logger.info("PEER_TURN | CHANNEL:%s | THREAD:%s | PEER:%s | OUTCOME:codex_thread",
+                                  channel, thread_ts, user_id)
+                return
             if review_notice and use_openai != notice_on_codex:
                 # A notice runs only on the provider it was routed to; otherwise it leaves the note.
                 if woken is not None:
@@ -3771,7 +3790,7 @@ def process_message_async(
                         existing_only=(bool(review_notice) and not resume_claude) or bool(peer_turn),
                         resume_session=resume_claude,
                     )
-                    if resume_claude and session.user_id != process_user:
+                    if (resume_claude or peer_turn) and session.user_id != process_user:
                         raise _NoLiveSession("other_user")
                     # The cap is charged, and the request audited as accepted, only once its turn starts.
                     if review and not review_admission.start():
@@ -3787,6 +3806,9 @@ def process_message_async(
             # starts the next turn, and its eyes reaction is still drained by the
             # reader on that turn's result. `stop`/`esc` remains the hard
             # interrupt for aborting a slow tool call outright.
+            if session and session.turn_lock.locked() and peer_turn:
+                # A peer never steers a person's running turn; it waits and runs as its own turn.
+                raise _RerouteAfterTurn()
             if session and session.turn_lock.locked():
                 if handoff_from:
                     # A person already started a turn in the new thread; the brief is its opening message.
@@ -3890,6 +3912,10 @@ def process_message_async(
                                 user_id=user_id, envelope=envelope, on_text=on_text,
                             )
                             review_continued = True
+                    elif fallback_requested and peer_turn:
+                        # A peer's turn never moves to Codex; the limit pause just ends it.
+                        audit_logger.info("PEER_TURN | CHANNEL:%s | THREAD:%s | PEER:%s | OUTCOME:limit",
+                                          channel, thread_ts, user_id)
                     elif fallback_requested and review_notice:
                         # A notice replays only by resuming the person's own Codex session; otherwise it says so.
                         try:
@@ -5008,6 +5034,15 @@ def _is_peer_bot(user_id: str) -> bool:
         return False
 
 
+def _peer_room(channel: str) -> bool:
+    """A channel configured for peer talk (peer_review.peer_rooms) that is not review-only."""
+    try:
+        config = _load_model_config()
+        return channel in peer_review_config(config).peer_rooms and not is_review_only_room(config, channel)
+    except SafetyError:
+        return False
+
+
 @app.event("app_mention")
 def handle_mention(event, say):
     """Handle @bot mentions in channels."""
@@ -5023,9 +5058,12 @@ def handle_mention(event, say):
         logger.info(f"Ignoring mention in non-allowed channel {channel} ({_get_channel_name(channel)})")
         return
 
-    if not is_authorized(user_id) and _is_peer_bot(user_id) and channel[:1] in ("C", "G"):
-        # A peer agent coordinating in a shared channel: never an approver, never a person's command.
-        threading.Thread(target=_handle_peer_mention, args=(event,), daemon=True).start()
+    if _is_peer_bot(user_id):
+        # A peer agent is never a person: heard only in a configured peer room, never as a command.
+        if _peer_room(channel):
+            threading.Thread(target=_handle_peer_mention, args=(event,), daemon=True).start()
+        else:
+            log_unauthorized(event)
         return
 
     if not is_authorized(user_id):

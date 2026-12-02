@@ -149,9 +149,10 @@ class PeerQuickTurnTest(unittest.TestCase):
 class PeerWiringTest(unittest.TestCase):
 	def test_handle_mention_sends_a_peer_bot_to_the_peer_path_only_in_channels(self):
 		source = ast.unparse(bot_function("handle_mention"))
-		branch = source.index("if not is_authorized(user_id) and _is_peer_bot(user_id) and (channel[:1] in ('C', 'G')):")
+		branch = source.index("if _is_peer_bot(user_id):")
 		self.assertLess(source.index("if is_review_only_room("), branch, "review rooms keep their own intake")
-		self.assertLess(branch, source.index("say(text='I only respond to authorized users.'"))
+		self.assertLess(branch, source.index("if not is_authorized(user_id):"), "a peer is decided before any person check")
+		self.assertIn("if _peer_room(channel):", source[branch:branch + 300])
 		self.assertIn("target=_handle_peer_mention", source[branch:branch + 300])
 
 	def test_a_peer_turn_never_spawns_a_session_or_hands_off(self):
@@ -170,3 +171,61 @@ class PeerWiringTest(unittest.TestCase):
 
 if __name__ == "__main__":
 	unittest.main()
+
+
+class PeerRoomsConfigTest(unittest.TestCase):
+	BASE = {"self_github_login": "ned-bot"}
+
+	def test_peer_rooms_default_empty_and_take_only_channel_ids(self):
+		self.assertEqual(frozenset(), safety.peer_review_config({"peer_review": dict(self.BASE)}).peer_rooms)
+		rooms = safety.peer_review_config({"peer_review": dict(self.BASE, peer_rooms=["C94N0C69E", "G1"])}).peer_rooms
+		self.assertEqual(frozenset({"C94N0C69E", "G1"}), rooms)
+		for bad in (["D123"], "C1", [1], ["c1"]):
+			with self.assertRaises(SafetyError, msg=bad):
+				safety.peer_review_config({"peer_review": dict(self.BASE, peer_rooms=bad)})
+
+
+class PeerRoundTwoWiringTest(unittest.TestCase):
+	def setUp(self):
+		self.process = ast.unparse(bot_function("process_message_async"))
+
+	def test_a_peer_waits_instead_of_steering_a_running_turn(self):
+		steer = self.process.index("if session and session.turn_lock.locked() and peer_turn:\n                raise _RerouteAfterTurn()")
+		self.assertLess(steer, self.process.index("session.turn_senders.add(user_id)"))
+
+	def test_a_peer_is_rechecked_against_codex_on_every_pass_and_never_replays_there(self):
+		loop = self.process.index("use_openai = _thread_uses_openai(thread_ts)\n            if peer_turn and use_openai:")
+		self.assertLess(loop, self.process.index("if use_openai:"))
+		self.assertLess(self.process.index("elif fallback_requested and peer_turn:"),
+		                self.process.index("elif fallback_requested:"))
+
+	def test_the_session_must_still_belong_to_the_person_it_was_found_for(self):
+		self.assertIn("if (resume_claude or peer_turn) and session.user_id != process_user:", self.process)
+
+	def test_is_authorized_never_admits_a_peer_and_peer_files_are_dropped(self):
+		self.assertIn("and (not _is_peer_bot(user_id))", ast.unparse(bot_function("is_authorized")))
+		self.assertIn("key != 'files'", ast.unparse(bot_function("_handle_peer_mention")))
+
+	def test_a_codex_session_learns_its_peers_id(self):
+		self.assertIn("proc_env[PEER_AGENTS_ENV]", ast.unparse(bot_function("_run_openai_fallback")))
+
+
+class PeerRoomTest(unittest.TestCase):
+	def test_only_listed_non_review_rooms(self):
+		config = {"rooms": True}
+		review_rooms = {"CREV"}
+		ns = load_functions(
+			("_peer_room",), _load_model_config=lambda: config,
+			peer_review_config=lambda c: mock.MagicMock(peer_rooms=frozenset({"CENG", "CREV"})),
+			is_review_only_room=lambda c, channel: channel in review_rooms,
+		)
+		self.assertEqual([True, False, False], [ns["_peer_room"](c) for c in ("CENG", "CREV", "COTHER")])
+
+
+class PeerCapPruneTest(unittest.TestCase):
+	def test_stale_threads_are_dropped(self):
+		turns, noted = {"old": [10.0]}, {"old"}
+		ns = load_functions(("_peer_turn_allowed",), _peer_turns=turns, _peer_turns_lock=threading.Lock(),
+		                    _peer_limit_noted=noted, PEER_TURNS_PER_HOUR=3)
+		ns["_peer_turn_allowed"]("new", now=10.0 + 3600)
+		self.assertEqual((["new"], set()), (list(turns), noted))

@@ -344,6 +344,18 @@ class RunQuickTurnTest(unittest.TestCase):
 		self.run_turn()
 		self.assertEqual(["1.0"], self.prepared, "an existing workspace keeps its saved session")
 
+	def test_a_peer_turn_never_creates_a_workspace_and_a_hand_off_becomes_the_refusal(self):
+		self.ns["PEER_NO_WORK_NOTE"] = "no work from agents"
+		self.proc = FakeProc(result("Picking this up.\n" + safety.QUICK_HANDOFF_MARKER))
+		policy = mock.MagicMock(root=self.root)
+		with mock.patch.dict(os.environ, {"PATH": "/bin"}, clear=True):
+			outcome = self.ns["_run_quick_turn"](lane=LANE, channel="C1", thread_ts="1.0", user_id="UPEER",
+			                                     room_policy=policy, prompt="envelope", message="m",
+			                                     cancelled=self.cancel, peer=True)
+		self.assertEqual("handoff", outcome)
+		self.assertEqual([], self.prepared)
+		self.assertEqual("no work from agents", "".join(self.posts))
+
 	def test_a_reply_prefix_goes_on_the_first_chunk_only(self):
 		self.proc = FakeProc(result("It is on dev, all done."))
 		policy = mock.MagicMock(root=self.root)

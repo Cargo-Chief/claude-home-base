@@ -344,7 +344,7 @@ class BotTurnStructureTest(unittest.TestCase):
 
     def test_review_turns_never_touch_reply_routes(self):
         process = ast.unparse(self._function("process_message_async"))
-        self.assertIn("elif not authority.allows(user_id):", process)
+        self.assertIn("elif not authority.allows(user_id) or _is_peer_bot(user_id):", process)
         self.assertLess(process.index("if not review and (not handoff_from) and (not review_notice) and (not peer_turn):"), process.index("_reply_routes.claim("))
         self.assertNotIn("_reply_routes.add", process)
         self.assertLess(process.index("raise _ReviewBusy()"), process.index("_send_to_claude(session, text)"))
@@ -352,7 +352,7 @@ class BotTurnStructureTest(unittest.TestCase):
     def test_a_review_notice_turn_is_the_peer_bot_with_no_routes_or_handoff(self):
         process = ast.unparse(self._function("process_message_async"))
         notice = process.index("elif review_notice or peer_turn:")
-        self.assertLess(notice, process.index("elif not authority.allows(user_id):"))
+        self.assertLess(notice, process.index("elif not authority.allows(user_id) or _is_peer_bot(user_id):"))
         self.assertIn("if user_id not in peer_ids:", process[notice:notice + 300])
         self.assertIn("review_notice=review_notice['pr'] if review_notice else None", process)
         self.assertEqual(2, process.count("from_handoff=bool(handoff_from or review_notice or peer_turn)"))
@@ -380,7 +380,7 @@ class BotTurnStructureTest(unittest.TestCase):
         self.assertIn("resume_claude = (review_notice or {}).get('resume_claude') or ''", process)
         self.assertIn("resume_session=resume_claude)", process)
         self.assertIn("thread_ts, channel, user_id=process_user,", process)
-        self.assertIn("if resume_claude and session.user_id != process_user:\n                        raise _NoLiveSession('other_user')", process)
+        self.assertIn("if (resume_claude or peer_turn) and session.user_id != process_user:\n                        raise _NoLiveSession('other_user')", process)
         self.assertIn("except _NoLiveSession:", process)
         factory = ast.unparse(self._function("_get_or_create_live_session"))
         self.assertLess(factory.index("raise _NoLiveSession()"), factory.index("_spawn_claude_process("))

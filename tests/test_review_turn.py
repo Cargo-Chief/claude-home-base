@@ -94,6 +94,7 @@ def load(**overrides):
         "json": json, "os": os, "re": re, "sys": sys, "time": time, "threading": threading,
         "tempfile": tempfile, "subprocess": subprocess, "Path": Path,
         "_quick_lane_for": lambda *args, **kwargs: None,
+        "_is_peer_bot": lambda user: user == "UPEER",
         "AuthorityPolicy": AuthorityPolicy, "RoomPolicy": RoomPolicy, "SafetyError": SafetyError,
         "ReviewAdmission": ReviewAdmission, "ThreadWorkspace": object, "LiveSession": object,
         "build_authority_envelope": build_authority_envelope,
