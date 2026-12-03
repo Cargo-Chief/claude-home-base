@@ -91,6 +91,24 @@ class TurnReporterTest(unittest.TestCase):
         self.assertTrue(slack.posts[0].startswith("❓"))
         self.assertEqual([], slack.status_posts)
 
+    def test_a_block_that_mentions_someone_is_posted_not_folded_into_the_status(self):
+        turn, slack, _ = reporter()
+        turn.text("Recording state. <@U0BPEER01> is carrier-hub dev in use before I deploy?")
+        turn.tool_used()
+        turn.text("Pinging the reviewers: <!subteam^S0TEAM|eng> please look")
+        turn.text("Waiting on CI")
+        turn.tool_used()
+        turn.finish()
+
+        self.assertEqual(2, len(slack.posts))
+        self.assertIn("<@U0BPEER01>", slack.posts[0])
+        self.assertIn("<!subteam^S0TEAM|eng>", slack.posts[1])
+
+    def test_an_escaped_or_plain_name_is_not_a_mention(self):
+        self.assertFalse(is_for_human("asked Lisa about dev, &lt;@U0BPEER01&gt; quoted"))
+        self.assertFalse(is_for_human("email me at a@b.com"))
+        self.assertTrue(is_for_human("<@W0ENTERPRISE> heads up"))
+
     def test_no_reply_when_the_turn_ended_on_a_tool_call(self):
         turn, slack, _ = reporter()
         turn.text("Waiting on CodeRabbit")

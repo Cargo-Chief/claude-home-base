@@ -1,8 +1,8 @@
 """Slack turn reporting: one live status line per turn, messages for humans, and a final reply.
 
 Narration an agent writes between tool calls updates a single status message in place instead of
-posting a new message each time. A text block that starts with a human marker is posted as its own
-message. Text written after the turn's last tool call is the turn's reply and is posted when the
+posting a new message each time. A text block that starts with a human marker, or that mentions
+someone, is posted as its own message. Text written after the turn's last tool call is the turn's reply and is posted when the
 turn ends. A heartbeat keeps the status fresh and posts a short progress notice on long turns.
 
 All Slack I/O happens outside the reporter's lock, so a slow Slack call never blocks the reader.
@@ -11,6 +11,7 @@ All Slack I/O happens outside the reporter's lock, so a slow Slack call never bl
 from __future__ import annotations
 
 import logging
+import re
 import threading
 import time
 from typing import Callable, Iterable
@@ -21,6 +22,8 @@ logger = logging.getLogger(__name__)
 QUESTION_MARKER = "❓"
 MESSAGE_MARKER = "💬"
 HUMAN_MARKERS = (QUESTION_MARKER, MESSAGE_MARKER)
+# A block that mentions someone is addressed to them; as a status line the mention would never notify.
+MENTION = re.compile(r"<@[UW][A-Z0-9]+(\|[^>]*)?>|<!subteam\^[A-Z0-9]+(\|[^>]*)?>")
 
 STATUS_EDIT_INTERVAL = 5.0
 STATUS_FIRST_AFTER = 60.0
@@ -33,7 +36,7 @@ Action = Callable[[], None]
 
 
 def is_for_human(text: str) -> bool:
-    return text.lstrip().startswith(HUMAN_MARKERS)
+    return text.lstrip().startswith(HUMAN_MARKERS) or MENTION.search(text) is not None
 
 
 def plain(text: str) -> str:

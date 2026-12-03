@@ -20,12 +20,15 @@ from cargo_chief_safety import (
 	SafetyError,
 	build_quick_command,
 	jira_wrapper_read_only,
+	own_recent_posts,
 	parse_quick_result,
+	prepare_thread_workspace,
 	quick_context,
 	quick_lane_config,
 	quick_lookup_commands,
 	quick_turn_env,
 	reply_leaks_secret,
+	thread_bundle_task,
 	work_snapshot,
 )
 
@@ -272,6 +275,84 @@ class FakeProc:
 		return self.stdout_text, ""
 
 
+class ThreadBundleTaskTest(unittest.TestCase):
+	def bind(self, root, bundle, task):
+		(root / "worktrees" / bundle).mkdir(parents=True)
+		(root / "worktrees" / bundle / "TASK.md").write_text(task)
+		workspace = prepare_thread_workspace(root, channel="C1", thread="1.0")
+		state = json.loads(workspace.state_file.read_text())
+		state["bundle"] = bundle
+		workspace.state_file.write_text(json.dumps(state))
+
+	def test_the_threads_bundle_comes_with_its_whole_task_md(self):
+		with tempfile.TemporaryDirectory() as temp:
+			root = Path(temp)
+			task = "# CN-1\n" + "a line of state\n" * 200
+			self.bind(root, "CN-1-thing", task)
+			found = thread_bundle_task(root, channel="C1", thread="1.0")
+		self.assertEqual({"bundle": "CN-1-thing", "task_md": task}, found)
+
+	def test_a_long_task_md_is_capped_and_says_so(self):
+		with tempfile.TemporaryDirectory() as temp:
+			root = Path(temp)
+			self.bind(root, "CN-1-thing", "x" * (safety.QUICK_THREAD_TASK_BYTES + 50))
+			found = thread_bundle_task(root, channel="C1", thread="1.0")
+		self.assertTrue(found["task_md"].endswith("[truncated]"))
+		self.assertLessEqual(len(found["task_md"]), safety.QUICK_THREAD_TASK_BYTES + 20)
+
+	def test_no_workspace_or_no_bundle_is_none(self):
+		with tempfile.TemporaryDirectory() as temp:
+			root = Path(temp)
+			self.assertIsNone(thread_bundle_task(root, channel="C1", thread="1.0"))
+			prepare_thread_workspace(root, channel="C1", thread="1.0")
+			self.assertIsNone(thread_bundle_task(root, channel="C1", thread="1.0"))
+
+	def test_a_symlinked_task_md_is_not_followed(self):
+		with tempfile.TemporaryDirectory() as temp:
+			root = Path(temp)
+			self.bind(root, "CN-1-thing", "real")
+			outside = root / "outside.md"
+			outside.write_text("secret plans")
+			task = root / "worktrees" / "CN-1-thing" / "TASK.md"
+			task.unlink()
+			task.symlink_to(outside)
+			self.assertIsNone(thread_bundle_task(root, channel="C1", thread="1.0"))
+
+
+class OwnRecentPostsTest(unittest.TestCase):
+	def test_only_this_agents_posts_since_the_window_newest_first(self):
+		messages = [
+			{"user": "UNED", "ts": "100.0", "text": "old status"},
+			{"user": "UNED", "ts": "200.0", "thread_ts": "150.0", "text": "<@ULISA> is dev free?"},
+			{"user": "ULISA", "ts": "210.0", "text": "not mine"},
+			{"user": "UNED", "ts": "300.0", "text": "deployed"},
+			{"user": "UNED", "ts": "bad", "text": "skipped"},
+			{"user": "UNED", "ts": "310.0", "text": "  "},
+		]
+		posts = own_recent_posts(messages, bot_user="UNED", since=150.0)
+		self.assertEqual(["deployed", "<@ULISA> is dev free?"], [p["text"] for p in posts])
+		self.assertEqual("150.0", posts[1]["thread_ts"])
+		self.assertEqual("300.0", posts[0]["thread_ts"], "a top-level post is its own thread")
+
+	def test_no_bot_id_means_nothing_is_claimed_as_ours(self):
+		self.assertEqual([], own_recent_posts([{"user": "", "ts": "1", "text": "x"}], bot_user="", since=0))
+
+	def test_long_posts_are_trimmed_and_the_list_is_capped(self):
+		messages = [{"user": "UNED", "ts": f"{i}.0", "text": "y" * 2000} for i in range(50)]
+		posts = own_recent_posts(messages, bot_user="UNED", since=0)
+		self.assertEqual(safety.QUICK_OWN_POSTS, len(posts))
+		self.assertTrue(posts[0]["text"].endswith("[truncated]"))
+
+	def test_context_carries_them_and_omits_what_could_not_be_read(self):
+		with_both = json.loads(quick_context({}, {}, thread_task={"bundle": "CN-1-x", "task_md": "t"},
+		                                     own_posts=[]).split("\n", 1)[1])
+		self.assertEqual({"bundle": "CN-1-x", "task_md": "t"}, with_both["thread_bundle"])
+		self.assertEqual([], with_both["your_recent_posts_in_this_channel"], "read and empty is shown as empty")
+		neither = json.loads(quick_context({}, {}).split("\n", 1)[1])
+		self.assertNotIn("thread_bundle", neither)
+		self.assertNotIn("your_recent_posts_in_this_channel", neither, "a failed read is not 'you sent nothing'")
+
+
 class RunQuickTurnTest(unittest.TestCase):
 	def setUp(self):
 		self.temp = tempfile.TemporaryDirectory()
@@ -301,6 +382,8 @@ class RunQuickTurnTest(unittest.TestCase):
 			build_quick_command=build_quick_command, _identity_prompt=lambda: "", quick_turn_env=quick_turn_env,
 			parse_quick_result=parse_quick_result, reply_leaks_secret=reply_leaks_secret,
 			_quick_snapshot=lambda root: {"sessions": {}}, _quick_lookups=lookups, quick_context=quick_context,
+			thread_bundle_task=lambda root, channel, thread: {"bundle": "CN-1-thing", "task_md": "step 4 of 6"},
+			_own_recent_posts=lambda channel, cancelled: [{"ts": "2.0", "thread_ts": "1.0", "text": "deployed"}],
 			stop_process_tree=lambda proc: self.stopped.append(proc.pid),
 			chunk_message=lambda text: [text[i:i + 10] for i in range(0, len(text), 10)],
 			post_response=self.post,
@@ -356,6 +439,18 @@ class RunQuickTurnTest(unittest.TestCase):
 		self.assertEqual("handoff", outcome)
 		self.assertEqual([], self.prepared)
 		self.assertEqual("no work from agents", "".join(self.posts))
+
+	def test_a_person_gets_the_threads_task_md_and_this_agents_posts_and_a_peer_gets_neither(self):
+		self.run_turn()
+		prompt = self.proc.prompts[0]
+		self.assertIn("step 4 of 6", prompt)
+		self.assertIn('"your_recent_posts_in_this_channel"', prompt)
+
+		self.proc = FakeProc(result("SKIP"))
+		self.peer_turn()
+		peer_prompt = self.proc.prompts[0]
+		self.assertNotIn("step 4 of 6", peer_prompt)
+		self.assertNotIn("your_recent_posts_in_this_channel", peer_prompt)
 
 	def peer_turn(self):
 		self.ns.update(PEER_NO_WORK_NOTE="no work from agents", QUICK_HANDOFF_MARKER=safety.QUICK_HANDOFF_MARKER,
