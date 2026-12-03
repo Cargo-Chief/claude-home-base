@@ -93,10 +93,15 @@ from cargo_chief_safety import (
     QUICK_LOOKUP_LIMIT,
     PEER_AGENTS_ENV,
     QUICK_HANDOFF_MARKER,
+    QUICK_OWN_POSTS_WINDOW,
+    QUICK_OWN_POST_THREADS,
+    QUICK_OWN_POSTS_BUDGET,
+    own_recent_posts,
     quick_context,
     quick_lookup_commands,
     quick_turn_env,
     reply_leaks_secret,
+    thread_bundle_task,
     work_snapshot,
     validate_parking_claim,
     validate_codex_runtime,
@@ -3096,6 +3101,39 @@ def _quick_lookups(text: str, root, env: dict, cancelled: threading.Event) -> di
     return results
 
 
+def _own_recent_posts(channel: str, thread_ts: str, cancelled: threading.Event) -> dict | None:
+    """What this agent posted in the channel over the last day: this thread, then recently active ones.
+
+    None when Slack failed; the result says whether a cap or the time budget cut the read short.
+    """
+    since = time.time() - QUICK_OWN_POSTS_WINDOW
+    deadline = time.monotonic() + QUICK_OWN_POSTS_BUDGET
+    complete = True
+    try:
+        current = slack_client.conversations_replies(channel=channel, ts=thread_ts, oldest=str(since), limit=200)
+        messages = list(current.get("messages", []))
+        complete = not current.get("has_more")
+        history = slack_client.conversations_history(channel=channel, oldest=str(since), limit=200)
+        messages += history.get("messages", [])
+        complete = complete and not history.get("has_more")
+        threads = sorted((m for m in history.get("messages", []) if m.get("reply_count") and m.get("ts") != thread_ts
+                          and float(m.get("latest_reply", "0") or 0) >= since),
+                         key=lambda m: float(m.get("latest_reply", "0")), reverse=True)
+        # A thread whose parent is older than the window is not in history; only this thread is read regardless.
+        complete = complete and len(threads) <= QUICK_OWN_POST_THREADS
+        for parent in threads[:QUICK_OWN_POST_THREADS]:
+            if cancelled.is_set() or time.monotonic() > deadline:
+                complete = False
+                break
+            replies = slack_client.conversations_replies(channel=channel, ts=parent["ts"], oldest=str(since), limit=200)
+            messages += replies.get("messages", [])
+            complete = complete and not replies.get("has_more")
+    except Exception as exc:
+        logger.warning(f"Quick lane could not read this agent's recent posts: {exc}")
+        return None
+    return own_recent_posts(messages, bot_user=BOT_USER_ID, since=since, complete=complete)
+
+
 def _register_quick_cancel(thread_ts: str, cancel: threading.Event, add: bool) -> None:
     """Track a quick turn or queued message so a "stop" in its thread reaches it."""
     with _live_sessions_lock:
@@ -3127,7 +3165,13 @@ def _run_quick_turn(*, lane, channel: str, thread_ts: str, user_id: str, room_po
         env = quick_turn_env(os.environ, root=root, user=user_id, channel=channel, thread=thread_ts)
         # Lookups cost Jira and GitHub calls, so a message that may not be for the agent gets none.
         found = _quick_lookups(message, root, env, cancelled) if lookups else {}
-        context = quick_context(_quick_snapshot(root), found)
+        # A person asking about this thread also gets its bundle's whole TASK.md and what this agent sent.
+        extra = lookups and not peer
+        context = quick_context(
+            _quick_snapshot(root), found,
+            thread_task=thread_bundle_task(root, channel=channel, thread=thread_ts) if extra else None,
+            own_posts=_own_recent_posts(channel, thread_ts, cancelled) if extra else None,
+        )
         if cancelled.is_set():
             outcome = "stopped"
             return "stopped"
