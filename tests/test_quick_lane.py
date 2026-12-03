@@ -324,33 +324,87 @@ class OwnRecentPostsTest(unittest.TestCase):
 		messages = [
 			{"user": "UNED", "ts": "100.0", "text": "old status"},
 			{"user": "UNED", "ts": "200.0", "thread_ts": "150.0", "text": "<@ULISA> is dev free?"},
+			{"user": "UNED", "ts": "200.0", "thread_ts": "150.0", "text": "<@ULISA> is dev free?"},
 			{"user": "ULISA", "ts": "210.0", "text": "not mine"},
 			{"user": "UNED", "ts": "300.0", "text": "deployed"},
 			{"user": "UNED", "ts": "bad", "text": "skipped"},
 			{"user": "UNED", "ts": "310.0", "text": "  "},
 		]
-		posts = own_recent_posts(messages, bot_user="UNED", since=150.0)
-		self.assertEqual(["deployed", "<@ULISA> is dev free?"], [p["text"] for p in posts])
-		self.assertEqual("150.0", posts[1]["thread_ts"])
-		self.assertEqual("300.0", posts[0]["thread_ts"], "a top-level post is its own thread")
+		found = own_recent_posts(messages, bot_user="UNED", since=150.0, complete=True)
+		self.assertTrue(found["complete"])
+		self.assertEqual(["deployed", "<@ULISA> is dev free?"], [p["text"] for p in found["posts"]],
+		                 "a thread read twice is counted once")
+		self.assertEqual("150.0", found["posts"][1]["thread_ts"])
+		self.assertEqual("300.0", found["posts"][0]["thread_ts"], "a top-level post is its own thread")
+
+	def test_harness_status_lines_are_not_posts(self):
+		messages = [
+			{"user": "UNED", "ts": "1.0", "text": ":white_check_mark: _done · 1m_"},
+			{"user": "UNED", "ts": "2.0", "text": ":hourglass_flowing_sand: _working · 3m_ · reading"},
+			{"user": "UNED", "ts": "3.0", "text": "still working (20m): reading TASK.md"},
+			{"user": "UNED", "ts": "4.0", "text": "❓ merge now or wait?"},
+		]
+		found = own_recent_posts(messages, bot_user="UNED", since=0, complete=True)
+		self.assertEqual(["❓ merge now or wait?"], [p["text"] for p in found["posts"]])
 
 	def test_no_bot_id_means_nothing_is_claimed_as_ours(self):
-		self.assertEqual([], own_recent_posts([{"user": "", "ts": "1", "text": "x"}], bot_user="", since=0))
+		found = own_recent_posts([{"user": "", "ts": "1", "text": "x"}], bot_user="", since=0, complete=True)
+		self.assertEqual([], found["posts"])
 
-	def test_long_posts_are_trimmed_and_the_list_is_capped(self):
+	def test_a_cap_or_a_cut_short_read_marks_the_list_incomplete(self):
 		messages = [{"user": "UNED", "ts": f"{i}.0", "text": "y" * 2000} for i in range(50)]
-		posts = own_recent_posts(messages, bot_user="UNED", since=0)
-		self.assertEqual(safety.QUICK_OWN_POSTS, len(posts))
-		self.assertTrue(posts[0]["text"].endswith("[truncated]"))
+		found = own_recent_posts(messages, bot_user="UNED", since=0, complete=True)
+		self.assertEqual(safety.QUICK_OWN_POSTS, len(found["posts"]))
+		self.assertFalse(found["complete"], "older posts were dropped by the cap")
+		self.assertTrue(found["posts"][0]["text"].endswith("[truncated]"))
+		self.assertFalse(own_recent_posts([], bot_user="UNED", since=0, complete=False)["complete"])
 
 	def test_context_carries_them_and_omits_what_could_not_be_read(self):
+		posts = {"complete": True, "posts": []}
 		with_both = json.loads(quick_context({}, {}, thread_task={"bundle": "CN-1-x", "task_md": "t"},
-		                                     own_posts=[]).split("\n", 1)[1])
+		                                     own_posts=posts).split("\n", 1)[1])
 		self.assertEqual({"bundle": "CN-1-x", "task_md": "t"}, with_both["thread_bundle"])
-		self.assertEqual([], with_both["your_recent_posts_in_this_channel"], "read and empty is shown as empty")
+		self.assertEqual(posts, with_both["your_recent_posts_in_this_channel"], "read and empty is shown as empty")
 		neither = json.loads(quick_context({}, {}).split("\n", 1)[1])
 		self.assertNotIn("thread_bundle", neither)
 		self.assertNotIn("your_recent_posts_in_this_channel", neither, "a failed read is not 'you sent nothing'")
+
+
+class OwnRecentPostsReadTest(unittest.TestCase):
+	def setUp(self):
+		self.calls = []
+		self.slack = mock.MagicMock()
+		self.slack.conversations_replies.side_effect = self.replies
+		self.slack.conversations_history.side_effect = self.history
+		self.ns = load_functions(("_own_recent_posts",), slack_client=self.slack, BOT_USER_ID="UNED", own_recent_posts=own_recent_posts,
+		                         QUICK_OWN_POSTS_WINDOW=safety.QUICK_OWN_POSTS_WINDOW,
+		                         QUICK_OWN_POST_THREADS=2, QUICK_OWN_POSTS_BUDGET=10.0, logger=mock.MagicMock())
+		now = time.time()
+		self.recent = f"{now - 60:.6f}"
+		self.parents = [{"ts": f"{now - 600 - i:.6f}", "reply_count": 1, "latest_reply": self.recent} for i in range(3)]
+
+	def replies(self, channel, ts, oldest, limit):
+		self.calls.append(("replies", ts))
+		return {"messages": [{"user": "UNED", "ts": f"{float(self.recent) + len(self.calls):.6f}",
+		                      "thread_ts": ts, "text": f"in {ts}"}]}
+
+	def history(self, channel, oldest, limit):
+		self.calls.append(("history", None))
+		return {"messages": self.parents}
+
+	def test_the_current_thread_is_read_first_even_when_it_is_old(self):
+		found = self.ns["_own_recent_posts"]("C1", "1.0", threading.Event())
+		self.assertEqual(("replies", "1.0"), self.calls[0], "an old parent is not in history, so read it directly")
+		self.assertIn("in 1.0", [p["text"] for p in found["posts"]])
+
+	def test_more_active_threads_than_the_cap_is_incomplete(self):
+		found = self.ns["_own_recent_posts"]("C1", "1.0", threading.Event())
+		self.assertEqual(4, len(self.calls), "this thread, history, and two of the three active threads")
+		self.assertFalse(found["complete"])
+
+	def test_a_slack_failure_is_none_not_an_empty_record(self):
+		self.slack.conversations_history.side_effect = RuntimeError("ratelimited")
+		self.assertIsNone(self.ns["_own_recent_posts"]("C1", "1.0", threading.Event()))
 
 
 class RunQuickTurnTest(unittest.TestCase):
@@ -383,7 +437,8 @@ class RunQuickTurnTest(unittest.TestCase):
 			parse_quick_result=parse_quick_result, reply_leaks_secret=reply_leaks_secret,
 			_quick_snapshot=lambda root: {"sessions": {}}, _quick_lookups=lookups, quick_context=quick_context,
 			thread_bundle_task=lambda root, channel, thread: {"bundle": "CN-1-thing", "task_md": "step 4 of 6"},
-			_own_recent_posts=lambda channel, cancelled: [{"ts": "2.0", "thread_ts": "1.0", "text": "deployed"}],
+			_own_recent_posts=lambda channel, thread, cancelled: {"complete": True, "posts": [
+				{"ts": "2.0", "thread_ts": "1.0", "text": "deployed"}]},
 			stop_process_tree=lambda proc: self.stopped.append(proc.pid),
 			chunk_message=lambda text: [text[i:i + 10] for i in range(0, len(text), 10)],
 			post_response=self.post,

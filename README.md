@@ -268,9 +268,11 @@ up itself with fixed arguments and passes in as JSON data after the envelope (`q
 work snapshot (`work_snapshot`: how many sessions are working or idle, and each worktree bundle's
 branches, read from the git HEAD files without running git, and the head of its `TASK.md`), the
 whole `TASK.md` of the bundle this thread is bound to (`thread_bundle_task`, capped at 32 KB), what
-this agent itself posted in the channel over the last 24 hours, top-level and in up to ten recently
-active threads (`_own_recent_posts`, read with the bot's own Slack client; omitted, not empty, when
-Slack fails, so "you never sent it" is only said when the read worked), the agent's open Jira
+this agent itself posted over the last 24 hours in this thread and in up to six other threads of
+the channel started that day (`_own_recent_posts`, read with the bot's own Slack client within a
+10-second budget, harness status lines left out). The list says whether it is complete: a cap, the
+budget or a Slack page limit marks it incomplete, and a Slack failure leaves it out altogether, so
+"you never sent it" is only said from a complete read, the agent's open Jira
 tickets, and up to three `CN-` tickets and two Cargo-Chief PR links the message
 names (`quick_lookup_commands`, with a read-only GitHub token and `CARGO_CHIEF_JIRA_READ_ONLY`; GitHub
 or Jira is skipped when its wrapper does not honour the read-only request). The environment has no AWS
@@ -795,7 +797,7 @@ file is mode `0600` and never contains prompts or delegate returns.
 - **Thread continuity** — session IDs persist per thread
 - **File handling** — upstream capability; disabled by the Cargo Chief Gate A runtime policy
 - **Proactive messaging** — send DMs, post to channels, reply in threads via CLI
-- **Turn reporting** (Claude path) — narration between tool calls edits one live status line per turn instead of posting a message each time. A text block starting with ❓ (question) or 💬 (message for a person), or one that mentions someone (`<@U…>`, `<!subteam^…>`), posts as its own message: in a status line the mention is escaped and never notifies anyone, and the text written after the turn's last tool call posts as the reply when the turn ends. A heartbeat refreshes the status every minute with elapsed time and time since last activity, and posts a short "still working" note after 20 quiet minutes. Context and skill notices join the status line. Output the process produces after its turn has ended (a background task finishing) is not posted; the thread gets a one-line notice instead, and the reporting prompt tells the agent not to end a turn with background work running. A turn that finishes with no reply and no question gets a one-line "finished without a reply" notice. The OpenAI fallback still posts its texts at turn end
+- **Turn reporting** (Claude path) — narration between tool calls edits one live status line per turn instead of posting a message each time. A text block starting with ❓ (question) or 💬 (message for a person) posts as its own message, and narration that mentions a person (`<@U…>`) is posted at the next tool call, since in a status line the mention is escaped and notifies nobody, and the text written after the turn's last tool call posts as the reply when the turn ends. A heartbeat refreshes the status every minute with elapsed time and time since last activity, and posts a short "still working" note after 20 quiet minutes. Context and skill notices join the status line. Output the process produces after its turn has ended (a background task finishing) is not posted; the thread gets a one-line notice instead, and the reporting prompt tells the agent not to end a turn with background work running. A turn that finishes with no reply and no question gets a one-line "finished without a reply" notice. The OpenAI fallback still posts its texts at turn end
 - **Native tables** — markdown tables in responses render as real Slack tables (Block Kit `markdown` block)
 - **Per-room models** — `model-config.json` picks which model and reasoning effort answers in each channel or DM, plus an optional per-model system prompt; read fresh on every spawn (no restart), editable from the file explorer's `/models` page. Name a `default_model` there and the page's default row becomes a dropdown too, so you can move every unconfigured room to a different model in one pick
 - **Prompt cadence** — a per-model prompt is in the Claude system prompt at spawn and can be re-sent every Nth message so a standing instruction does not decay

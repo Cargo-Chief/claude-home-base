@@ -1,9 +1,9 @@
 """Slack turn reporting: one live status line per turn, messages for humans, and a final reply.
 
 Narration an agent writes between tool calls updates a single status message in place instead of
-posting a new message each time. A text block that starts with a human marker, or that mentions
-someone, is posted as its own message. Text written after the turn's last tool call is the turn's reply and is posted when the
-turn ends. A heartbeat keeps the status fresh and posts a short progress notice on long turns.
+posting a new message each time. A text block that starts with a human marker is posted as its own
+message, and so is narration that mentions someone. Text written after the turn's last tool call is
+the turn's reply and is posted when the turn ends. A heartbeat keeps the status fresh and posts a short progress notice on long turns.
 
 All Slack I/O happens outside the reporter's lock, so a slow Slack call never blocks the reader.
 """
@@ -22,8 +22,8 @@ logger = logging.getLogger(__name__)
 QUESTION_MARKER = "❓"
 MESSAGE_MARKER = "💬"
 HUMAN_MARKERS = (QUESTION_MARKER, MESSAGE_MARKER)
-# A block that mentions someone is addressed to them; as a status line the mention would never notify.
-MENTION = re.compile(r"<@[UW][A-Z0-9]+(\|[^>]*)?>|<!subteam\^[A-Z0-9]+(\|[^>]*)?>")
+# A person mentioned in narration would never be notified from the status line.
+MENTION = re.compile(r"<@[UW][A-Z0-9]+(\|[^>]*)?>")
 
 STATUS_EDIT_INTERVAL = 5.0
 STATUS_FIRST_AFTER = 60.0
@@ -36,7 +36,11 @@ Action = Callable[[], None]
 
 
 def is_for_human(text: str) -> bool:
-    return text.lstrip().startswith(HUMAN_MARKERS) or MENTION.search(text) is not None
+    return text.lstrip().startswith(HUMAN_MARKERS)
+
+
+def mentions_someone(text: str) -> bool:
+    return MENTION.search(text) is not None
 
 
 def plain(text: str) -> str:
@@ -150,11 +154,15 @@ class TurnReporter:
             self.answered = True
 
     def tool_used(self) -> None:
-        """Text before a tool call is narration, not the reply."""
+        """Text before a tool call is narration, not the reply; narration that mentions someone is posted."""
         with self._lock:
             self.last_activity = self._clock()
             self.seen_work = True
+            asks = [block for block in self.tail if mentions_someone(block)] if self.active else []
             self.tail = []
+            if asks:
+                self.last_post = self.last_activity
+        _run([lambda block=block: self._post(block) for block in asks])
 
     def activity(self) -> None:
         with self._lock:
