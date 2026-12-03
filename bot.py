@@ -3853,9 +3853,10 @@ def process_message_async(
                             _clear_eyes(reaction_channel, reaction_msg_ts)
                             _defer_review(review_admission)
                             return
-                    # A review already said it was queued, so it waits for a turn without a second note.
-                    _turn_admission.acquire(None if review or peer_turn else admission_queue_notice)
-                    turn_admitted = True
+                    if not review:
+                        # A review is bounded by its own slot, so it never waits behind work turns.
+                        _turn_admission.acquire(None if peer_turn else admission_queue_notice)
+                        turn_admitted = True
                     if not review:
                         held_thread_lock = _take_thread_turn(thread_ts)
                     if review_on_codex:
