@@ -339,6 +339,15 @@ class ProcessReviewTest(unittest.TestCase):
         self.run_turn(self.admission())
         self.assertEqual(["acquire", "release"], calls)
 
+    def test_a_review_runs_while_every_work_turn_is_busy(self):
+        work_turns = mock.MagicMock()
+        work_turns.acquire.side_effect = AssertionError("a review must not wait on the work-turn cap")
+        self.ns["_turn_admission"] = work_turns
+        self.run_turn(self.admission())
+        self.assertEqual(1, len(self.sent))
+        self.assertEqual(["accepted"], self.outcomes())
+        work_turns.release.assert_not_called()
+
     def test_the_recheck_after_waiting_refuses_what_changed(self):
         check = self.ns["_review_still_runnable"]
         cases = [

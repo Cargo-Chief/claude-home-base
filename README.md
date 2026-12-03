@@ -90,8 +90,9 @@ further reviews start on the Codex fallback. A review that
 already posted its completion line and then times out ends without a timeout note. Background shell tasks and `Monitor`
 timers are not counted; they die with the process. While a finder is tracked (at most 30 minutes
 each) the inactivity limit does not fire, so `REVIEW_MAX_RUNTIME` (45 minutes) is the bound that
-always holds; otherwise the usual inactivity limit applies. A review holds its turn-admission
-slot until it ends. A timeout or an authorized user's `stop` kills the process; a review is never
+always holds; otherwise the usual inactivity limit applies. A review holds its review slot until
+it ends and never takes one of the work-turn admission slots, so two long work turns cannot hold a
+review in its queue until it times out. A timeout or an authorized user's `stop` kills the process; a review is never
 resumed. A review turn never consumes a bundle or parking claim.
 
 The sending side is `bot.py --request-review <PR URL>`, which normal turns are told about. It

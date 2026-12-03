@@ -184,7 +184,10 @@ class BotTurnStructureTest(unittest.TestCase):
             process,
         )
         self.assertIn("slot == 'queued' and (not _review_still_runnable(", process)
-        self.assertIn("_turn_admission.acquire(None if review or peer_turn else", process)
+        self.assertIn(
+            "if not review:\n                        _turn_admission.acquire(None if peer_turn else admission_queue_notice)",
+            process, "a review never waits on the work-turn cap",
+        )
         self.assertIn("if review_slot_held:\n                _review_slots.release()", process)
 
     def test_a_woken_thread_is_unevictable_until_its_turn_runs(self):
