@@ -4356,14 +4356,10 @@ def _handoff_room_refusal(
     if not target or target == channel:
         return None
     config = _load_model_config()
-    try:
-        source_role = resolve_room_policy(config, channel, user_id).role
-    except Exception as exc:
-        return f"this room's own entry no longer resolves ({type(exc).__name__})"
-    error, review_only, target_role, target_root = None, False, None, None
+    error, review_only, target_root = None, False, None
     try:
         policy = resolve_room_policy(config, target, user_id)
-        review_only, target_role, target_root = policy.review_only, policy.role, policy.root
+        review_only, target_root = policy.review_only, policy.root
     except SafetyError as exc:
         error = str(exc)
     except Exception as exc:
@@ -4372,7 +4368,6 @@ def _handoff_room_refusal(
         target_channel=target, room_policy_error=error, review_only=review_only,
         default_served=error is None and is_default_room(config, target),
         escalation_room=target in escalation_rooms(config),
-        source_role=source_role, target_role=target_role,
         bundle=request.bundle, source_root=source.root, target_root=target_root,
     )
     if refusal:

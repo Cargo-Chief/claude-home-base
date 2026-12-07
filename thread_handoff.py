@@ -166,7 +166,7 @@ def escalation_rooms(config: object) -> frozenset[str]:
 
 def handoff_room_refusal(
     *, target_channel: str, room_policy_error: str | None, review_only: bool, default_served: bool,
-    escalation_room: bool, source_role: str | None, target_role: str | None, bundle: str | None,
+    escalation_room: bool, bundle: str | None,
     source_root: Path, target_root: Path | None,
 ) -> str | None:
     """Why the config forbids opening the thread in another room, or None when it allows it."""
@@ -178,8 +178,6 @@ def handoff_room_refusal(
         return f"room {target_channel} is review-only; work cannot be handed off there"
     if escalation_room:
         return f"room {target_channel} is a private escalation room; work cannot be handed off there"
-    if source_role != target_role:
-        return f"room {target_channel} has role {target_role!r}, not this room's {source_role!r}"
     if bundle and target_root != source_root:
         return f"room {target_channel} works in a different root, so the bundle {bundle} cannot move there"
     return None

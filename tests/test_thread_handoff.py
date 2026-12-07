@@ -312,7 +312,7 @@ class HandoffRoomRefusalTest(unittest.TestCase):
     def refusal(self, **overrides):
         args = {
             "target_channel": "C2", "room_policy_error": None, "review_only": False, "default_served": False,
-            "escalation_room": False, "source_role": "eng", "target_role": "eng", "bundle": None,
+            "escalation_room": False, "bundle": None,
             "source_root": Path("/r"), "target_root": Path("/r"),
         }
         return handoff_room_refusal(**{**args, **overrides})
@@ -328,7 +328,6 @@ class HandoffRoomRefusalTest(unittest.TestCase):
             ({"default_served": True}, "no room entry"),
             ({"review_only": True}, "review-only"),
             ({"escalation_room": True}, "escalation"),
-            ({"target_role": "support"}, "role"),
             ({"bundle": "CN-1-x", "target_root": Path("/other")}, "different root"),
         ):
             with self.subTest(reason=reason):
@@ -457,11 +456,9 @@ class TakeHandoffRoomTest(unittest.TestCase):
         self.assertEqual([], self.slack.calls)
 
     def test_config_refusals_cost_no_slack_call(self):
-        self.policies["C5"] = self.room(role="support")
-        self.config["channels"]["C5"] = {}
         self.policies["C6"] = self.room()
         for channel, reason in (
-            ("C9", "not set up"), ("C3", "review-only"), ("C4", "no room entry"), ("C5", "role"), ("C6", "no room entry"),
+            ("C9", "not set up"), ("C3", "review-only"), ("C4", "no room entry"), ("C6", "no room entry"),
         ):
             with self.subTest(channel=channel):
                 self.refused(channel, reason)
@@ -469,10 +466,10 @@ class TakeHandoffRoomTest(unittest.TestCase):
         self.refused("C4", "escalation")
         self.assertEqual([], self.slack.calls)
 
-    def test_a_source_room_that_no_longer_resolves_is_named_as_the_source(self):
-        self.policies["C1"] = SafetyError("room 'C1' is not Cargo Chief configured")
-        self.refused("C2", "this room's own entry no longer resolves")
-        self.assertEqual([], self.slack.calls)
+    def test_a_support_room_can_hand_off_to_an_eng_room(self):
+        self.policies["C1"] = self.room(role="support", root=Path("/support"))
+        self.serve("C2")
+        self.assertEqual("C2", self.take_to("C2").channel)
 
     def test_a_member_past_the_page_cap_is_refused_as_unconfirmed(self):
         self.serve("C2", members=(("U7",), ("U8",), ("U9",), ("U1",)))
