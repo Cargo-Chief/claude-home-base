@@ -30,6 +30,7 @@ from thread_handoff import (
     consume_handoff_claim,
     discard_handoff_claim,
     handoff_refusal,
+    handoff_room_refusal,
     new_thread_text,
     read_handoff_claim,
     source_thread_text,
@@ -70,6 +71,17 @@ class ClaimTest(unittest.TestCase):
         self.write({"title": "t", "brief": "b", "extra": "x"})
         with self.assertRaisesRegex(SafetyError, "optional"):
             read_handoff_claim(self.claim)
+
+    def test_a_claim_may_name_a_room_by_id(self):
+        self.write({"title": "CN-1 x", "brief": "b", "channel": "C0WORK1"})
+        self.assertEqual(HandoffRequest("CN-1 x", "b", channel="C0WORK1"), read_handoff_claim(self.claim))
+        self.write({"title": "CN-1 x", "brief": "b", "bundle": "CN-1-x", "channel": "G0PRIV"})
+        self.assertEqual(HandoffRequest("CN-1 x", "b", "CN-1-x", "G0PRIV"), read_handoff_claim(self.claim))
+        for channel in ("D0DM", "#eng-work", "eng-work", "c0lower", "", 7):
+            with self.subTest(channel=channel):
+                self.write({"title": "t", "brief": "b", "channel": channel})
+                with self.assertRaisesRegex(SafetyError, "handoff channel"):
+                    read_handoff_claim(self.claim)
 
     def test_a_valid_claim_is_read_trimmed_and_consumed(self):
         self.write({"title": "  CN-1234 rotate keys ", "brief": " do the thing \n"})
@@ -187,7 +199,8 @@ class AuthorityTest(unittest.TestCase):
     def test_the_prompt_names_the_claim_the_audience_and_the_limits(self):
         prompt = handoff_prompt(Path("/w/handoff-claim.json"))
         self.assertIn("/w/handoff-claim.json", prompt)
-        self.assertIn("visible to everyone in this room", prompt)
+        self.assertIn("visible to everyone in the room it opens in", prompt)
+        self.assertIn('"channel"', prompt)
         self.assertIn("never satisfies an", prompt)
         self.assertIn("cannot hand off again", prompt)
 
@@ -195,6 +208,7 @@ class AuthorityTest(unittest.TestCase):
 class FakeSlack:
     def __init__(self, fail=()):
         self.posts = []
+        self.channels = []
         self.fail = set(fail)
 
     def chat_getPermalink(self, channel, message_ts):
@@ -205,6 +219,7 @@ class FakeSlack:
         if kind in self.fail:
             raise ConnectionError("slack refused")
         self.posts.append((thread_ts, text))
+        self.channels.append(channel)
         return {"ts": "9.0"}
 
 
@@ -293,6 +308,198 @@ class TakeHandoffTest(unittest.TestCase):
         self.assertIsNone(self.run_take(stopped=True))
 
 
+class HandoffRoomRefusalTest(unittest.TestCase):
+    def refusal(self, **overrides):
+        args = {
+            "target_channel": "C2", "room_policy_error": None, "review_only": False, "default_served": False,
+            "escalation_room": False, "bundle": None,
+            "source_root": Path("/r"), "target_root": Path("/r"),
+        }
+        return handoff_room_refusal(**{**args, **overrides})
+
+    def test_a_configured_room_is_allowed(self):
+        self.assertIsNone(self.refusal())
+        self.assertIsNone(self.refusal(bundle="CN-1-x"))
+        self.assertIsNone(self.refusal(target_root=Path("/other")))
+
+    def test_each_unsafe_room_is_refused(self):
+        for overrides, reason in (
+            ({"room_policy_error": "missing: root"}, "not set up"),
+            ({"default_served": True}, "no room entry"),
+            ({"review_only": True}, "review-only"),
+            ({"escalation_room": True}, "escalation"),
+            ({"bundle": "CN-1-x", "target_root": Path("/other")}, "different root"),
+        ):
+            with self.subTest(reason=reason):
+                self.assertIn(reason, self.refusal(**overrides))
+
+    def test_escalation_rooms_come_from_every_entry(self):
+        config = {
+            "default_channel": {"private_escalation_channel": "G1"},
+            "channels": {"C1": {"private_escalation_channel": "G2"}, "C2": {}, "C3": "junk"},
+            "dm_users": {"U1": {"private_escalation_channel": "D3"}},
+        }
+        self.assertEqual(frozenset({"G1", "G2", "D3"}), thread_handoff.escalation_rooms(config))
+        self.assertEqual(frozenset(), thread_handoff.escalation_rooms(None))
+
+    def test_slack_view_refuses_dms_non_members_and_filtered_rooms(self):
+        member = {"is_member": True}
+        refuse = thread_handoff.slack_room_refusal
+        self.assertIsNone(refuse(target_channel="C2", info=member, requester_member=True, channel_allowed=True))
+        for kwargs, reason in (
+            ({"info": None}, "could not confirm"),
+            ({"info": {"is_member": True, "is_mpim": True}}, "DM"),
+            ({"info": {"is_member": False}}, "not a member of room"),
+            ({"requester_member": None}, "could not confirm the requester"),
+            ({"requester_member": False}, "requester is not a member"),
+            ({"channel_allowed": False}, "does not answer"),
+        ):
+            with self.subTest(reason=reason):
+                args = {"target_channel": "C2", "info": member, "requester_member": True, "channel_allowed": True}
+                self.assertIn(reason, refuse(**{**args, **kwargs}))
+
+
+class RoomSlack(FakeSlack):
+    def __init__(self):
+        super().__init__()
+        self.rooms = {}
+        self.members = {}
+        self.calls = []
+
+    def conversations_info(self, channel):
+        self.calls.append(("info", channel))
+        if channel not in self.rooms:
+            raise ConnectionError("channel_not_found")
+        return {"channel": self.rooms[channel]}
+
+    def conversations_members(self, channel, limit, cursor=None):
+        self.calls.append(("members", channel, cursor))
+        pages = self.members[channel]
+        index = int(cursor or 0)
+        following = str(index + 1) if index + 1 < len(pages) else ""
+        return {"members": pages[index], "response_metadata": {"next_cursor": following}}
+
+
+class TakeHandoffRoomTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name).resolve()
+        self.workspace = prepare_thread_workspace(self.root, channel="C1", thread="1.0")
+        self.slack = RoomSlack()
+        self.allowed = set()
+        self.config = {"channels": {"C1": {}, "C2": {}, "C3": {}}, "default_channel": {"private_escalation_channel": "C4"}}
+        self.policies = {"C1": self.room(), "C2": self.room(), "C3": self.room(review_only=True), "C4": self.room()}
+
+        def resolve(config, channel, user):
+            if channel not in self.policies:
+                raise SafetyError(f"room {channel!r} is not Cargo Chief configured")
+            policy = self.policies[channel]
+            if isinstance(policy, Exception):
+                raise policy
+            return policy
+
+        self.take = _compile(("_delegation_blocked", "_take_handoff", "_requester_in_room", "_handoff_room_refusal"), {
+            "ThreadWorkspace": ThreadWorkspace,
+            "HandoffRequest": HandoffRequest,
+            "SafetyError": SafetyError,
+            "DelegationError": DelegationError,
+            "budget_status": budget_status,
+            "delegation_verification_status": delegation_verification_status,
+            "consume_handoff_claim": consume_handoff_claim,
+            "handoff_refusal": handoff_refusal,
+            "handoff_room_refusal": handoff_room_refusal,
+            "slack_room_refusal": thread_handoff.slack_room_refusal,
+            "escalation_rooms": thread_handoff.escalation_rooms,
+            "is_default_room": lambda config, channel: channel not in config["channels"],
+            "resolve_room_policy": resolve,
+            "_load_model_config": lambda: self.config,
+            "_channel_allowed": lambda channel, channel_type: channel in self.allowed,
+            "MAX_MEMBER_PAGES": 3,
+            "audit_logger": logging.getLogger("test-take-handoff-room"),
+            "logger": logging.getLogger("test-take-handoff-room-log"),
+            "slack_client": self.slack,
+        })["_take_handoff"]
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def room(self, review_only=False, role="eng", root=None):
+        return type("Policy", (), {"review_only": review_only, "role": role, "root": root or Path("/r")})
+
+    def serve(self, channel, members=(("U1",),), **info):
+        self.slack.rooms[channel] = {"is_member": True, **info}
+        self.slack.members[channel] = [list(page) for page in members]
+        self.allowed.add(channel)
+
+    def take_to(self, channel):
+        self.slack.posts.clear()
+        self.workspace.handoff_claim_file.write_text(
+            json.dumps({"title": "CN-2 next", "brief": "b", "channel": channel}), encoding="utf-8",
+        )
+        return self.take(self.workspace, user_id="U1", channel="C1", thread_ts="1.0", review=False, from_handoff=False)
+
+    def refused(self, channel, reason):
+        self.assertIsNone(self.take_to(channel))
+        ((thread, text),) = self.slack.posts
+        self.assertEqual("1.0", thread)
+        self.assertTrue(text.startswith("Handoff refused:"))
+        self.assertIn(reason, text)
+        self.assertEqual(["C1"], self.slack.channels[-1:])
+
+    def test_a_served_room_with_both_members_is_taken(self):
+        self.serve("C2", members=(("U9",), ("U1",)))
+        self.assertEqual("C2", self.take_to("C2").channel)
+        self.assertEqual([], self.slack.posts)
+
+    def test_the_source_room_needs_no_checks(self):
+        self.assertEqual("C1", self.take_to("C1").channel)
+        self.assertEqual([], self.slack.calls)
+
+    def test_config_refusals_cost_no_slack_call(self):
+        self.policies["C6"] = self.room()
+        for channel, reason in (
+            ("C9", "not set up"), ("C3", "review-only"), ("C4", "no room entry"), ("C6", "no room entry"),
+        ):
+            with self.subTest(channel=channel):
+                self.refused(channel, reason)
+        self.config["channels"]["C4"] = {}
+        self.refused("C4", "escalation")
+        self.assertEqual([], self.slack.calls)
+
+    def test_a_support_room_can_hand_off_to_an_eng_room(self):
+        self.policies["C1"] = self.room(role="support", root=Path("/support"))
+        self.serve("C2")
+        self.assertEqual("C2", self.take_to("C2").channel)
+
+    def test_a_member_past_the_page_cap_is_refused_as_unconfirmed(self):
+        self.serve("C2", members=(("U7",), ("U8",), ("U9",), ("U1",)))
+        self.refused("C2", "more members than I page through")
+
+    def test_a_malformed_room_entry_is_refused_not_raised(self):
+        self.policies["C2"] = TypeError("expected str")
+        self.refused("C2", "malformed")
+
+    def test_slack_refusals(self):
+        self.refused("C2", "could not confirm")
+        self.slack.rooms["C2"] = {"is_member": False}
+        self.refused("C2", "not a member of room")
+        self.serve("C2", is_mpim=True)
+        self.refused("C2", "DM")
+        self.serve("C2", members=(("U9",),))
+        self.refused("C2", "requester is not a member")
+        self.serve("C2")
+        self.allowed.discard("C2")
+        self.refused("C2", "does not answer")
+
+    def test_the_channel_filter_never_runs_before_membership_is_confirmed(self):
+        probed = []
+        self.take.__globals__["_channel_allowed"] = lambda channel, channel_type: probed.append(channel) or True
+        self.refused("C2", "could not confirm")
+        self.slack.rooms["C2"] = {"is_member": False}
+        self.refused("C2", "not a member of room")
+        self.assertEqual([], probed)
+
+
 class FakeThread:
     started = []
 
@@ -312,7 +519,7 @@ class StartHandoffTest(unittest.TestCase):
         audit_logger.addHandler(self.audit)
         audit_logger.propagate = False
         audit_logger.setLevel(logging.INFO)
-        namespace = _compile(("_thread_link", "_start_handoff"), {
+        self.namespace = namespace = _compile(("_thread_link", "_start_handoff"), {
             "HandoffRequest": HandoffRequest,
             "audit_logger": audit_logger,
             "logger": logging.getLogger("test-start-handoff-log"),
@@ -354,6 +561,42 @@ class StartHandoffTest(unittest.TestCase):
         self.start()
         self.assertEqual(1, len(FakeThread.started))
         self.assertTrue(self.audit.lines[0].startswith("THREAD_HANDOFF"))
+
+    def start_elsewhere(self, channel_type="channel"):
+        self.namespace["_start_handoff"](
+            HandoffRequest("CN-2 next", "the brief", channel="C2"), user_id="U1", channel="C1",
+            channel_type=channel_type, source_thread="1.0",
+        )
+
+    def test_a_named_room_gets_the_thread_and_the_source_gets_the_link(self):
+        self.start_elsewhere(channel_type="im")
+        self.assertEqual(["C2", "C1"], self.slack.channels)
+        (new_parent, new_text), (source_thread, source_text) = self.slack.posts
+        self.assertIsNone(new_parent)
+        self.assertIn("another room", new_text)
+        self.assertNotIn("https://slack/C1", new_text)
+        self.assertEqual("1.0", source_thread)
+        self.assertIn("https://slack/C2/9.0", source_text)
+        ((_, (event,), kwargs),) = FakeThread.started
+        self.assertEqual({"handoff_from": "1.0"}, kwargs)
+        self.assertEqual(("C2", "9.0", "channel"), (event["channel"], event["ts"], event["channel_type"]))
+        self.assertIn("TO_CHANNEL:C2", self.audit.lines[0])
+
+    def test_naming_the_source_room_is_the_same_as_naming_none(self):
+        self.namespace["_start_handoff"](
+            HandoffRequest("CN-2 next", "the brief", channel="C1"), user_id="U1", channel="C1",
+            channel_type="channel", source_thread="1.0",
+        )
+        self.assertEqual(["C1", "C1"], self.slack.channels)
+        self.assertIn("https://slack/C1/1.0", self.slack.posts[0][1])
+
+    def test_a_room_slack_refuses_is_reported_in_the_source_and_starts_nothing(self):
+        self.slack.fail.add("top")
+        self.start_elsewhere()
+        self.assertEqual([], FakeThread.started)
+        self.assertEqual(["C1"], self.slack.channels)
+        self.assertIn("<#C2>", self.slack.posts[0][1])
+        self.assertIn("TO_CHANNEL:C2", self.audit.lines[0])
 
 
 class FakeReplies:

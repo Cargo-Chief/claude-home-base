@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import stat
 import unicodedata
 from dataclasses import dataclass
@@ -15,6 +16,10 @@ from cargo_chief_safety import BUNDLE_NAME, SafetyError
 MAX_CLAIM_BYTES = 16384
 MAX_TITLE_CHARS = 120
 MAX_BRIEF_CHARS = 6000
+CLAIM_KEYS = {"title", "brief"}
+OPTIONAL_CLAIM_KEYS = {"bundle", "channel"}
+# A destination room is a channel or private channel; a handoff never opens a DM thread.
+ROOM_ID = re.compile(r"[CG][A-Z0-9]+")
 
 
 @dataclass(frozen=True)
@@ -22,6 +27,7 @@ class HandoffRequest:
     title: str
     brief: str
     bundle: str | None = None
+    channel: str | None = None
 
 
 def _read_claim_bytes(claim: Path) -> bytes:
@@ -42,13 +48,15 @@ def _read_claim_bytes(claim: Path) -> bytes:
 
 
 def read_handoff_claim(claim: Path) -> HandoffRequest:
-    """Validate the claim's JSON: a one-line title and a non-empty brief."""
+    """Validate the claim's JSON: a one-line title, a non-empty brief, an optional bundle and room."""
     try:
         data = json.loads(_read_claim_bytes(claim).decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise SafetyError("handoff claim must be a JSON object") from exc
-    if not isinstance(data, dict) or set(data) not in ({"title", "brief"}, {"title", "brief", "bundle"}):
-        raise SafetyError('handoff claim must be {"title": ..., "brief": ...} with an optional "bundle"')
+    if not isinstance(data, dict) or not CLAIM_KEYS <= set(data) <= CLAIM_KEYS | OPTIONAL_CLAIM_KEYS:
+        raise SafetyError(
+            'handoff claim must be {"title": ..., "brief": ...} with an optional "bundle" and "channel"'
+        )
     title, brief = data["title"], data["brief"]
     if not isinstance(title, str) or not isinstance(brief, str):
         raise SafetyError("handoff title and brief must be strings")
@@ -61,7 +69,10 @@ def read_handoff_claim(claim: Path) -> HandoffRequest:
     bundle = data.get("bundle")
     if bundle is not None and (not isinstance(bundle, str) or not BUNDLE_NAME.fullmatch(bundle)):
         raise SafetyError("handoff bundle must be a CN-####-lowercase-slug worktree bundle name")
-    return HandoffRequest(title=title, brief=brief, bundle=bundle)
+    channel = data.get("channel")
+    if channel is not None and (not isinstance(channel, str) or not ROOM_ID.fullmatch(channel)):
+        raise SafetyError("handoff channel must be a Slack channel id (C... or G...), not a name or a DM")
+    return HandoffRequest(title=title, brief=brief, bundle=bundle, channel=channel)
 
 
 def consume_handoff_claim(claim: Path) -> HandoffRequest | None:
@@ -136,6 +147,59 @@ def new_thread_refusal(
 def slack_escape(text: str) -> str:
     """Escape Slack control characters so posted text cannot mention, link or broadcast."""
     return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
+def escalation_rooms(config: object) -> frozenset[str]:
+    """Every room some room or DM entry names as its private escalation channel."""
+    if not isinstance(config, Mapping):
+        return frozenset()
+    entries = [config.get("default_channel")]
+    for group in ("channels", "dm_users"):
+        values = config.get(group)
+        if isinstance(values, Mapping):
+            entries.extend(values.values())
+    return frozenset(
+        str(entry["private_escalation_channel"]) for entry in entries
+        if isinstance(entry, Mapping) and entry.get("private_escalation_channel")
+    )
+
+
+def handoff_room_refusal(
+    *, target_channel: str, room_policy_error: str | None, review_only: bool, default_served: bool,
+    escalation_room: bool, bundle: str | None,
+    source_root: Path, target_root: Path | None,
+) -> str | None:
+    """Why the config forbids opening the thread in another room, or None when it allows it."""
+    if room_policy_error is not None:
+        return f"home-base is not set up for room {target_channel}: {room_policy_error}"
+    if default_served:
+        return f"room {target_channel} has no room entry of its own; only a configured room takes handoffs"
+    if review_only:
+        return f"room {target_channel} is review-only; work cannot be handed off there"
+    if escalation_room:
+        return f"room {target_channel} is a private escalation room; work cannot be handed off there"
+    if bundle and target_root != source_root:
+        return f"room {target_channel} works in a different root, so the bundle {bundle} cannot move there"
+    return None
+
+
+def slack_room_refusal(
+    *, target_channel: str, info: Mapping | None, requester_member: bool | None, channel_allowed: bool,
+) -> str | None:
+    """Why Slack's view of the room forbids the handoff, or None. ``info`` is conversations.info's channel."""
+    if info is None:
+        return f"Slack could not confirm room {target_channel}; check that I am a member of it"
+    if info.get("is_im") or info.get("is_mpim"):
+        return f"{target_channel} is a DM; a handoff opens only in a channel"
+    if not info.get("is_member"):
+        return f"I am not a member of room {target_channel}; invite me first"
+    if requester_member is None:
+        return f"Slack could not confirm the requester is a member of room {target_channel} (a lookup error, or more members than I page through)"
+    if not requester_member:
+        return f"the requester is not a member of room {target_channel}"
+    if not channel_allowed:
+        return f"home-base does not answer in room {target_channel}"
+    return None
 
 
 def new_thread_text(request: HandoffRequest, *, source_link: str) -> str:

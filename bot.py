@@ -133,11 +133,14 @@ from thread_handoff import (
     HandoffRequest,
     consume_handoff_claim,
     discard_handoff_claim,
+    escalation_rooms,
     handoff_refusal,
+    handoff_room_refusal,
     handoff_turn_message,
     new_thread_refusal,
     new_thread_text,
     slack_escape,
+    slack_room_refusal,
     source_thread_text,
 )
 from process_control import close_process_tree, stop_process_tree
@@ -4300,6 +4303,10 @@ def _take_handoff(
         refusal = handoff_refusal(delegation_blocked=_delegation_blocked(workspace), **conditions)
         if refusal:
             raise SafetyError(refusal)
+        if request.channel:
+            refusal = _handoff_room_refusal(request, workspace, user_id=user_id, channel=channel)
+            if refusal:
+                raise SafetyError(refusal)
         if request.bundle:
             check_bundle_handoff(
                 workspace, request.bundle, title=request.title,
@@ -4316,6 +4323,66 @@ def _take_handoff(
             logger.warning(f"Could not post handoff refusal in {thread_ts}: {post_exc}")
         return None
     return request
+
+
+MAX_MEMBER_PAGES = 20
+
+
+def _requester_in_room(channel: str, user_id: str) -> bool | None:
+    """Whether Slack lists the user as a member of the room; None when Slack cannot say within the page cap."""
+    cursor = ""
+    try:
+        for _ in range(MAX_MEMBER_PAGES):
+            page = slack_client.conversations_members(channel=channel, limit=1000, cursor=cursor or None)
+            if user_id in page.get("members", []):
+                return True
+            cursor = (page.get("response_metadata") or {}).get("next_cursor", "")
+            if not cursor:
+                return False
+    except Exception as exc:
+        logger.warning(f"Could not list members of {channel}: {type(exc).__name__}")
+    return None
+
+
+def _handoff_room_refusal(
+    request: HandoffRequest, source: ThreadWorkspace, *, user_id: str, channel: str,
+) -> str | None:
+    """Why the claim's named room cannot take the new thread, or None when it can (or is this room).
+
+    Config checks run first, so an unconfigured room never costs a Slack call. Slack checks then run
+    uncached, so a room the bot has not joined never poisons `_channel_allowed`'s caches.
+    """
+    target = request.channel
+    if not target or target == channel:
+        return None
+    config = _load_model_config()
+    error, review_only, target_root = None, False, None
+    try:
+        policy = resolve_room_policy(config, target, user_id)
+        review_only, target_root = policy.review_only, policy.root
+    except SafetyError as exc:
+        error = str(exc)
+    except Exception as exc:
+        error = f"its room entry is malformed ({type(exc).__name__})"
+    refusal = handoff_room_refusal(
+        target_channel=target, room_policy_error=error, review_only=review_only,
+        default_served=error is None and is_default_room(config, target),
+        escalation_room=target in escalation_rooms(config),
+        bundle=request.bundle, source_root=source.root, target_root=target_root,
+    )
+    if refusal:
+        return refusal
+    try:
+        info = slack_client.conversations_info(channel=target)["channel"]
+    except Exception as exc:
+        logger.warning(f"Could not read room {target} for a handoff: {type(exc).__name__}")
+        info = None
+    usable = info is not None and info.get("is_member") and not (info.get("is_im") or info.get("is_mpim"))
+    requester = _requester_in_room(target, user_id) if usable else None
+    return slack_room_refusal(
+        target_channel=target, info=info, requester_member=requester,
+        channel_allowed=bool(usable and requester and _channel_allowed(target, "channel")),
+    )
 
 
 def _thread_link(channel: str, ts: str, fallback: str) -> str:
@@ -4457,32 +4524,40 @@ def _start_handoff(
     request: HandoffRequest, *, user_id: str, channel: str, channel_type: str, source_thread: str,
     source_workspace: ThreadWorkspace | None = None,
 ) -> None:
-    """Open the new thread, start its first turn as the requester, then link it from the source."""
-    source_link = _thread_link(channel, source_thread, "an earlier thread")
+    """Open the new thread, start its first turn as the requester, then link it from the source.
+
+    The thread opens in the claim's room (checked by `_take_handoff`), else in the source's room.
+    """
+    target = request.channel or channel
+    elsewhere = target != channel
+    # Never link a thread into another room: there the link would leak a private room.
+    source_link = "another room" if elsewhere else _thread_link(channel, source_thread, "an earlier thread")
     try:
         new_ts = slack_client.chat_postMessage(
-            channel=channel, text=new_thread_text(request, source_link=source_link),
+            channel=target, text=new_thread_text(request, source_link=source_link),
         )["ts"]
     except Exception as exc:
         audit_logger.warning(
-            "HANDOFF_FAILED | USER:%s | CHANNEL:%s | THREAD:%s | REASON:%s",
-            user_id, channel, source_thread, type(exc).__name__,
+            "HANDOFF_FAILED | USER:%s | CHANNEL:%s | THREAD:%s | TO_CHANNEL:%s | REASON:%s",
+            user_id, channel, source_thread, target, type(exc).__name__,
         )
+        where = f" in <#{target}>; check that I am a member of that room" if elsewhere else ""
         try:
             slack_client.chat_postMessage(
                 channel=channel, thread_ts=source_thread,
-                text="Handoff failed: Slack did not open the new thread. Ask me again to retry.",
+                text=f"Handoff failed: Slack did not open the new thread{where}. Ask me again to retry.",
             )
         except Exception:
             pass
         return
     audit_logger.info(
-        "THREAD_HANDOFF | USER:%s | CHANNEL:%s | FROM:%s | TO:%s", user_id, channel, source_thread, new_ts,
+        "THREAD_HANDOFF | USER:%s | CHANNEL:%s | FROM:%s | TO:%s | TO_CHANNEL:%s",
+        user_id, channel, source_thread, new_ts, target,
     )
     stranded = None
     if request.bundle and source_workspace is not None:
         stranded = _move_handoff_bundle(
-            request, source_workspace, user_id=user_id, channel=channel,
+            request, source_workspace, user_id=user_id, channel=target,
             source_thread=source_thread, new_ts=new_ts,
         )
     turn_text = handoff_turn_message(request)
@@ -4490,14 +4565,15 @@ def _start_handoff(
         note = f"The bundle {request.bundle} stayed with the earlier thread: {stranded}."
         turn_text += f"\n\nHarness note: {note}"
         try:
-            slack_client.chat_postMessage(channel=channel, thread_ts=new_ts, text=slack_escape(note))
+            slack_client.chat_postMessage(channel=target, thread_ts=new_ts, text=slack_escape(note))
         except Exception as exc:
             logger.warning(f"Could not report the stranded bundle in {new_ts}: {exc}")
     event = {
         "type": "handoff",
         "user": user_id,
-        "channel": channel,
-        "channel_type": channel_type,
+        "channel": target,
+        # Slack reports "channel" for public and private channels alike; a handoff never targets a DM.
+        "channel_type": "channel" if elsewhere else channel_type,
         "ts": new_ts,
         "text": turn_text,
     }
@@ -4507,7 +4583,9 @@ def _start_handoff(
     try:
         slack_client.chat_postMessage(
             channel=channel, thread_ts=source_thread,
-            text=source_thread_text(request, new_link=_thread_link(channel, new_ts, "a new thread in this room")),
+            text=source_thread_text(request, new_link=_thread_link(
+                target, new_ts, "a new thread in another room" if elsewhere else "a new thread in this room",
+            )),
         )
     except Exception as exc:
         logger.warning(f"Could not link handoff thread {new_ts} from {source_thread}: {exc}")
