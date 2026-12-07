@@ -182,7 +182,8 @@ neither discard nor supply it. Once the turn has completed, the harness:
    is marked and replaced on its next turn). If the move
    fails, the new thread still starts and both its first message and its first turn say why the
    bundle stayed behind;
-3. starts a fresh session there with the brief as its first turn;
+3. starts a fresh session there with the brief as its first turn, under the destination room's
+   policy (root, model, overlay and escalation channel are that room's; the role is the same);
 4. links the new thread from the source thread.
 
 The new turn runs as the person whose message started the source turn, re-checked against the
@@ -199,12 +200,22 @@ The harness refuses a claim from:
 - a thread whose delegation budget is exhausted or awaiting verification;
 - a claim naming a bundle it cannot move: owned by another thread, over the live cap, invalid, or
   for a ticket the title does not name;
-- a claim naming a room that is not set up (`resolve_room_policy` fails for the requester there), is
-  review-only, fails the channel filter (`_channel_allowed`), or works in a different root while
-  the claim moves a bundle. A DM or a channel name is refused when the claim is read.
+- a claim naming another room that:
+  - has no `channels` entry of its own (a room only `default_channel` serves stays mention-to-start),
+    or whose entry does not resolve (`resolve_room_policy`);
+  - is review-only, or is any entry's `private_escalation_channel`;
+  - has a different `role` from the source room;
+  - works in a different root while the claim moves a bundle;
+  - Slack reports as a DM or group DM, or as a room the bot is not a member of;
+  - does not list the requester as a member (`conversations.members`), or fails the channel filter
+    (`_channel_allowed`, checked only once the bot's membership is confirmed, so a failed lookup is
+    never cached).
 
-Every refusal is posted in the source thread and nothing opens. A room Slack will not post in (the
-bot is not a member) is reported there as `HANDOFF_FAILED`.
+  A DM id or a channel name is refused when the claim is read. Moving work from a private room to a
+  public one is allowed; the prompt tells the agent to write the brief for the destination's audience.
+
+Every refusal is posted in the source thread and nothing opens. A post Slack still refuses is
+reported there as `HANDOFF_FAILED`.
 
 `bot.py` refuses `--send`, `--send-result` and `--channel` from a thread session (one with
 `CARGO_CHIEF_THREAD_WORK_DIR` set, on either provider) unless the message replies in an existing
@@ -213,8 +224,10 @@ thread (`--thread`) or forwards its reply back to the session's own thread (`--f
 session and strands the bundle in the source thread.
 
 The claim is read through one no-follow descriptor, capped at 16 KiB. Audit lines:
-`THREAD_HANDOFF` (opened, with `TO_CHANNEL`), `HANDOFF_REFUSED`, `HANDOFF_FAILED` (Slack refused the new thread), and
-`BUNDLE_BOUND` or `BUNDLE_REFUSED` with `VIA:handoff` for the bundle move. Every bundle binding
+`THREAD_HANDOFF` (opened), `HANDOFF_REFUSED`, `HANDOFF_FAILED` (Slack refused the new thread), and
+`BUNDLE_BOUND` or `BUNDLE_REFUSED` with `VIA:handoff` for the bundle move. `THREAD_HANDOFF` and
+`HANDOFF_FAILED` log the source room as `CHANNEL` and the destination as `TO_CHANNEL`; the bundle
+lines log the destination as `CHANNEL`. Every bundle binding
 runs under one lock, and a move releases the source before binding the target, restoring it if the
 second write fails.
 

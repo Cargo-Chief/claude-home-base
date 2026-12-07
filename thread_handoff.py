@@ -149,21 +149,58 @@ def slack_escape(text: str) -> str:
     return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
 
+def escalation_rooms(config: object) -> frozenset[str]:
+    """Every room some room or DM entry names as its private escalation channel."""
+    if not isinstance(config, Mapping):
+        return frozenset()
+    entries = [config.get("default_channel")]
+    for group in ("channels", "dm_users"):
+        values = config.get(group)
+        if isinstance(values, Mapping):
+            entries.extend(values.values())
+    return frozenset(
+        str(entry["private_escalation_channel"]) for entry in entries
+        if isinstance(entry, Mapping) and entry.get("private_escalation_channel")
+    )
+
+
 def handoff_room_refusal(
-    *, source_channel: str, target_channel: str, room_policy_error: str | None, review_only: bool,
-    channel_allowed: bool, bundle: str | None, source_root: Path, target_root: Path | None,
+    *, target_channel: str, room_policy_error: str | None, review_only: bool, default_served: bool,
+    escalation_room: bool, source_role: str | None, target_role: str | None, bundle: str | None,
+    source_root: Path, target_root: Path | None,
 ) -> str | None:
-    """Why a handoff may not open its thread in another room, or None when it may."""
-    if target_channel == source_channel:
-        return None
+    """Why the config forbids opening the thread in another room, or None when it allows it."""
     if room_policy_error is not None:
         return f"home-base is not set up for room {target_channel}: {room_policy_error}"
+    if default_served:
+        return f"room {target_channel} has no room entry of its own; only a configured room takes handoffs"
     if review_only:
         return f"room {target_channel} is review-only; work cannot be handed off there"
-    if not channel_allowed:
-        return f"home-base does not answer in room {target_channel}"
+    if escalation_room:
+        return f"room {target_channel} is a private escalation room; work cannot be handed off there"
+    if source_role != target_role:
+        return f"room {target_channel} has role {target_role!r}, not this room's {source_role!r}"
     if bundle and target_root != source_root:
         return f"room {target_channel} works in a different root, so the bundle {bundle} cannot move there"
+    return None
+
+
+def slack_room_refusal(
+    *, target_channel: str, info: Mapping | None, requester_member: bool | None, channel_allowed: bool,
+) -> str | None:
+    """Why Slack's view of the room forbids the handoff, or None. ``info`` is conversations.info's channel."""
+    if info is None:
+        return f"Slack could not confirm room {target_channel}; check that I am a member of it"
+    if info.get("is_im") or info.get("is_mpim"):
+        return f"{target_channel} is a DM; a handoff opens only in a channel"
+    if not info.get("is_member"):
+        return f"I am not a member of room {target_channel}; invite me first"
+    if requester_member is None:
+        return f"Slack could not list the members of room {target_channel}"
+    if not requester_member:
+        return f"the requester is not a member of room {target_channel}"
+    if not channel_allowed:
+        return f"home-base does not answer in room {target_channel}"
     return None
 
 

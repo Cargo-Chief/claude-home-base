@@ -158,7 +158,8 @@ preflight. Keep broadly useful transport improvements separable so they can be p
   - the `handoff_from` bypasses in `process_message_async`;
   - the prompt text in `cargo_chief_safety.handoff_prompt`, which names the `handoff_from_thread`
     envelope field and the claim's optional `bundle` and `channel`;
-  - the destination room: `_handoff_room_refusal` (`thread_handoff.handoff_room_refusal`) in
+  - the destination room: `_handoff_room_refusal` (`thread_handoff.handoff_room_refusal`,
+    `slack_room_refusal`, `escalation_rooms`, `_requester_in_room`) in
     `_take_handoff`, and `target` for every post, the bundle move and the new turn's event in
     `_start_handoff`;
   - the bundle move: `check_bundle_handoff` in `_take_handoff`, then `_move_handoff_bundle`

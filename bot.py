@@ -133,12 +133,14 @@ from thread_handoff import (
     HandoffRequest,
     consume_handoff_claim,
     discard_handoff_claim,
+    escalation_rooms,
     handoff_refusal,
     handoff_room_refusal,
     handoff_turn_message,
     new_thread_refusal,
     new_thread_text,
     slack_escape,
+    slack_room_refusal,
     source_thread_text,
 )
 from process_control import close_process_tree, stop_process_tree
@@ -4323,22 +4325,65 @@ def _take_handoff(
     return request
 
 
+MAX_MEMBER_PAGES = 20
+
+
+def _requester_in_room(channel: str, user_id: str) -> bool | None:
+    """Whether Slack lists the user as a member of the room; None when Slack cannot say."""
+    cursor = ""
+    try:
+        for _ in range(MAX_MEMBER_PAGES):
+            page = slack_client.conversations_members(channel=channel, limit=1000, cursor=cursor or None)
+            if user_id in page.get("members", []):
+                return True
+            cursor = (page.get("response_metadata") or {}).get("next_cursor", "")
+            if not cursor:
+                return False
+    except Exception as exc:
+        logger.warning(f"Could not list members of {channel}: {type(exc).__name__}")
+    return None
+
+
 def _handoff_room_refusal(
     request: HandoffRequest, source: ThreadWorkspace, *, user_id: str, channel: str,
 ) -> str | None:
-    """Why the claim's named room cannot take the new thread, or None when it can (or is this room)."""
-    error, review_only, target_root = None, False, None
-    if request.channel != channel:
-        try:
-            policy = resolve_room_policy(_load_model_config(), request.channel, user_id)
-            review_only, target_root = policy.review_only, policy.root
-        except SafetyError as exc:
-            error = str(exc)
-    return handoff_room_refusal(
-        source_channel=channel, target_channel=request.channel, room_policy_error=error,
-        review_only=review_only,
-        channel_allowed=error is None and request.channel != channel and _channel_allowed(request.channel, "channel"),
+    """Why the claim's named room cannot take the new thread, or None when it can (or is this room).
+
+    Config checks run first, so an unconfigured room never costs a Slack call. Slack checks then run
+    uncached, so a room the bot has not joined never poisons `_channel_allowed`'s caches.
+    """
+    target = request.channel
+    if not target or target == channel:
+        return None
+    config = _load_model_config()
+    error, review_only, target_role, target_root, source_role = None, False, None, None, None
+    try:
+        policy = resolve_room_policy(config, target, user_id)
+        review_only, target_role, target_root = policy.review_only, policy.role, policy.root
+        source_role = resolve_room_policy(config, channel, user_id).role
+    except SafetyError as exc:
+        error = str(exc)
+    except Exception as exc:
+        error = f"its room entry is malformed ({type(exc).__name__})"
+    refusal = handoff_room_refusal(
+        target_channel=target, room_policy_error=error, review_only=review_only,
+        default_served=error is None and is_default_room(config, target),
+        escalation_room=target in escalation_rooms(config),
+        source_role=source_role, target_role=target_role,
         bundle=request.bundle, source_root=source.root, target_root=target_root,
+    )
+    if refusal:
+        return refusal
+    try:
+        info = slack_client.conversations_info(channel=target)["channel"]
+    except Exception as exc:
+        logger.warning(f"Could not read room {target} for a handoff: {type(exc).__name__}")
+        info = None
+    usable = info is not None and info.get("is_member") and not (info.get("is_im") or info.get("is_mpim"))
+    requester = _requester_in_room(target, user_id) if usable else None
+    return slack_room_refusal(
+        target_channel=target, info=info, requester_member=requester,
+        channel_allowed=bool(usable and requester and _channel_allowed(target, "channel")),
     )
 
 
