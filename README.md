@@ -168,10 +168,15 @@ refusals without the mention, and the requester never hears them.
 
 One Slack thread holds one ticket or topic. When a turn is asked for different work, the agent
 writes `{"title": ..., "brief": ...}` to its thread's `handoff-claim.json` and ends the turn,
-adding `"bundle": "CN-####-slug"` when it already created that work's worktree bundle. The
+adding `"bundle": "CN-####-slug"` when it already created that work's worktree bundle, and
+`"channel": "C..."` when the new thread belongs in another room. Which room is the agent's call,
+from what the requester asks for or what the team has taught it; the harness holds no notion of
+which rooms send work where. The
 harness takes the claim before the turn releases its lock, so the next turn in the thread can
 neither discard nor supply it. Once the turn has completed, the harness:
-1. opens a new top-level thread in the same room, with the title and brief as Slack-escaped text;
+1. opens a new top-level thread in the claim's room, else the same room, with the title and brief
+   as Slack-escaped text. A thread opened in another room says it came from "another room" rather
+   than linking back, so a private source room never leaks; the source thread still gets the link;
 2. moves the named bundle's mapping to the new thread, releasing it from the source thread and
    closing the source's idle process so its next turn resumes outside the bundle (a source mid-turn
    is marked and replaced on its next turn). If the move
@@ -193,7 +198,13 @@ The harness refuses a claim from:
 - a turn more than one person wrote into;
 - a thread whose delegation budget is exhausted or awaiting verification;
 - a claim naming a bundle it cannot move: owned by another thread, over the live cap, invalid, or
-  for a ticket the title does not name.
+  for a ticket the title does not name;
+- a claim naming a room that is not set up (`resolve_room_policy` fails for the requester there), is
+  review-only, fails the channel filter (`_channel_allowed`), or works in a different root while
+  the claim moves a bundle. A DM or a channel name is refused when the claim is read.
+
+Every refusal is posted in the source thread and nothing opens. A room Slack will not post in (the
+bot is not a member) is reported there as `HANDOFF_FAILED`.
 
 `bot.py` refuses `--send`, `--send-result` and `--channel` from a thread session (one with
 `CARGO_CHIEF_THREAD_WORK_DIR` set, on either provider) unless the message replies in an existing
@@ -202,7 +213,7 @@ thread (`--thread`) or forwards its reply back to the session's own thread (`--f
 session and strands the bundle in the source thread.
 
 The claim is read through one no-follow descriptor, capped at 16 KiB. Audit lines:
-`THREAD_HANDOFF` (opened), `HANDOFF_REFUSED`, `HANDOFF_FAILED` (Slack refused the new thread), and
+`THREAD_HANDOFF` (opened, with `TO_CHANNEL`), `HANDOFF_REFUSED`, `HANDOFF_FAILED` (Slack refused the new thread), and
 `BUNDLE_BOUND` or `BUNDLE_REFUSED` with `VIA:handoff` for the bundle move. Every bundle binding
 runs under one lock, and a move releases the source before binding the target, restoring it if the
 second write fails.
