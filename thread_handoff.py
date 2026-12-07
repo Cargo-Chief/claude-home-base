@@ -196,7 +196,7 @@ def slack_room_refusal(
     if not info.get("is_member"):
         return f"I am not a member of room {target_channel}; invite me first"
     if requester_member is None:
-        return f"Slack could not list the members of room {target_channel}"
+        return f"Slack could not confirm the requester is a member of room {target_channel} (a lookup error, or more members than I page through)"
     if not requester_member:
         return f"the requester is not a member of room {target_channel}"
     if not channel_allowed:

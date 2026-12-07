@@ -4329,7 +4329,7 @@ MAX_MEMBER_PAGES = 20
 
 
 def _requester_in_room(channel: str, user_id: str) -> bool | None:
-    """Whether Slack lists the user as a member of the room; None when Slack cannot say."""
+    """Whether Slack lists the user as a member of the room; None when Slack cannot say within the page cap."""
     cursor = ""
     try:
         for _ in range(MAX_MEMBER_PAGES):
@@ -4356,11 +4356,14 @@ def _handoff_room_refusal(
     if not target or target == channel:
         return None
     config = _load_model_config()
-    error, review_only, target_role, target_root, source_role = None, False, None, None, None
+    try:
+        source_role = resolve_room_policy(config, channel, user_id).role
+    except Exception as exc:
+        return f"this room's own entry no longer resolves ({type(exc).__name__})"
+    error, review_only, target_role, target_root = None, False, None, None
     try:
         policy = resolve_room_policy(config, target, user_id)
         review_only, target_role, target_root = policy.review_only, policy.role, policy.root
-        source_role = resolve_room_policy(config, channel, user_id).role
     except SafetyError as exc:
         error = str(exc)
     except Exception as exc:

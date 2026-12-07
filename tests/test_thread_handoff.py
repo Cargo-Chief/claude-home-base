@@ -351,7 +351,7 @@ class HandoffRoomRefusalTest(unittest.TestCase):
             ({"info": None}, "could not confirm"),
             ({"info": {"is_member": True, "is_mpim": True}}, "DM"),
             ({"info": {"is_member": False}}, "not a member of room"),
-            ({"requester_member": None}, "could not list"),
+            ({"requester_member": None}, "could not confirm the requester"),
             ({"requester_member": False}, "requester is not a member"),
             ({"channel_allowed": False}, "does not answer"),
         ):
@@ -468,6 +468,15 @@ class TakeHandoffRoomTest(unittest.TestCase):
         self.config["channels"]["C4"] = {}
         self.refused("C4", "escalation")
         self.assertEqual([], self.slack.calls)
+
+    def test_a_source_room_that_no_longer_resolves_is_named_as_the_source(self):
+        self.policies["C1"] = SafetyError("room 'C1' is not Cargo Chief configured")
+        self.refused("C2", "this room's own entry no longer resolves")
+        self.assertEqual([], self.slack.calls)
+
+    def test_a_member_past_the_page_cap_is_refused_as_unconfirmed(self):
+        self.serve("C2", members=(("U7",), ("U8",), ("U9",), ("U1",)))
+        self.refused("C2", "more members than I page through")
 
     def test_a_malformed_room_entry_is_refused_not_raised(self):
         self.policies["C2"] = TypeError("expected str")
