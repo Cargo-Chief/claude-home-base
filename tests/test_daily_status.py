@@ -23,9 +23,9 @@ from daily_status import (  # noqa: E402
 
 
 def _draft(**sections):
-    base = {key: [] for key in ("yesterday", "finished", "working_on", "idle", "blocked", "waiting_on_operator")}
+    base = {key: [] for key in ("yesterday", "finished", "working_on", "idle", "epics", "blocked", "waiting_on_operator")}
     base.update(sections)
-    return {"schema": "daily-status/v2", "date": "2026-11-26", "covers": "Wed Nov 25", "sections": base}
+    return {"schema": "daily-status/v3", "date": "2026-11-26", "covers": "Wed Nov 25", "sections": base}
 
 
 class _RunDirCase(unittest.TestCase):
@@ -67,6 +67,28 @@ class DailyStatusTest(_RunDirCase):
         self.assertIn("*Waiting on <@U8PP6NP8D>*", text)
         self.assertIn("&lt;!channel&gt;", text, "model text cannot broadcast")
         self.assertIn("*Blocked*\n• nothing", text)
+
+    def test_epic_status_renders_only_when_present(self):
+        self._write(_draft())
+        _, text = build_post(self.run, "")
+        self.assertNotIn("Epic status", text)
+        self._write(_draft(epics=[{"text": "Workflow exclusions: 7 tickets, 1 Released, 5 Testing, 1 In Progress", "links": [
+            "https://cargochief.atlassian.net/browse/CN-9634",
+        ]}]))
+        outcome, text = build_post(self.run, "")
+        self.assertEqual(outcome, "posted")
+        self.assertIn("*Epic status*\n• Workflow exclusions: 7 tickets", text)
+        self.assertIn("<https://cargochief.atlassian.net/browse/CN-9634|CN-9634>", text)
+        self.assertLess(text.index("*Open, idle*"), text.index("*Epic status*"))
+        self.assertLess(text.index("*Epic status*"), text.index("*Blocked*"))
+
+    def test_previous_schema_or_missing_epics_withholds(self):
+        draft = _draft()
+        self._write({**draft, "schema": "daily-status/v2"})
+        self.assertEqual(build_post(self.run, "")[0], "withheld")
+        del draft["sections"]["epics"]
+        self._write(draft)
+        self.assertEqual(build_post(self.run, "")[0], "withheld")
 
     def test_no_mention_when_nothing_waits(self):
         self._write(_draft())

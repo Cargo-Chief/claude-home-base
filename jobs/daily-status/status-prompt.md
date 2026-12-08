@@ -17,8 +17,12 @@ Work from the workspace root ROOT_PLACEHOLDER. Use only read-only commands.
 2. **Jira.** Through `python3 ROOT_PLACEHOLDER/docs/scripts/ops/jira_service.py search`, the CN
    issues assigned to you updated since SINCE_PLACEHOLDER, and the ones you have in progress:
    `assignee = currentUser() AND (updated >= "SINCE_PLACEHOLDER" OR statusCategory = "In Progress")`.
-3. **Open work.** Every `ROOT_PLACEHOLDER/worktrees/*/TASK.md`: what each bundle is for and its status.
-4. **Your Slack threads.** `RUN_DIR_PLACEHOLDER/threads.json` lists every live thread you work in,
+3. **Epics.** For every ticket you will name in the draft, read its parent with
+   `python3 ROOT_PLACEHOLDER/docs/scripts/ops/jira_service.py get CN-<n>` (`fields.parent`). For each
+   distinct parent whose issue type is Epic, read the epic itself the same way, and list all of its
+   child tickets, not only yours, with `jira_service.py search 'parent = CN-<epic>' --limit 100`.
+4. **Open work.** Every `ROOT_PLACEHOLDER/worktrees/*/TASK.md`: what each bundle is for and its status.
+5. **Your Slack threads.** `RUN_DIR_PLACEHOLDER/threads.json` lists every live thread you work in,
    newest first. Each entry has:
    - `permalink`: the Slack link to the thread;
    - `updated`: when you last worked in it;
@@ -38,7 +42,7 @@ Write exactly one file, `RUN_DIR_PLACEHOLDER/draft.json`, and nothing else:
 
 ```json
 {
-  "schema": "daily-status/v2",
+  "schema": "daily-status/v3",
   "date": "DATE_PLACEHOLDER",
   "covers": "COVERS_PLACEHOLDER",
   "sections": {
@@ -46,6 +50,7 @@ Write exactly one file, `RUN_DIR_PLACEHOLDER/draft.json`, and nothing else:
     "finished": [],
     "working_on": [],
     "idle": [],
+    "epics": [],
     "blocked": [],
     "waiting_on_operator": []
   }
@@ -70,6 +75,12 @@ Each section takes at most 10 items:
 - **`idle`:** open work whose thread is not `active`, or that has no thread, and that is not
   blocked or waiting on someone: say what it is and what would move it next, with its thread `permalink` first when it
   has one. The harness appends the date the thread last worked, so do not write a date yourself.
+- **`epics`:** one item per epic from step 3, so the reader sees how far the larger piece of work
+  has come, not only today's ticket. Give the epic's name reworded per the rules below, its own
+  status, and how many of its child tickets are in each status, in workflow order (for example
+  "Workflow exclusions (epic In Progress): 7 tickets, 1 Done, 2 Released, 3 Testing, 1 In
+  Progress"). Put the epic's ticket link first. Leave the list empty when none of your tickets has
+  an epic parent; the harness then leaves the section out.
 - **`blocked`:** work that cannot move, and on what. This covers things blocked on tools, other
   systems, or the peer agent.
 - **`waiting_on_operator`:** anything that needs Kirk: an approval, a decision, a merge, an access
