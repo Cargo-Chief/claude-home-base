@@ -59,6 +59,15 @@ if ! "$HOME_BASE_PYTHON" "$CREDENTIAL_WRAPPER" --check; then
 	echo "Harness credential is unavailable; claude would fall back to an expiring login" >&2
 	exit 2
 fi
+# The passes read Jira text anyone in CN can write; refuse to run on a wrapper that ignores the switch.
+if ! "$HOME_BASE_PYTHON" -c 'import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from cargo_chief_safety import jira_wrapper_read_only
+sys.exit(0 if jira_wrapper_read_only(Path(sys.argv[2])) else 1)' "$HOME_BASE_DIR" "$WORKSPACE_ROOT"; then
+	echo "The docs checkout's jira_service.py does not honour CARGO_CHIEF_JIRA_READ_ONLY; update docs" >&2
+	exit 2
+fi
 SELF_LOGIN=$(python3 -c 'import json,sys
 try:
     print(json.load(open(sys.argv[1])).get("peer_review", {}).get("self_github_login", ""))
@@ -92,7 +101,7 @@ rm -f "$RUN_DIR/draft.json" "$RUN_DIR/review.json" "$RUN_DIR/threads.json" "$RUN
 
 run_model() {
 	local phase="$1" out="$2" prompt="$3"
-	# Every pass only reads Jira; jira_service.py refuses writes while this is set.
+	# jira_service.py refuses writes while this is set; the pass still has Bash, so it is not a sandbox.
 	# claude -p prints its errors, a usage limit included, on stdout; bot.py reads the file for one.
 	(cd "$WORKSPACE_ROOT" && export CARGO_CHIEF_JIRA_READ_ONLY=1 && exec "$HOME_BASE_PYTHON" "$CREDENTIAL_WRAPPER" -- \
 		claude -p --permission-mode auto "$prompt" > "$out" 2>> "$LOG_FILE") &
