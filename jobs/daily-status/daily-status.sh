@@ -92,8 +92,9 @@ rm -f "$RUN_DIR/draft.json" "$RUN_DIR/review.json" "$RUN_DIR/threads.json" "$RUN
 
 run_model() {
 	local phase="$1" out="$2" prompt="$3"
+	# Every pass only reads Jira; jira_service.py refuses writes while this is set.
 	# claude -p prints its errors, a usage limit included, on stdout; bot.py reads the file for one.
-	(cd "$WORKSPACE_ROOT" && exec "$HOME_BASE_PYTHON" "$CREDENTIAL_WRAPPER" -- \
+	(cd "$WORKSPACE_ROOT" && export CARGO_CHIEF_JIRA_READ_ONLY=1 && exec "$HOME_BASE_PYTHON" "$CREDENTIAL_WRAPPER" -- \
 		claude -p --permission-mode auto "$prompt" > "$out" 2>> "$LOG_FILE") &
 	local model_pid=$!
 	(sleep "$TIMEOUT" && kill -TERM "$model_pid" 2>/dev/null && \

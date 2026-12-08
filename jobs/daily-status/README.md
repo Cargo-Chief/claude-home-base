@@ -21,8 +21,8 @@ Each weekday at 6:00 AM local time, this job posts the agent's status to a team 
    such item that has no thread link.
 2. **Author pass.** `claude -p` gathers facts from records:
    - GitHub, through the App wrapper;
-   - Jira, through `jira_service.py`, including the parent epic of each ticket and all of that
-     epic's children;
+   - Jira, through `jira_service.py` with `CARGO_CHIEF_JIRA_READ_ONLY` set for every pass,
+     including the parent epic of each ticket and all of that epic's children;
    - the agent's bundle `TASK.md` files;
    - the agent's own transcripts, used only to find blocked or waiting items.
 
