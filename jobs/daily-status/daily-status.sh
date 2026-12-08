@@ -59,13 +59,25 @@ if ! "$HOME_BASE_PYTHON" "$CREDENTIAL_WRAPPER" --check; then
 	echo "Harness credential is unavailable; claude would fall back to an expiring login" >&2
 	exit 2
 fi
-# The passes read Jira text anyone in CN can write; refuse to run on a wrapper that ignores the switch.
-if ! "$HOME_BASE_PYTHON" -c 'import sys
+# The passes read Jira text anyone in CN can write; refuse to run on a wrapper without the read-only switch.
+"$HOME_BASE_PYTHON" -c 'import sys
 from pathlib import Path
 sys.path.insert(0, sys.argv[1])
-from cargo_chief_safety import jira_wrapper_read_only
-sys.exit(0 if jira_wrapper_read_only(Path(sys.argv[2])) else 1)' "$HOME_BASE_DIR" "$WORKSPACE_ROOT"; then
-	echo "The docs checkout's jira_service.py does not honour CARGO_CHIEF_JIRA_READ_ONLY; update docs" >&2
+try:
+    from cargo_chief_safety import jira_wrapper_read_only
+except Exception:
+    sys.exit(3)
+sys.exit(0 if jira_wrapper_read_only(Path(sys.argv[2])) else 1)' "$HOME_BASE_DIR" "$WORKSPACE_ROOT"
+jira_check=$?
+if [[ $jira_check -ne 0 ]]; then
+	if [[ $jira_check -eq 1 ]]; then
+		reason="the docs checkout's jira_service.py lacks the CARGO_CHIEF_JIRA_READ_ONLY switch; update docs"
+	else
+		reason="could not load the read-only check from cargo_chief_safety.py (exit $jira_check)"
+	fi
+	# Preflight runs before the log is set up; leave the reason where the operator reads.
+	mkdir -p "$LOG_DIR" && echo "$(date '+%F %T') [$DATE] PREFLIGHT FAILED: $reason" >> "$LOG_FILE"
+	echo "$reason" >&2
 	exit 2
 fi
 SELF_LOGIN=$(python3 -c 'import json,sys
