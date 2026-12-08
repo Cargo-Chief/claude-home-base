@@ -21,13 +21,14 @@ from openai_fallback import is_claude_limit_notice
 from thread_handoff import slack_escape
 
 
-DRAFT_SCHEMA = "daily-status/v2"
+DRAFT_SCHEMA = "daily-status/v3"
 REVIEW_SCHEMA = "daily-status-review/v1"
 SECTIONS = (
     ("yesterday", "What I did"),
     ("finished", "Finished"),
     ("working_on", "Working on now"),
     ("idle", "Open, idle"),
+    ("epics", "Epic status"),
     ("blocked", "Blocked"),
     ("waiting_on_operator", "Waiting on"),
 )
@@ -48,6 +49,8 @@ LINK_RULES = (
 )
 UNAVAILABLE_TEXT = "Daily status unavailable today: the status job did not produce a draft."
 THREAD_LINK_SECTIONS = ("blocked", "waiting_on_operator")
+# Rendered only when it has items: most days no worked ticket sits under an epic.
+OPTIONAL_SECTIONS = ("epics",)
 NO_THREAD_NOTE = "(no thread link)"
 SLACK_WORKSPACE_URL = "https://cargochief.slack.com"
 THREAD_WORK_DIR = ("work", "home-base")
@@ -204,6 +207,8 @@ def render(covers: str, sections: dict[str, list[dict]], mention_user: str) -> s
     for key, title in SECTIONS:
         if key == "waiting_on_operator":
             title = f"Waiting on <@{mention_user}>" if mention_user and sections[key] else "Waiting on you"
+        if key in OPTIONAL_SECTIONS and not sections[key]:
+            continue
         lines.append("")
         lines.append(f"*{title}*")
         if not sections[key]:

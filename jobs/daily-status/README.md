@@ -6,6 +6,8 @@ Each weekday at 6:00 AM local time, this job posts the agent's status to a team 
 - what it is working on now: only work whose Slack thread ran a turn in the last 24 hours
   (`ACTIVE_WINDOW_SECONDS`);
 - what is open but idle, with the date it was last worked;
+- the overall status of each epic its named tickets belong to: the epic's own status and how many
+  of its child tickets sit in each status (left out when no ticket has an epic parent);
 - what is blocked;
 - what is waiting on the operator, with the operator @-mentioned.
 
@@ -19,11 +21,15 @@ Each weekday at 6:00 AM local time, this job posts the agent's status to a team 
    such item that has no thread link.
 2. **Author pass.** `claude -p` gathers facts from records:
    - GitHub, through the App wrapper;
-   - Jira, through `jira_service.py`;
+   - Jira, through `jira_service.py`, including the parent epic of each ticket and all of that
+     epic's children. Every pass runs with `CARGO_CHIEF_JIRA_READ_ONLY` set, so the wrapper
+     refuses writes. The job will not start when the wrapper's source lacks that switch (a marker
+     check, not a test of the refusal). The pass still has Bash, so this guards the wrapper, not
+     the shell;
    - the agent's bundle `TASK.md` files;
    - the agent's own transcripts, used only to find blocked or waiting items.
 
-   It writes `draft.json` (`daily-status/v2`): six sections of one-line items, each with at most
+   It writes `draft.json` (`daily-status/v3`): seven sections of one-line items, each with at most
    three links.
 3. **Review pass.** A second `claude -p` checks the draft against the rules for a public channel. It
    writes `review.json` with the draft's SHA-256, which the script computes and passes in.
@@ -75,8 +81,8 @@ sudo launchctl bootstrap system /Library/LaunchDaemons/com.cargo-chief.daily-sta
 ```
 
 Preflight, as the agent: `jobs/daily-status/daily-status.sh --dry-run` prints `STATUS_DRY_RUN_OK`
-with the window it would cover. It checks the files, tools and harness credential without running a
-model or posting.
+with the window it would cover. It checks the files, tools, harness credential and the Jira wrapper's read-only switch without
+running a model or posting. A failed read-only check also writes a `PREFLIGHT FAILED` line to the log.
 
 For a live run, use `sudo launchctl kickstart system/com.cargo-chief.daily-status.<user>`. It posts
 today's status, unless a status for today was already posted. The log is

@@ -59,6 +59,32 @@ if ! "$HOME_BASE_PYTHON" "$CREDENTIAL_WRAPPER" --check; then
 	echo "Harness credential is unavailable; claude would fall back to an expiring login" >&2
 	exit 2
 fi
+# The passes read Jira text anyone in CN can write; refuse to run on a wrapper without the read-only switch.
+# The check prints its own reason, so a missing file, a failed import and absent markers read differently.
+jira_reason=$("$HOME_BASE_PYTHON" -c 'import os, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+wrapper = Path(sys.argv[2]) / "docs" / "scripts" / "ops" / "jira_service.py"
+try:
+    from cargo_chief_safety import jira_wrapper_read_only
+except Exception as exc:
+    sys.exit(f"could not load the read-only check from cargo_chief_safety.py: {type(exc).__name__}: {str(exc)[:200]}")
+if not wrapper.is_file() or not os.access(wrapper, os.R_OK):
+    sys.exit(f"{wrapper} is missing or unreadable; check CARGO_CHIEF_ROOT and the docs checkout")
+try:
+    honoured = jira_wrapper_read_only(Path(sys.argv[2]))
+except Exception as exc:
+    sys.exit(f"the read-only check raised {type(exc).__name__}: {str(exc)[:200]}")
+if not honoured:
+    sys.exit("the docs checkout jira_service.py lacks the CARGO_CHIEF_JIRA_READ_ONLY switch; update docs")' "$HOME_BASE_DIR" "$WORKSPACE_ROOT" 2>&1)
+if [[ $? -ne 0 ]]; then
+	reason="${jira_reason:-the read-only check failed with no reason}"
+	reason="${reason//$'\n'/ | }"  # one log line per failure
+	# Preflight runs before the log is set up; leave the reason where the operator reads.
+	mkdir -p "$LOG_DIR" && echo "$(date '+%F %T') [$DATE] PREFLIGHT FAILED: $reason" >> "$LOG_FILE"
+	echo "$reason" >&2
+	exit 2
+fi
 SELF_LOGIN=$(python3 -c 'import json,sys
 try:
     print(json.load(open(sys.argv[1])).get("peer_review", {}).get("self_github_login", ""))
@@ -92,8 +118,9 @@ rm -f "$RUN_DIR/draft.json" "$RUN_DIR/review.json" "$RUN_DIR/threads.json" "$RUN
 
 run_model() {
 	local phase="$1" out="$2" prompt="$3"
+	# jira_service.py refuses writes while this is set; the pass still has Bash, so it is not a sandbox.
 	# claude -p prints its errors, a usage limit included, on stdout; bot.py reads the file for one.
-	(cd "$WORKSPACE_ROOT" && exec "$HOME_BASE_PYTHON" "$CREDENTIAL_WRAPPER" -- \
+	(cd "$WORKSPACE_ROOT" && export CARGO_CHIEF_JIRA_READ_ONLY=1 && exec "$HOME_BASE_PYTHON" "$CREDENTIAL_WRAPPER" -- \
 		claude -p --permission-mode auto "$prompt" > "$out" 2>> "$LOG_FILE") &
 	local model_pid=$!
 	(sleep "$TIMEOUT" && kill -TERM "$model_pid" 2>/dev/null && \

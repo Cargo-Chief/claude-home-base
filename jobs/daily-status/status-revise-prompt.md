@@ -9,7 +9,7 @@ the rule it breaks. Then edit `RUN_DIR_PLACEHOLDER/draft.json` in place:
   the product, and drop the name or detail rather than hint at it. A customer name becomes nothing,
   not an initial or a nickname.
 - If an item cannot be reworded without the flagged content, remove it.
-- Keep the file valid `daily-status/v2` JSON with the same `schema`, `date`, `covers` and six
+- Keep the file valid `daily-status/v3` JSON with the same `schema`, `date`, `covers` and seven
   sections. Item text still carries no URL.
 
 The rules for a public channel are unchanged: no customer, carrier or shipper names, contact
