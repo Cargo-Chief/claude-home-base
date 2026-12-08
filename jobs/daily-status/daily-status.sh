@@ -79,6 +79,7 @@ if not honoured:
     sys.exit("the docs checkout jira_service.py lacks the CARGO_CHIEF_JIRA_READ_ONLY switch; update docs")' "$HOME_BASE_DIR" "$WORKSPACE_ROOT" 2>&1)
 if [[ $? -ne 0 ]]; then
 	reason="${jira_reason:-the read-only check failed with no reason}"
+	reason="${reason//$'\n'/ | }"  # one log line per failure
 	# Preflight runs before the log is set up; leave the reason where the operator reads.
 	mkdir -p "$LOG_DIR" && echo "$(date '+%F %T') [$DATE] PREFLIGHT FAILED: $reason" >> "$LOG_FILE"
 	echo "$reason" >&2

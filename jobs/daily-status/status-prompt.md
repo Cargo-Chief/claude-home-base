@@ -91,9 +91,9 @@ Each section takes at most 10 items:
   Do, In Progress, Testing, Released, Done, then any other status. Skip statuses with no tickets,
   for example "Workflow exclusions (epic In Progress): 7 tickets, 1 In Progress, 5 Testing, 1
   Released". The counts must add up to the total; recount if they do not. Put the epic's ticket
-  link first. With more than 10 epics, keep the 10 whose tickets you worked most recently, or 9
-  when step 5 added a failed-read item, so the section never passes 10. Leave the list empty when none of your tickets has an epic parent; the
-  harness then leaves the section out.
+  link first. Keep at most 10 epics, or at most 9 whenever step 5 added a failed-read item,
+  whatever the number of epics; drop the ones whose tickets you worked least recently. Leave the
+  list empty when none of your tickets has an epic parent; the harness then leaves the section out.
 - **`blocked`:** work that cannot move, and on what. This covers things blocked on tools, other
   systems, or the peer agent.
 - **`waiting_on_operator`:** anything that needs Kirk: an approval, a decision, a merge, an access
