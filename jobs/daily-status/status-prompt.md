@@ -38,7 +38,7 @@ Work from the workspace root ROOT_PLACEHOLDER. Use only read-only commands.
    read the epic separately. Skip a parent that is not an Epic or whose key is not `CN-`. For each
    distinct epic, list all of its child tickets, not only yours, with
    `python3 ROOT_PLACEHOLDER/docs/scripts/ops/jira_service.py search 'parent = CN-<epic>' --limit 100`.
-   If that returns exactly 100, the list may be cut off; say "100+ tickets" and give no per-status
+   If that returns exactly 100, the list may be cut off; say "100 or more tickets" and give no per-status
    counts. If any read fails, add one `epics` item, never more, saying how many tickets' epic status
    could not be read, so a failed read never looks like a day with no epics. It counts toward the
    10-item limit and goes last.
@@ -91,8 +91,8 @@ Each section takes at most 10 items:
   Do, In Progress, Testing, Released, Done, then any other status. Skip statuses with no tickets,
   for example "Workflow exclusions (epic In Progress): 7 tickets, 1 In Progress, 5 Testing, 1
   Released". The counts must add up to the total; recount if they do not. Put the epic's ticket
-  link first. With more than 10 epics, keep the 10 whose tickets
-  you worked most recently. Leave the list empty when none of your tickets has an epic parent; the
+  link first. With more than 10 epics, keep the 10 whose tickets you worked most recently, or 9
+  when step 5 added a failed-read item, so the section never passes 10. Leave the list empty when none of your tickets has an epic parent; the
   harness then leaves the section out.
 - **`blocked`:** work that cannot move, and on what. This covers things blocked on tools, other
   systems, or the peer agent.

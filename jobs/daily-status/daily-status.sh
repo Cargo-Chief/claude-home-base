@@ -60,21 +60,25 @@ if ! "$HOME_BASE_PYTHON" "$CREDENTIAL_WRAPPER" --check; then
 	exit 2
 fi
 # The passes read Jira text anyone in CN can write; refuse to run on a wrapper without the read-only switch.
-"$HOME_BASE_PYTHON" -c 'import sys
+# The check prints its own reason, so a missing file, a failed import and absent markers read differently.
+jira_reason=$("$HOME_BASE_PYTHON" -c 'import os, sys
 from pathlib import Path
 sys.path.insert(0, sys.argv[1])
+wrapper = Path(sys.argv[2]) / "docs" / "scripts" / "ops" / "jira_service.py"
 try:
     from cargo_chief_safety import jira_wrapper_read_only
-except Exception:
-    sys.exit(3)
-sys.exit(0 if jira_wrapper_read_only(Path(sys.argv[2])) else 1)' "$HOME_BASE_DIR" "$WORKSPACE_ROOT"
-jira_check=$?
-if [[ $jira_check -ne 0 ]]; then
-	if [[ $jira_check -eq 1 ]]; then
-		reason="the docs checkout's jira_service.py lacks the CARGO_CHIEF_JIRA_READ_ONLY switch; update docs"
-	else
-		reason="could not load the read-only check from cargo_chief_safety.py (exit $jira_check)"
-	fi
+except Exception as exc:
+    sys.exit(f"could not load the read-only check from cargo_chief_safety.py: {type(exc).__name__}: {str(exc)[:200]}")
+if not wrapper.is_file() or not os.access(wrapper, os.R_OK):
+    sys.exit(f"{wrapper} is missing or unreadable; check CARGO_CHIEF_ROOT and the docs checkout")
+try:
+    honoured = jira_wrapper_read_only(Path(sys.argv[2]))
+except Exception as exc:
+    sys.exit(f"the read-only check raised {type(exc).__name__}: {str(exc)[:200]}")
+if not honoured:
+    sys.exit("the docs checkout jira_service.py lacks the CARGO_CHIEF_JIRA_READ_ONLY switch; update docs")' "$HOME_BASE_DIR" "$WORKSPACE_ROOT" 2>&1)
+if [[ $? -ne 0 ]]; then
+	reason="${jira_reason:-the read-only check failed with no reason}"
 	# Preflight runs before the log is set up; leave the reason where the operator reads.
 	mkdir -p "$LOG_DIR" && echo "$(date '+%F %T') [$DATE] PREFLIGHT FAILED: $reason" >> "$LOG_FILE"
 	echo "$reason" >&2
