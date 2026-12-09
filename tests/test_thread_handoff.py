@@ -627,6 +627,7 @@ class HandoffBundleTest(unittest.TestCase):
     def setUp(self):
         FakeThread.started = []
         self.retired = []
+        self.recorded = []
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name)
         bundle = self.root / "worktrees" / "CN-2-next"
@@ -652,6 +653,7 @@ class HandoffBundleTest(unittest.TestCase):
             "handoff_refusal": handoff_refusal,
             "check_bundle_handoff": check_bundle_handoff,
             "_retire_source_session": lambda thread_ts: self.retired.append(thread_ts),
+            "_record_bundle_thread": lambda bundle, channel, ts: self.recorded.append((bundle.name, channel, ts)),
             "slack_escape": thread_handoff.slack_escape,
             "transfer_bundle": transfer_bundle,
             "prepare_thread_workspace": prepare_thread_workspace,
@@ -688,6 +690,7 @@ class HandoffBundleTest(unittest.TestCase):
         self.assertIsNone(resolve_thread_bundle(self.source))
         self.assertTrue(any(line.startswith("BUNDLE_BOUND") and "VIA:handoff" in line for line in self.audit.lines))
         self.assertEqual(["1.0"], self.retired)
+        self.assertEqual([("CN-2-next", "C1", "9.0")], self.recorded, "TASK.md names the thread that now owns it")
 
     def test_a_move_of_a_bundle_the_source_never_held_leaves_its_session_alone(self):
         fresh = self.root / "worktrees" / "CN-3-fresh"

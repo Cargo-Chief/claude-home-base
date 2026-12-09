@@ -413,6 +413,7 @@ class RunQuickTurnTest(unittest.TestCase):
 		self.addCleanup(self.temp.cleanup)
 		self.root = Path(self.temp.name)
 		self.posts, self.spawned, self.prepared, self.stopped, self.lookups = [], [], [], [], []
+		self.linked = []
 		self.proc = FakeProc(result("It is on dev."))
 		self.existing = False
 		self.slots = threading.BoundedSemaphore(2)
@@ -439,6 +440,8 @@ class RunQuickTurnTest(unittest.TestCase):
 			thread_bundle_task=lambda root, channel, thread: {"bundle": "CN-1-thing", "task_md": "step 4 of 6"},
 			_own_recent_posts=lambda channel, thread, cancelled: {"complete": True, "posts": [
 				{"ts": "2.0", "thread_ts": "1.0", "text": "deployed"}]},
+			_quick_live_sessions=lambda channel, thread, cancelled: [{"this_thread": True, "thread_link": "https://x/1"}],
+			_quick_linked_threads=lambda text, channel, cancelled: self.linked.append(text) or [],
 			stop_process_tree=lambda proc: self.stopped.append(proc.pid),
 			chunk_message=lambda text: [text[i:i + 10] for i in range(0, len(text), 10)],
 			post_response=self.post,
@@ -500,12 +503,16 @@ class RunQuickTurnTest(unittest.TestCase):
 		prompt = self.proc.prompts[0]
 		self.assertIn("step 4 of 6", prompt)
 		self.assertIn('"your_recent_posts_in_this_channel"', prompt)
+		self.assertIn('"your_live_sessions"', prompt)
+		self.assertEqual(["status of CN-1?"], self.linked, "a person's message is scanned for Slack links")
 
 		self.proc = FakeProc(result("SKIP"))
 		self.peer_turn()
 		peer_prompt = self.proc.prompts[0]
 		self.assertNotIn("step 4 of 6", peer_prompt)
 		self.assertNotIn("your_recent_posts_in_this_channel", peer_prompt)
+		self.assertNotIn("your_live_sessions", peer_prompt)
+		self.assertEqual(["status of CN-1?"], self.linked, "a peer's links are never read")
 
 	def peer_turn(self):
 		self.ns.update(PEER_NO_WORK_NOTE="no work from agents", QUICK_HANDOFF_MARKER=safety.QUICK_HANDOFF_MARKER,
