@@ -800,8 +800,8 @@ class WiringTest(unittest.TestCase):
 
     def test_a_handoff_turn_skips_reply_routes_and_the_relevance_filter_and_marks_its_envelope(self):
         process = ast.unparse(_bot_function("process_message_async"))
-        self.assertIn("if not review and (not handoff_from) and (not review_notice) and (not peer_turn) and (not restart_resume):", process)
-        self.assertIn("if not review and (not handoff_from) and (not review_notice) and (not peer_turn) and (not restart_note) and needs_relevance_prefix(", process)
+        self.assertIn("if not review and (not handoff_from) and (not review_notice) and (not peer_turn) and (not restart_resume) and (not thread_message):", process)
+        self.assertIn("if not review and (not handoff_from) and (not review_notice) and (not peer_turn) and (not restart_note) and (not thread_message) and needs_relevance_prefix(", process)
         self.assertIn("handoff_from=handoff_from", process)
 
     def test_the_claim_is_taken_inside_the_turn_and_acted_on_after_it(self):
@@ -809,7 +809,8 @@ class WiringTest(unittest.TestCase):
         taken = [index for index in range(len(process)) if process.startswith("_take_handoff(", index)]
         self.assertEqual(2, len(taken))
         self.assertTrue(all(index < process.index("except _ReviewBusy:") for index in taken))
-        self.assertLess(process.index("audit_interaction(event, full_response"), process.index("_start_handoff("))
+        self.assertLess(process.index("def start_claims():"), process.index("_start_handoff("))
+        self.assertLess(process.index("audit_interaction(event, full_response"), process.rindex("start_claims()"))
 
     def test_steering_records_the_sender_and_never_steers_a_handoff(self):
         process = ast.unparse(_bot_function("process_message_async"))

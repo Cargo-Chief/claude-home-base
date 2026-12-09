@@ -142,7 +142,10 @@ cannot run, the thread gets the "tell me to continue" note and a
 - `idle_other_user`: another person's process holds the thread;
 - `idle_moved_to_codex`: the thread moved to Codex;
 - `idle_full`: no work slot opened within 24 hours;
-- `idle_config_changed`: the peer bot, the room or its policy changed while it waited;
+- `idle_config_changed`: the peer bot, the room or its policy changed while it waited for a work slot
+  or behind another turn;
+- `idle_no_session`: no live session to wake and nothing recorded to resume;
+- `idle_provider_changed`: the thread changed provider while it waited;
 - `idle_resume_failed`: the resume failed before anything was posted;
 - `idle_resume_died`: the resumed process exited without a word.
 
@@ -230,6 +233,57 @@ The claim is read through one no-follow descriptor, capped at 16 KiB. Audit line
 lines log the destination as `CHANNEL`. Every bundle binding
 runs under one lock, and a move releases the source before binding the target, restoring it if the
 second write fails.
+
+A turn can also message another of the agent's own threads in the same room (ADR-0014), for example
+to tell a thread waiting on a PR that it merged. The turn writes `{"thread": "<target ts>", "text":
+...}` (1-4,000 characters) to its thread's `thread-message.json`; the claim is read like the handoff
+claim (one no-follow descriptor, size cap, exact keys, deleted after reading), one per turn, at both
+the Claude and Codex turn-end sites. Once the turn completes, the harness posts
+`Message from <link to the source thread>: <text>` (Slack-escaped) in the target thread and starts a
+turn there as the same person. That turn's envelope carries `thread_message_from_thread` and never
+`named_approver`; it cannot hand off or send a thread message itself. It reaches the target's live
+idle session, waits behind a running turn rather than steering into it, or resumes the target's
+recorded Claude or Codex session under the hand-back rules above (`resume_session`, `resume_only`,
+the work-slot wait and re-check). After every wait, behind a running turn or for a work slot, it is
+re-admitted: the person still allowed, the room and policy unchanged, and the thread's record still
+naming that person and channel. A live session's record is checked again inside the turn lock before
+anything is sent. A `stop` in the target thread while the message waits drops it. When none of that
+can run, the target gets an "I could not pick up the message above" note. It is not journaled, so a
+restart never resends it as the person's own message. A turn that answers `SKIP` still sends its
+thread message and handoff.
+
+The harness refuses, with a note in the source thread, a message:
+- from a review turn, or from a turn started by a thread message, a review notice, a peer, a handoff
+  or a restart (no chains);
+- from a stopped, timed-out or failed turn, a Codex turn that escalated or was withheld, a forwarded
+  reply, or a turn more than one person wrote into;
+- to the source thread itself, or to a thread outside a work room (`_thread_message_room`: a
+  `_notice_room`, so never a review-only room, or the same 1:1 DM). In a DM both threads must be in that
+  one DM, the source turn must be an `im` event, and Slack must confirm the DM's counterpart is the
+  source person (`_dm_counterpart`, cached only once confirmed; any lookup error refuses). Group DMs,
+  other DMs and a DM id listed under `channels` are decided by the usual room rule and refused. Review
+  notices do not get the DM rule;
+- to a thread whose session record (Claude or Codex, whichever the thread runs on) is missing, an old
+  bare id, or a CLI registration naming no one; is in another channel; or names another person;
+- to a thread whose live process belongs to another person;
+- to a thread that would run on Codex only because Claude is paused at its usage limit, when it has no
+  Codex session to resume (`refused_limit_paused`, rather than a misleading `no_record`);
+- when the source turn's person is no longer in `AUTHORIZED_USERS`.
+
+Audit lines: `THREAD_MESSAGE` with `OUTCOME:` `sent_live`, `sent_resumed`, `sent_codex`,
+`refused_<reason>`, `refused_source`, `failed_<error>`, `stopped`, `error_<type>` (the target turn
+raised; the target gets the idle note), or an `idle_*` outcome: those listed for hand-backs, plus
+`idle_no_session` (no live session and nothing to resume), `idle_provider_changed` (the thread
+changed provider while it waited) and `idle_record_changed` (the live session's record no longer
+names the person).
+
+Two limits are deliberate:
+- No chains is enforced against cooperative sessions only. Every session runs as the same Unix user,
+  so one session can write another thread's claim file, the same limit as `handoff-claim.json` and
+  the Slack bot token (CN-9838). The bound is the target checks above, which the harness applies at
+  turn end whatever wrote the file.
+- A turn whose process exits after it has already replied still has its claim taken and acted on,
+  as with handoffs. A turn that dies without replying, times out or is stopped sends nothing.
 
 Every Slack ingress path checks the current sender. Unauthorized DMs, channel messages, mentions,
 button actions, forwarded replies, stops, and mid-turn steering are refused before reaching a live

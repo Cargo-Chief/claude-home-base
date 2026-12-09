@@ -9,7 +9,7 @@ import stat
 import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Mapping
+from typing import Callable, Mapping, TypeVar
 
 from cargo_chief_safety import BUNDLE_NAME, SafetyError
 
@@ -18,6 +18,7 @@ MAX_TITLE_CHARS = 120
 MAX_BRIEF_CHARS = 6000
 CLAIM_KEYS = {"title", "brief"}
 OPTIONAL_CLAIM_KEYS = {"bundle", "channel"}
+T = TypeVar("T")
 # A destination room is a channel or private channel; a handoff never opens a DM thread.
 ROOM_ID = re.compile(r"[CG][A-Z0-9]+")
 
@@ -30,29 +31,45 @@ class HandoffRequest:
     channel: str | None = None
 
 
-def _read_claim_bytes(claim: Path) -> bytes:
-    """Read the claim through one descriptor that refuses symlinks, non-files and oversize content."""
+def read_claim_bytes(claim: Path, *, max_bytes: int, label: str) -> bytes:
+    """Read a one-shot claim through one descriptor that refuses symlinks, non-files and oversize content."""
     try:
         fd = os.open(claim, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except OSError as exc:
-        raise SafetyError("handoff claim file is unsafe") from exc
+        raise SafetyError(f"{label} file is unsafe") from exc
     try:
         if not stat.S_ISREG(os.fstat(fd).st_mode):
-            raise SafetyError("handoff claim file is unsafe")
-        data = os.read(fd, MAX_CLAIM_BYTES + 1)
+            raise SafetyError(f"{label} file is unsafe")
+        data = os.read(fd, max_bytes + 1)
     finally:
         os.close(fd)
-    if len(data) > MAX_CLAIM_BYTES:
-        raise SafetyError("handoff claim file is unsafe")
+    if len(data) > max_bytes:
+        raise SafetyError(f"{label} file is unsafe")
     return data
+
+
+def read_claim_json(claim: Path, *, max_bytes: int, label: str) -> object:
+    """The claim's decoded JSON; any decode failure (bad UTF-8, bad JSON, deep nesting) is a SafetyError."""
+    data = read_claim_bytes(claim, max_bytes=max_bytes, label=label)
+    try:
+        return json.loads(data.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError, RecursionError) as exc:
+        raise SafetyError(f"{label} must be a JSON object") from exc
+
+
+def consume_claim(claim: Path, read: Callable[[Path], T]) -> T | None:
+    """Validate a one-shot claim with ``read`` and delete it either way; None when there is no claim."""
+    if not os.path.lexists(claim):
+        return None
+    try:
+        return read(claim)
+    finally:
+        discard_handoff_claim(claim)
 
 
 def read_handoff_claim(claim: Path) -> HandoffRequest:
     """Validate the claim's JSON: a one-line title, a non-empty brief, an optional bundle and room."""
-    try:
-        data = json.loads(_read_claim_bytes(claim).decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise SafetyError("handoff claim must be a JSON object") from exc
+    data = read_claim_json(claim, max_bytes=MAX_CLAIM_BYTES, label="handoff claim")
     if not isinstance(data, dict) or not CLAIM_KEYS <= set(data) <= CLAIM_KEYS | OPTIONAL_CLAIM_KEYS:
         raise SafetyError(
             'handoff claim must be {"title": ..., "brief": ...} with an optional "bundle" and "channel"'
@@ -77,12 +94,7 @@ def read_handoff_claim(claim: Path) -> HandoffRequest:
 
 def consume_handoff_claim(claim: Path) -> HandoffRequest | None:
     """Validate and delete the one-shot claim; None when the turn wrote none."""
-    if not os.path.lexists(claim):
-        return None
-    try:
-        return read_handoff_claim(claim)
-    finally:
-        discard_handoff_claim(claim)
+    return consume_claim(claim, read_handoff_claim)
 
 
 def discard_handoff_claim(claim: Path) -> bool:

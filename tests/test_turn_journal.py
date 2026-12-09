@@ -396,15 +396,15 @@ class RestartWiringTest(unittest.TestCase):
 		self.assertIn("if forward:\n        _journal_forget()", self.process)
 
 	def test_a_restart_turn_skips_routes_the_relevance_rule_the_quick_lane_and_the_queue_note(self):
-		self.assertIn("(not peer_turn) and (not restart_resume):\n        route_result = _reply_routes.claim(", self.process)
-		self.assertIn("(not restart_note) and needs_relevance_prefix(", self.process)
-		self.assertIn("harness_turn=bool(review or handoff_from or review_notice or peer_turn or forward or restart_note)", self.process)
+		self.assertIn("(not peer_turn) and (not restart_resume) and (not thread_message):\n        route_result = _reply_routes.claim(", self.process)
+		self.assertIn("(not restart_note) and (not thread_message) and needs_relevance_prefix(", self.process)
+		self.assertIn("harness_turn=bool(review or handoff_from or review_notice or peer_turn or forward or restart_note or thread_message)", self.process)
 		self.assertIn("restart_resume=(restart_resume or {}).get('at')", self.process)
 
 	def test_a_resume_note_never_hands_off_or_steers_but_a_redelivered_message_is_a_persons(self):
 		self.assertIn("restart_note = bool((restart_resume or {}).get('note'))", self.process)
-		self.assertEqual(2, self.process.count("from_handoff=bool(handoff_from or review_notice or peer_turn or restart_note)"))
-		self.assertIn("if session and session.turn_lock.locked() and (peer_turn or restart_note):\n                raise _RerouteAfterTurn()", self.process)
+		self.assertEqual(2, self.process.count("from_handoff=harness_chained or restart_note"))
+		self.assertIn("if session and session.turn_lock.locked() and (peer_turn or restart_note or thread_message):\n                raise _RerouteAfterTurn()", self.process)
 
 	def test_the_exit_signal_freezes_the_journal(self):
 		main = bot_source("main")

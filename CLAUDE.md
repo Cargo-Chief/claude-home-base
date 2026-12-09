@@ -75,7 +75,9 @@ preflight. Keep broadly useful transport improvements separable so they can be p
   thread's own recorded person with fixed text and `review_notice` authority. Claude records carry `channel`, `user` and `saved_at` like Codex ones, and an old bare-id
   record names no one. Reviews queue (bounded) for their own session slot
   (`_review_slots`) and never evict; work eviction (`_eviction_candidates`) never takes a `waking`
-  session or one whose background subagent is running or still being acted on
+  session (`waking` is a pin count: `_pin_waking` in `_start_review_notice` and
+  `_start_thread_message`, `_unpin_waking` once in each runner's `finally`, never in the turn; `_pinned`
+  is `> 0`) or one whose background subagent is running or still being acted on
   (`BackgroundAgents.running`), takes a thread with a recent request (`_waiting_threads`) only after
   every other idle one, and never takes one its hand-back could not resume (`_unresumable_waiters`, which reuses `_notice_room` and
   `_claude_notice_user`: change them together; `_notice_room` takes a `default_channel` thread only
@@ -83,11 +85,12 @@ preflight. Keep broadly useful transport improvements separable so they can be p
   new thread gets `SESSIONS_FULL_REPLY` (`_SessionsFull`) unless the quick-answer lane handed it off
   (it then queues, below), while a notice waits up to `NOTICE_SLOT_WAIT`
   for a slot (`_wait_for_work_slot`, sharing `_eviction_candidates`), re-checks its peer and room
-  (`_notice_still_admitted`, else `idle_config_changed`), and only past the wait leaves `idle_full`. A peer's
+  after that wait and after any wait behind another turn (`notice_admitted`: `_notice_still_admitted`,
+  else `idle_config_changed`), and only past the wait leaves `idle_full`. A peer's
   refusal mentions a peer-bot requester (`_to_requester`) and ends the wait like a hand-back
   (`refusal_reason`, `_refused_back`, `refused` in the notice); keep `REFUSAL_REPLIES` complete when a
   refusal reply is added, and ship it to both agents together: a peer whose list lacks the text never
-  ends its wait. A notice spawns a Claude process only to resume the session id it validated
+  ends its wait. A notice (or a thread message, below) spawns a Claude process only to resume the session id it validated
   (`resume_claude`, passed as `resume_session`, which alone lifts `existing_only` in
   `_get_or_create_live_session`; there the record must still name that id, channel and person, or it
   raises `_NoLiveSession`). It never uses another person's process. Every
@@ -101,6 +104,39 @@ preflight. Keep broadly useful transport improvements separable so they can be p
   and reuses `from_handoff` to refuse a handoff, so `handoff_refusal` edits reach it too. Its
   bypasses in `process_message_async`, `is_review_ended`, and the prompt line naming
   `review_notice_pr` change together. See README
+- A thread message (`thread_message.py`, ADR-0014) lets a plain person turn post text in another of
+  the agent's threads in the same room and start a turn there as the same person. The coupled pieces:
+  - the claim (`thread-message.json`, `ThreadWorkspace.thread_message_claim_file`,
+    `CARGO_CHIEF_THREAD_MESSAGE_FILE`), discarded at both turn starts, by `stop`, and by the Codex
+    runner on a stopped, failed or withheld turn, beside every handoff discard;
+  - `_take_thread_message` at both `_take_handoff` sites (`source_refusal`, fed `chained` from every
+    harness turn kind), and `_start_thread_message` beside `_start_handoff`;
+  - the target checks (`target_refusal`, `TARGET_REFUSALS`, including `limit_paused`), which reuse
+    `_live_session_for` and `_thread_resume_target` (shared with `_codex_notice_user` and
+    `_claude_notice_user`; only `_notice_record_user` checks `saved_at`). `_thread_record_names` re-checks
+    the record inside the turn lock on the live path and after every wait. The room is `_thread_message_room`: `_notice_room`
+    or the same 1:1 DM whose counterpart (`_dm_counterpart`, fail closed) is the source person. Use it
+    only on the thread-message path, at start and in `_thread_message_still_admitted`; never widen
+    `_notice_room`, which review notices and eviction also read;
+  - the `thread_message` bypasses in `process_message_async`, which share the notice wake path through
+    `notice = review_notice or thread_message` (`resume_claude`, `existing_only`, `resume_only`,
+    `notice_on_codex`, `woken`, the slot wait with `_thread_message_still_admitted`), plus its own
+    route-claim, relevance, quick-lane, notify and envelope bypasses, `harness_chained` (feeding
+    `from_handoff` and `chained` at both turn-end sites), the no-steer reroute beside `peer_turn`, the
+    limit note (`THREAD_MESSAGE_LIMIT`), and `wait_cancellable`, which lets `stop` drop it while it waits;
+  - `start_claims`, which runs on a `SKIP` reply too, and `_run_thread_message`, which audits
+    `error_<type>` if the turn raises;
+  - `_notice_idle_text` and `_post_notice_idle`, which switch on `message_from`; every notice idle exit
+    goes through `_post_notice_idle`, so each ends in one audit line;
+  - the claim reader shared with the handoff (`thread_handoff.read_claim_json`, `consume_claim`);
+  - `_journaled`, which never records it (a restart would resend it as the person's own message);
+  - `build_authority_envelope` (`thread_message_from`: operator, never approver) and the prompt text:
+    the `thread_message_from_thread` line in `_build_harness_prompt` and
+    `cargo_chief_safety.thread_message_prompt`.
+
+  No chains holds against cooperative sessions only: every session shares one Unix user, so one can plant
+  another thread's claim (the same limit as `handoff-claim.json` and the bot token, CN-9838). The target
+  checks are the bound. Change them together. See README
 - One provider works a thread at a time. A Codex turn and a non-review Claude turn each hold the
   thread's turn lock (`_openai_turn_lock`) while they run. The Claude path takes it with
   `_take_thread_turn` (non-blocking, then a provider re-check) after its work slot and before any
