@@ -57,7 +57,7 @@ FUNCTIONS = (
     "_save_openai_session", "_load_openai_sessions", "_get_openai_session_record", "_take_thread_turn",
     "_claude_notice_user", "_notice_record_user", "_post_notice_idle", "_put_session_record",
     "_work_slot_open", "_wait_for_work_slot", "_work_sessions", "_eviction_candidates", "_unresumable_waiters",
-    "_notice_still_admitted",
+    "_notice_still_admitted", "_thread_resume_target", "_pin_waking", "_unpin_waking", "_pinned",
 )
 CLASSES = ("_ReviewBusy", "_NoLiveSession", "_CodexReviewDone", "_SessionsFull", "_RerouteAfterTurn")
 PR = "https://github.com/Cargo-Chief/c4/pull/123"
@@ -107,7 +107,7 @@ def load(**overrides):
         "STOP_WAIT_SECONDS": 1, "MAX_LIVE_SESSIONS": 2, "NOTICE_SLOT_WAIT": 3600, "NOTICE_SLOT_POLL": 30,
         "logger": logging.getLogger("test-review-turn"),
         "audit_logger": logging.getLogger("test-review-turn-audit"),
-        "_live_sessions": {}, "_live_sessions_lock": threading.Lock(),
+        "_live_sessions": {}, "_live_sessions_lock": threading.Lock(), "_waking_lock": threading.Lock(),
         "_thread_msg_counts": {},
         "_get_user_name": lambda user: "Display Name",
         "_get_provider_override": lambda thread: None,
@@ -899,6 +899,7 @@ class ClaudeNoticeUserTest(unittest.TestCase):
         self.on_openai = False
         self.ns = load(use_openai_provider=lambda *args, **kwargs: self.on_openai)
         self.ns["_get_session_record"] = lambda thread: self.record
+        self.ns["_get_openai_session_record"] = lambda thread: {}
 
     def resume(self, channel="D1", requested_at=90.0, requester="UKIRK"):
         with mock.patch.dict(os.environ, ENV, clear=True):
@@ -1595,7 +1596,7 @@ class OneProviderPerThreadTest(unittest.TestCase):
     def notice_setup(self):
         self.session.channel = "DKIRK"
         self.session.review = False
-        self.session.waking = True
+        self.session.waking = 1  # the pin _start_review_notice takes; its runner, not the turn, releases it
         self.ns["_live_sessions"]["5.1"] = self.session
         self.ns["peer_review_config"] = lambda config: mock.MagicMock(peer_bot_user_ids=frozenset({"UPEER"}))
 
@@ -1611,7 +1612,7 @@ class OneProviderPerThreadTest(unittest.TestCase):
         self.notice()
         self.assertEqual(["5.1"], self.waits)
         self.assertEqual(1, len(self.sent))
-        self.assertFalse(self.session.waking)
+        self.assertEqual(1, self.session.waking, "the turn leaves the runner's pin alone")
 
     def test_a_notice_wakes_only_the_session_it_was_sent_to(self):
         self.notice_setup()
@@ -1628,7 +1629,7 @@ class OneProviderPerThreadTest(unittest.TestCase):
         self.ns["_wait_for_thread_turn"] = replaced
         self.notice()
         self.assertEqual([], self.sent)
-        self.assertFalse(self.session.waking)
+        self.assertEqual(1, self.session.waking, "the turn leaves the runner's pin alone")
         self.assertEqual([f"ended {PR}"], self.posts)
 
     def test_a_notice_never_moves_provider_while_it_waits(self):
@@ -1644,7 +1645,7 @@ class OneProviderPerThreadTest(unittest.TestCase):
         self.notice()
         self.assertEqual([], self.sent)
         self.assertEqual([], self.runs)
-        self.assertFalse(self.session.waking)
+        self.assertEqual(1, self.session.waking, "the turn leaves the runner's pin alone")
         self.assertEqual([f"ended {PR}"], self.posts)
 
     def test_a_limit_replay_inside_a_claude_turn_reuses_the_held_lock(self):

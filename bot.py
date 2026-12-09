@@ -143,6 +143,16 @@ from thread_handoff import (
     slack_room_refusal,
     source_thread_text,
 )
+from thread_message import (
+    TARGET_REFUSALS,
+    ThreadMessageRequest,
+    consume_thread_message_claim,
+    discard_thread_message_claim,
+    source_refusal as thread_message_source_refusal,
+    target_refusal as thread_message_target_refusal,
+    target_thread_text,
+    thread_message_turn_text,
+)
 from process_control import close_process_tree, stop_process_tree
 from slack_transport import NoUnfurlMixin, RecentEvents
 from openai_fallback import (
@@ -900,8 +910,8 @@ class LiveSession:
     stop_done: threading.Event | None = None
     # Set once output arrives with no turn running; cleared when the next turn starts
     after_turn_noticed: bool = False
-    # Set while a review hand-back is queued to wake this thread; such a session is never evicted
-    waking: bool = False
+    # How many notices (review hand-backs, thread messages) are queued to wake this thread; never evicted while > 0
+    waking: int = 0
     # Whom the running turn's saves record: its person, or None (a forwarded reply) to keep the recorded one
     record_person: str | None = None
 
@@ -1085,6 +1095,7 @@ def _spawn_claude_process(
         bundle_claim_file=workspace.bundle_claim_file,
         parking_claim_file=workspace.parking_claim_file,
         handoff_claim_file=None if policy.review_only else workspace.handoff_claim_file,
+        thread_message_claim_file=None if policy.review_only else workspace.thread_message_claim_file,
         identity_prompt=_identity_prompt(),
         model_prompt=model_prompt,
         session_id=session_id,
@@ -1121,6 +1132,7 @@ def _spawn_claude_process(
         proc_env["CARGO_CHIEF_MAX_LIVE_BUNDLES"] = str(RUNTIME_POLICY.max_live_bundles)
         proc_env["CARGO_CHIEF_PARKING_CLAIM_FILE"] = str(workspace.parking_claim_file)
         proc_env["CARGO_CHIEF_HANDOFF_CLAIM_FILE"] = str(workspace.handoff_claim_file)
+        proc_env["CARGO_CHIEF_THREAD_MESSAGE_FILE"] = str(workspace.thread_message_claim_file)
     proc_env["CARGO_CHIEF_THREAD_WORK_DIR"] = str(workspace.path)
     proc_env["CARGO_CHIEF_ROOT"] = str(policy.root)
     proc_env["CARGO_CHIEF_OWNER_PROVIDER"] = "claude"
@@ -1736,6 +1748,25 @@ def _work_sessions(thread_ts: str) -> dict:
     }
 
 
+_waking_lock = threading.Lock()
+
+
+def _pin_waking(session: "LiveSession") -> None:
+    """Hold a session against eviction until the notice that will wake it has run."""
+    with _waking_lock:
+        session.waking = int(session.waking) + 1
+
+
+def _unpin_waking(session: "LiveSession") -> None:
+    """Release one pin, never below zero; each notice runner releases exactly the one it took."""
+    with _waking_lock:
+        session.waking = max(0, int(session.waking) - 1)
+
+
+def _pinned(session: "LiveSession") -> bool:
+    return int(session.waking) > 0
+
+
 def _eviction_candidates(work: dict) -> tuple[dict, set[str]]:
     """Work sessions eviction may take, and the review askers among them, which go last.
 
@@ -1746,7 +1777,7 @@ def _eviction_candidates(work: dict) -> tuple[dict, set[str]]:
     stranded = _unresumable_waiters(work)
     candidates = {
         ts: live for ts, live in work.items()
-        if not live.waking and not live.background_agents.running() and ts not in stranded
+        if not _pinned(live) and not live.background_agents.running() and ts not in stranded
     }
     return candidates, waiting
 
@@ -2510,6 +2541,7 @@ def _run_openai_fallback(
         except FileNotFoundError:
             pass
     discard_handoff_claim(workspace.handoff_claim_file)
+    discard_thread_message_claim(workspace.thread_message_claim_file)
     cleanup_stale_delegate_pid(workspace.delegate_pid_file)
     bundle = resolve_thread_bundle(workspace)
     cwd = bundle or workspace.path
@@ -2531,6 +2563,7 @@ def _run_openai_fallback(
         implementation_claim_file=workspace.implementation_claim_file,
         delegate_timeout=DELEGATE_TIMEOUT,
         handoff_claim_file=workspace.handoff_claim_file,
+        thread_message_claim_file=workspace.thread_message_claim_file,
         identity_prompt=_identity_prompt(),
     )
     proc_env = {**os.environ}
@@ -2545,6 +2578,7 @@ def _run_openai_fallback(
         "CARGO_CHIEF_BUNDLE_CLAIM_FILE": str(workspace.bundle_claim_file),
         "CARGO_CHIEF_PARKING_CLAIM_FILE": str(workspace.parking_claim_file),
         "CARGO_CHIEF_HANDOFF_CLAIM_FILE": str(workspace.handoff_claim_file),
+        "CARGO_CHIEF_THREAD_MESSAGE_FILE": str(workspace.thread_message_claim_file),
         "CARGO_CHIEF_ROOT": str(policy.root),
         "CARGO_CHIEF_DELEGATION_REQUEST_FILE": str(workspace.delegation_request_file),
         "CARGO_CHIEF_IMPLEMENTATION_CLAIM_FILE": str(workspace.implementation_claim_file),
@@ -2708,8 +2742,9 @@ def _run_openai_fallback(
         )
 
     if stopped or result.error or attempted or verification_status is not None:
-        # A stopped, failed, escalated or withheld turn does not hand off.
+        # A stopped, failed, escalated or withheld turn does not hand off or message another thread.
         discard_handoff_claim(workspace.handoff_claim_file)
+        discard_thread_message_claim(workspace.thread_message_claim_file)
 
     audit_logger.info(
         "FALLBACK_INTERACTION | PROVIDER:openai | MODEL:%s | EFFORT:%s | USER:%s | CHANNEL:%s "
@@ -3375,9 +3410,10 @@ def _journaled(func):
 
     @functools.wraps(func)
     def wrapper(event, review_admission=None, handoff_from=None, review_notice=None, peer_turn=None,
-                restart_resume=None):
+                restart_resume=None, thread_message=None):
         entry = None
-        if review_admission is None and review_notice is None and peer_turn is None:
+        # A thread message is never journaled: a restart would resend it as the person's own message.
+        if review_admission is None and review_notice is None and peer_turn is None and thread_message is None:
             entry = _journal(
                 "add", event, handoff_from=handoff_from,
                 attempt=(restart_resume or {}).get("attempt", 0),
@@ -3387,7 +3423,8 @@ def _journaled(func):
         previous = getattr(_journal_turn, "entry", None)
         _journal_turn.entry = entry
         try:
-            return func(event, review_admission, handoff_from, review_notice, peer_turn, restart_resume)
+            return func(event, review_admission, handoff_from, review_notice, peer_turn, restart_resume,
+                        thread_message)
         finally:
             if getattr(_journal_turn, "entry", None):
                 _journal("remove", _journal_turn.entry)
@@ -3403,6 +3440,7 @@ def process_message_async(
     review_notice: dict | None = None,
     peer_turn: dict | None = None,
     restart_resume: dict | None = None,
+    thread_message: dict | None = None,
 ) -> None:
     """Process a message in a background thread.
 
@@ -3429,6 +3467,11 @@ def process_message_async(
     ``restart_resume`` marks a turn home-base started after a restart cut off this thread's work: the
     resume note, or a message that never ran, sent again as the person but never as an approver.
 
+    ``thread_message`` marks a turn another of this agent's threads in this room started with a thread
+    message (``_start_thread_message``): it runs as the thread's recorded person, never as an approver,
+    and like a notice only reaches a live session, resumes the recorded one, or leaves the idle note. It
+    cannot hand off or send a thread message.
+
     A message that finds another turn holding the thread waits for it without a work slot, then
     routes again (the loop around the turn), so its provider and session are chosen after the wait.
     A notice stays on the provider, and for Claude the session, it was first routed to.
@@ -3443,6 +3486,10 @@ def process_message_async(
     review = review_admission is not None
     # Home-base's own resume note, as against a person's message sent again after a restart.
     restart_note = bool((restart_resume or {}).get("note"))
+    # A review notice and a thread message share the wake path: live session, recorded resume, or the idle note.
+    notice = review_notice or thread_message
+    # A turn the harness started (not a person's own message); none of them hands off or sends a thread message.
+    harness_chained = bool(handoff_from or review_notice or peer_turn or thread_message)
 
     # Defense in depth: every ingress path (including forwarded replies and
     # mid-turn steering) must pass the current Slack sender, before downloads
@@ -3479,7 +3526,7 @@ def process_message_async(
     # into a new DM session. A review turn never consumes or creates a route.
     forward = None
     original_thread = None
-    if not review and not handoff_from and not review_notice and not peer_turn and not restart_resume:
+    if not review and not handoff_from and not review_notice and not peer_turn and not restart_resume and not thread_message:
         route_result = _reply_routes.claim(
             from_channel=channel,
             from_thread=thread_ts,
@@ -3552,19 +3599,14 @@ def process_message_async(
     # A notice turn's sender is the peer bot, but any process it runs runs as the thread's person.
     process_user = (review_notice or peer_turn)["room_user"] if (review_notice or peer_turn) else user_id
     # The recorded Claude session id a notice may resume as process_user (_claude_notice_user), else "".
-    resume_claude = (review_notice or {}).get("resume_claude") or ""
+    resume_claude = (notice or {}).get("resume_claude") or ""
     if peer_turn and use_openai:
         # A peer reaches only a live Claude session; a Codex thread is not woken for it.
         audit_logger.info("PEER_TURN | CHANNEL:%s | THREAD:%s | PEER:%s | OUTCOME:codex_thread", channel, thread_ts, user_id)
         return
-    if review_notice and use_openai and (_get_openai_session(thread_ts) is None or resume_claude):
+    if notice and use_openai and (_get_openai_session(thread_ts) is None or resume_claude):
         # A notice only resumes an existing Codex session; it never starts one.
-        if resume_claude:
-            _post_notice_idle(channel, thread_ts, review_notice, "idle_moved_to_codex")
-            return
-        slack_client.chat_postMessage(
-            channel=channel, thread_ts=thread_ts, text=_notice_idle_text(review_notice),
-        )
+        _post_notice_idle(channel, thread_ts, notice, "idle_moved_to_codex" if resume_claude else "idle_no_session")
         return
 
     # Replace user mentions with readable names
@@ -3641,7 +3683,7 @@ def process_message_async(
             show_reminder = True
 
     prefix = ""
-    if not review and not handoff_from and not review_notice and not peer_turn and not restart_note and needs_relevance_prefix(
+    if not review and not handoff_from and not review_notice and not peer_turn and not restart_note and not thread_message and needs_relevance_prefix(
         event_type=event.get("type", ""),
         is_dm=is_dm,
         has_existing_session=has_existing_session,
@@ -3670,6 +3712,7 @@ def process_message_async(
         review_notice=review_notice["pr"] if review_notice else None,
         peer_agent=bool(peer_turn),
         restart_resume=(restart_resume or {}).get("at"),
+        thread_message_from=(thread_message or {}).get("message_from"),
     )
     text = f"{build_review_task(review_admission.pr, room_policy.root, review_admission.plan)}\n\n{envelope}" if review else prefix + envelope
 
@@ -3687,7 +3730,8 @@ def process_message_async(
     quick_handed_off = False
     quick_cancel = threading.Event()
     lane = _quick_lane_for(event, thread_ts, channel,
-                           harness_turn=bool(review or handoff_from or review_notice or peer_turn or forward or restart_note),
+                           harness_turn=bool(review or handoff_from or review_notice or peer_turn or forward or restart_note
+                                             or thread_message),
                            use_openai=use_openai, review_only=room_policy.review_only)
     if lane is not None:
         # A fresh one-shot turn has no session context, so outside a DM an unmentioned message always
@@ -3758,7 +3802,7 @@ def process_message_async(
     start = time.time()
     # Only a person's own message to the bot (DM or @mention) gets the note, once; harness turns stay silent.
     notify = addressed_to_bot(event_type=event.get("type", ""), is_dm=is_dm) and not (
-        review_notice or handoff_from or forward or peer_turn or restart_resume
+        review_notice or handoff_from or forward or peer_turn or restart_resume or thread_message
     )
     queue_notice = None
     admission_noted = threading.Event()
@@ -3777,6 +3821,29 @@ def process_message_async(
                 noted.set()
                 _post_queue_notice(channel, thread_ts, FALLBACK_TURN_QUEUE_NOTE)
 
+    def notice_admitted() -> bool:
+        """After a wait, the notice's sender, person, room and policy still admit it."""
+        if thread_message:
+            return _thread_message_still_admitted(user_id, channel, thread_ts, channel_type, room_policy)
+        return _notice_still_admitted(user_id, channel, thread_ts, room_user, room_policy)
+
+    def wait_cancellable(wait):
+        """Run a wait; a thread message's wait is one `stop` in its thread cancels. True when stopped."""
+        if not thread_message:
+            wait()
+            return False
+        _register_quick_cancel(thread_ts, quick_cancel, add=True)
+        try:
+            wait()
+        finally:
+            _register_quick_cancel(thread_ts, quick_cancel, add=False)
+        if quick_cancel.is_set():
+            _clear_eyes(reaction_channel, reaction_msg_ts)
+            audit_logger.info("THREAD_MESSAGE | CHANNEL:%s | FROM:%s | TO:%s | OUTCOME:stopped",
+                              channel, thread_message["message_from"], thread_ts)
+            return True
+        return False
+
     # A turn that finds the thread held waits without a work slot, then routes again.
     first_route = True
     notice_on_codex = use_openai
@@ -3792,20 +3859,11 @@ def process_message_async(
                 audit_logger.info("PEER_TURN | CHANNEL:%s | THREAD:%s | PEER:%s | OUTCOME:codex_thread",
                                   channel, thread_ts, user_id)
                 return
-            if review_notice and use_openai != notice_on_codex:
+            if notice and use_openai != notice_on_codex:
                 # A notice runs only on the provider it was routed to; otherwise it leaves the note.
-                if woken is not None:
-                    woken.waking = False
                 _clear_eyes(reaction_channel, reaction_msg_ts)
-                if resume_claude:
-                    _post_notice_idle(channel, thread_ts, review_notice, "idle_moved_to_codex")
-                    return
-                try:
-                    slack_client.chat_postMessage(
-                        channel=channel, thread_ts=thread_ts, text=_notice_idle_text(review_notice),
-                    )
-                except Exception as exc:
-                    logger.warning(f"Could not post the review notice note in {thread_ts}: {type(exc).__name__}")
+                _post_notice_idle(channel, thread_ts, notice,
+                                  "idle_moved_to_codex" if resume_claude else "idle_provider_changed")
                 return
         audit_session_id = _get_openai_session(thread_ts) if use_openai else None
         turn_admitted = False
@@ -3815,6 +3873,7 @@ def process_message_async(
         session = None
         handoff_request = None
         handoff_source = None
+        message_request = None
         # One provider works a thread at a time; a Claude work turn holds this lock while it runs.
         held_thread_lock = None
         reroute = False
@@ -3825,8 +3884,8 @@ def process_message_async(
                 with hold_thread_turn(_openai_turn_lock(thread_ts), queue_notice):
                     if not _thread_uses_openai(thread_ts):
                         # The thread moved to Claude while this waited; a notice stays on Codex.
-                        if review_notice:
-                            raise _NoLiveSession()
+                        if notice:
+                            raise _NoLiveSession("provider_changed")
                         raise _RerouteAfterTurn()
                     turn_deadline = time.monotonic() + MAX_TURN_RUNTIME
                     _journal_running("codex")
@@ -3839,13 +3898,18 @@ def process_message_async(
                         on_text=on_text,
                         max_duration=max(0.001, turn_deadline - time.monotonic()),
                         record_user=not forward,
-                        resume_only=bool(review_notice),
+                        resume_only=bool(notice),
                     )
                     handoff_request = _take_handoff(
                         fallback_workspace, user_id=user_id, channel=channel, thread_ts=thread_ts,
-                        review=review, from_handoff=bool(handoff_from or review_notice or peer_turn or restart_note), forwarded=bool(forward),
+                        review=review, from_handoff=harness_chained or restart_note, forwarded=bool(forward),
                     )
                     handoff_source = fallback_workspace
+                    message_request = _take_thread_message(
+                        fallback_workspace, user_id=user_id, channel=channel, thread_ts=thread_ts,
+                        review=review, chained=harness_chained or bool(restart_resume),
+                        forwarded=bool(forward),
+                    )
                 session = None
             else:
                 # Preserve same-thread steering while a turn is active. A request for
@@ -3869,12 +3933,10 @@ def process_message_async(
                     # A process someone else started meanwhile is not the recorded person's session.
                     session = None
                     raise _NoLiveSession("other_user")
-                if review_notice and session is None and not resume_claude:
+                if notice and session is None and not resume_claude:
                     # A notice only wakes a live session; a fresh process would run as the peer bot.
                     _clear_eyes(reaction_channel, reaction_msg_ts)
-                    slack_client.chat_postMessage(
-                        channel=channel, thread_ts=thread_ts, text=_notice_idle_text(review_notice),
-                    )
+                    _post_notice_idle(channel, thread_ts, notice, "idle_no_session")
                     return
                 if not (session and session.turn_lock.locked()):
                     if not review and _thread_turn_running(thread_ts):
@@ -3923,10 +3985,10 @@ def process_message_async(
                         review_policy=room_policy if review else None,
                         review_pr=review_admission.pr if review else "",
                         review_plan=review_admission.plan if review else None,
-                        existing_only=(bool(review_notice) and not resume_claude) or bool(peer_turn),
+                        existing_only=(bool(notice) and not resume_claude) or bool(peer_turn),
                         resume_session=resume_claude,
                     )
-                    if (resume_claude or peer_turn) and session.user_id != process_user:
+                    if (resume_claude or peer_turn or thread_message) and session.user_id != process_user:
                         raise _NoLiveSession("other_user")
                     # The cap is charged, and the request audited as accepted, only once its turn starts.
                     if review and not review_admission.start():
@@ -3942,8 +4004,8 @@ def process_message_async(
             # starts the next turn, and its eyes reaction is still drained by the
             # reader on that turn's result. `stop`/`esc` remains the hard
             # interrupt for aborting a slow tool call outright.
-            if session and session.turn_lock.locked() and (peer_turn or restart_note):
-                # A peer, or a resume note, never steers a running turn; it waits and runs as its own turn.
+            if session and session.turn_lock.locked() and (peer_turn or restart_note or thread_message):
+                # A peer, a resume note or a thread message never steers a running turn; it waits for its own.
                 raise _RerouteAfterTurn()
             if session and session.turn_lock.locked():
                 if handoff_from:
@@ -3964,6 +4026,9 @@ def process_message_async(
                     # The turn this meant to steer into ended in between.
                     held_thread_lock = _take_thread_turn(thread_ts)
                 with session.turn_lock:
+                    if thread_message and not _thread_record_names(thread_ts, channel, process_user, codex=False):
+                        # The thread's record no longer names the person the message was checked against.
+                        raise _NoLiveSession("record_changed")
                     turn_limit = min(MAX_TURN_RUNTIME, REVIEW_MAX_RUNTIME) if review else MAX_TURN_RUNTIME
                     turn_deadline = time.monotonic() + turn_limit
                     session._on_text = on_text
@@ -3982,12 +4047,12 @@ def process_message_async(
                     session.turn_senders = {user_id}
                     session.record_person = None if forward else process_user
                     session.limit_notices.clear()
-                    session.waking = False
                     with _live_sessions_lock:
                         _handoff_stops.discard(thread_ts)
                     if session.workspace:
                         cleanup_stale_delegate_pid(session.workspace.delegate_pid_file)
                         discard_handoff_claim(session.workspace.handoff_claim_file)
+                        discard_thread_message_claim(session.workspace.thread_message_claim_file)
                         discard_handoff_claim(bundle_release_file(session.workspace.bundle_claim_file))
 
                     _journal_running("claude")
@@ -4053,7 +4118,7 @@ def process_message_async(
                         # A peer's turn never moves to Codex; the limit pause just ends it.
                         audit_logger.info("PEER_TURN | CHANNEL:%s | THREAD:%s | PEER:%s | OUTCOME:limit",
                                           channel, thread_ts, user_id)
-                    elif fallback_requested and review_notice:
+                    elif fallback_requested and notice:
                         # A notice replays only by resuming the person's own Codex session; otherwise it says so.
                         try:
                             with contextlib.nullcontext() if held_thread_lock else _openai_turn_lock(thread_ts):
@@ -4068,7 +4133,8 @@ def process_message_async(
                                     resume_only=True,
                                 )
                         except _NoLiveSession:
-                            note = (REVIEW_REFUSED_LIMIT.format(pr=review_notice["pr"], reason=review_notice["refused"])
+                            note = (THREAD_MESSAGE_LIMIT if thread_message else
+                                    REVIEW_REFUSED_LIMIT.format(pr=review_notice["pr"], reason=review_notice["refused"])
                                     if review_notice.get("refused") else REVIEW_NOTICE_LIMIT.format(pr=review_notice["pr"]))
                             all_texts.append(note)
                             post_response(channel, note, thread_ts=thread_ts)
@@ -4101,7 +4167,7 @@ def process_message_async(
                         except Exception: pass
                         logger.error(f"Claude process died without responding in thread {thread_ts}")
                         if resume_claude:
-                            _post_notice_idle(channel, thread_ts, review_notice, "idle_resume_died")
+                            _post_notice_idle(channel, thread_ts, notice, "idle_resume_died")
                             return
                         slack_client.chat_postMessage(
                             channel=channel, thread_ts=thread_ts,
@@ -4117,10 +4183,15 @@ def process_message_async(
                             _handoff_stops.discard(thread_ts)
                         handoff_request = _take_handoff(
                             handoff_workspace, user_id=user_id, channel=channel, thread_ts=thread_ts,
-                            review=review, from_handoff=bool(handoff_from or review_notice or peer_turn or restart_note), forwarded=bool(forward),
+                            review=review, from_handoff=harness_chained or restart_note, forwarded=bool(forward),
                             stopped=stopped, senders=len(session.turn_senders),
                         )
                         handoff_source = handoff_workspace
+                        message_request = _take_thread_message(
+                            handoff_workspace, user_id=user_id, channel=channel, thread_ts=thread_ts,
+                            review=review, chained=harness_chained or bool(restart_resume),
+                            forwarded=bool(forward), stopped=stopped, senders=len(session.turn_senders),
+                        )
 
         except _ReviewBusy:
             _clear_eyes(reaction_channel, reaction_msg_ts)
@@ -4134,7 +4205,7 @@ def process_message_async(
             _clear_eyes(reaction_channel, reaction_msg_ts)
             if resume_claude:
                 # A hand-back waits for a slot rather than leaving the note while every session is mid-turn.
-                logger.info(f"Review hand-back for thread {thread_ts} is waiting for a work session")
+                logger.info(f"Notice for thread {thread_ts} is waiting for a work session")
                 wait_for_slot = True
             elif quick_handed_off:
                 # A message the quick lane handed on is work: it queues for a slot instead of being refused.
@@ -4170,16 +4241,8 @@ def process_message_async(
                 audit_logger.info("PEER_TURN | CHANNEL:%s | THREAD:%s | PEER:%s | OUTCOME:session_gone",
                                   channel, thread_ts, user_id)
                 return
-            if resume_claude:
-                reason = missing.args[0] if missing.args else "no_session"
-                _post_notice_idle(channel, thread_ts, review_notice, f"idle_{reason}")
-                return
-            try:
-                slack_client.chat_postMessage(
-                    channel=channel, thread_ts=thread_ts, text=_notice_idle_text(review_notice),
-                )
-            except Exception as exc:
-                logger.warning(f"Could not post the review notice note in {thread_ts}: {type(exc).__name__}")
+            reason = missing.args[0] if missing.args else "no_session"
+            _post_notice_idle(channel, thread_ts, notice, f"idle_{reason}")
             return
         except Exception as e:
             try: slack_client.reactions_remove(channel=reaction_channel, name="eyes", timestamp=reaction_msg_ts)
@@ -4190,7 +4253,7 @@ def process_message_async(
                 return
             if resume_claude and not all_texts:
                 # Nothing reached the thread, so it gets the note it would have had.
-                _post_notice_idle(channel, thread_ts, review_notice, "idle_resume_failed")
+                _post_notice_idle(channel, thread_ts, notice, "idle_resume_failed")
                 return
             slack_client.chat_postMessage(
                 channel=channel, thread_ts=thread_ts,
@@ -4206,17 +4269,16 @@ def process_message_async(
                 _turn_admission.release()
             if review_slot_held:
                 _review_slots.release()
-            if review_notice and session is not None and not reroute:
-                session.waking = False
-            if not reroute and woken is not None and woken is not session:
-                woken.waking = False
 
-        if wait_for_slot and review_notice:
-            if not _wait_for_work_slot(thread_ts, notice_slot_deadline):
-                _post_notice_idle(channel, thread_ts, review_notice, "idle_full")
+        if wait_for_slot and notice:
+            slot = {}
+            if wait_cancellable(lambda: slot.update(open=_wait_for_work_slot(thread_ts, notice_slot_deadline))):
                 return
-            if not _notice_still_admitted(user_id, channel, thread_ts, room_user, room_policy):
-                _post_notice_idle(channel, thread_ts, review_notice, "idle_config_changed")
+            if not slot["open"]:
+                _post_notice_idle(channel, thread_ts, notice, "idle_full")
+                return
+            if not notice_admitted():
+                _post_notice_idle(channel, thread_ts, notice, "idle_config_changed")
                 return
             first_route = False
             continue
@@ -4242,8 +4304,13 @@ def process_message_async(
             first_route = False
             continue
         if reroute:
-            _wait_for_thread_turn(thread_ts, queue_notice)
-            if review_notice and woken is None:
+            if wait_cancellable(lambda: _wait_for_thread_turn(thread_ts, queue_notice)):
+                return
+            if notice and not notice_admitted():
+                _clear_eyes(reaction_channel, reaction_msg_ts)
+                _post_notice_idle(channel, thread_ts, notice, "idle_config_changed")
+                return
+            if notice and woken is None:
                 woken = session
             first_route = False
             continue
@@ -4251,11 +4318,24 @@ def process_message_async(
 
     duration = time.time() - start
 
+    def start_claims():
+        """Act on the claims the turn left, after it has completed."""
+        if handoff_request:
+            _start_handoff(
+                handoff_request, user_id=user_id, channel=channel, channel_type=channel_type,
+                source_thread=thread_ts, source_workspace=handoff_source,
+            )
+        if message_request:
+            _start_thread_message(
+                message_request, user_id=user_id, channel=channel, channel_type=channel_type, source_thread=thread_ts,
+            )
+
     # If Claude decided not to respond (channel messages only), stay silent
     if skip_detected:
         try: slack_client.reactions_remove(channel=reaction_channel, name="eyes", timestamp=reaction_msg_ts)
         except Exception: pass
         logger.info(f"Skipped message from {user_id} in {channel} (not relevant)")
+        start_claims()
         return
 
     # Remove eyes reaction
@@ -4266,11 +4346,7 @@ def process_message_async(
 
     full_response = "\n\n".join(all_texts)
     audit_interaction(event, full_response, duration, audit_session_id)
-    if handoff_request:
-        _start_handoff(
-            handoff_request, user_id=user_id, channel=channel, channel_type=channel_type,
-            source_thread=thread_ts, source_workspace=handoff_source,
-        )
+    start_claims()
 
 
 # Applied here rather than as a decorator, so the source-loading tests get the bare turn.
@@ -4321,6 +4397,30 @@ def _take_handoff(
             slack_client.chat_postMessage(channel=channel, thread_ts=thread_ts, text=f"Handoff refused: {exc}")
         except Exception as post_exc:
             logger.warning(f"Could not post handoff refusal in {thread_ts}: {post_exc}")
+        return None
+    return request
+
+
+def _take_thread_message(
+    workspace: ThreadWorkspace, *, user_id: str, channel: str, thread_ts: str, **conditions,
+) -> ThreadMessageRequest | None:
+    """Consume the turn's thread message claim and return it when this turn may send one."""
+    try:
+        request = consume_thread_message_claim(workspace.thread_message_claim_file)
+        if request is None:
+            return None
+        refusal = thread_message_source_refusal(**conditions)
+        if refusal:
+            raise SafetyError(refusal)
+    except SafetyError as exc:
+        audit_logger.warning(
+            "THREAD_MESSAGE | USER:%s | CHANNEL:%s | FROM:%s | OUTCOME:refused_source | REASON:%s",
+            user_id, channel, thread_ts, str(exc),
+        )
+        try:
+            slack_client.chat_postMessage(channel=channel, thread_ts=thread_ts, text=f"Thread message not sent: {exc}")
+        except Exception as post_exc:
+            logger.warning(f"Could not post the thread message refusal in {thread_ts}: {type(post_exc).__name__}")
         return None
     return request
 
@@ -4431,7 +4531,7 @@ def _thread_busy(channel: str, thread_ts: str) -> bool:
         # Sessions are keyed by thread_ts alone; another channel's session says nothing, so assume busy.
         return True
     if session is not None and (
-        session.turn_lock.locked() or session.waking or session.background_agents.running()
+        session.turn_lock.locked() or _pinned(session) or session.background_agents.running()
     ):
         return True
     return _thread_turn_running(thread_ts)
@@ -4591,6 +4691,158 @@ def _start_handoff(
         logger.warning(f"Could not link handoff thread {new_ts} from {source_thread}: {exc}")
 
 
+def _start_thread_message(
+    request: ThreadMessageRequest, *, user_id: str, channel: str, channel_type: str, source_thread: str,
+) -> None:
+    """Post the message in another of this agent's threads in this room and start its turn as the same person.
+
+    Refused aloud in the source thread unless the target has a session record in this room naming this
+    person, who is still allowed. The turn reaches the target's live session, resumes its recorded one,
+    or waits behind its turn lock (``thread_message`` in ``process_message_async``).
+    """
+    target = request.thread
+
+    def audit(outcome: str) -> None:
+        audit_logger.info("THREAD_MESSAGE | USER:%s | CHANNEL:%s | FROM:%s | TO:%s | OUTCOME:%s",
+                          user_id, channel, source_thread, target, outcome)
+
+    def refuse(code: str, reason: str) -> None:
+        audit(f"refused_{code}")
+        try:
+            slack_client.chat_postMessage(
+                channel=channel, thread_ts=source_thread, text=f"Thread message not sent: {reason}.",
+            )
+        except Exception as exc:
+            logger.warning(f"Could not post the thread message refusal in {source_thread}: {type(exc).__name__}")
+
+    try:
+        allowed = AuthorityPolicy.from_env().allows(user_id)
+    except SafetyError:
+        allowed = False
+    on_codex, record = _thread_resume_target(target) if target != source_thread else (False, {})
+    code = thread_message_target_refusal(
+        source_thread=source_thread, target_thread=target, channel=channel,
+        work_room=target != source_thread and _thread_message_room(channel, target, channel_type, user_id),
+        record=record, person=user_id, person_allowed=allowed,
+        limit_paused=on_codex and _limit_paused(),
+    )
+    if code:
+        refuse(code, TARGET_REFUSALS[code])
+        return
+    session = _live_session_for(target, channel)
+    if session is not None and session.user_id != user_id:
+        # The live process runs as someone else; it never takes this person's message.
+        refuse("other_person", TARGET_REFUSALS["other_person"])
+        return
+    thread_message = {"message_from": source_thread, "room_user": user_id}
+    if session is not None:
+        # Pinned against eviction until its turn runs, like a woken review hand-back.
+        _pin_waking(session)
+    elif not on_codex:
+        thread_message["resume_claude"] = record["session_id"]
+    source_link = _thread_link(channel, source_thread, "another thread in this room")
+    try:
+        posted = slack_client.chat_postMessage(
+            channel=channel, thread_ts=target, text=target_thread_text(request, source_link=source_link),
+        )["ts"]
+    except Exception as exc:
+        if session is not None:
+            _unpin_waking(session)
+        audit(f"failed_{type(exc).__name__}")
+        try:
+            slack_client.chat_postMessage(
+                channel=channel, thread_ts=source_thread,
+                text="Thread message not sent: Slack did not post it in the target thread.",
+            )
+        except Exception as post_exc:
+            logger.warning(f"Could not post the thread message failure in {source_thread}: {type(post_exc).__name__}")
+        return
+    audit("sent_live" if session is not None else "sent_codex" if on_codex else "sent_resumed")
+    event = {
+        "type": "thread_message",
+        "user": user_id,
+        "channel": channel,
+        "channel_type": channel_type,
+        "thread_ts": target,
+        "ts": posted,
+        "text": thread_message_turn_text(request),
+    }
+    threading.Thread(target=_run_thread_message, args=(event, thread_message, session), daemon=True).start()
+
+
+def _run_thread_message(event: dict, thread_message: dict, woken: "LiveSession | None") -> None:
+    channel, thread = event.get("channel", ""), event.get("thread_ts", "")
+    try:
+        process_message_async(event, thread_message=thread_message)
+    except Exception as exc:
+        logger.error(f"Thread message turn failed in {thread}: {type(exc).__name__}")
+        audit_logger.warning("THREAD_MESSAGE | CHANNEL:%s | FROM:%s | TO:%s | OUTCOME:error_%s",
+                             channel, thread_message.get("message_from", ""), thread, type(exc).__name__)
+        try:
+            slack_client.chat_postMessage(channel=channel, thread_ts=thread, text=THREAD_MESSAGE_IDLE)
+        except Exception as post_exc:
+            logger.warning(f"Could not post the thread message note in {thread}: {type(post_exc).__name__}")
+    finally:
+        # Also covers process_message_async's early returns, so a refused message never pins the session.
+        if woken is not None:
+            _unpin_waking(woken)
+
+
+def _thread_message_still_admitted(
+    person: str, channel: str, thread: str, channel_type: str, room_policy,
+) -> bool:
+    """After a long wait, the person is still allowed and the room and its policy are unchanged."""
+    try:
+        config = _load_model_config()
+        on_codex, _ = _thread_resume_target(thread)
+        return (AuthorityPolicy.from_env().allows(person)
+                and _thread_message_room(channel, thread, channel_type, person)
+                and _thread_record_names(thread, channel, person, codex=on_codex)
+                and resolve_room_policy(config, channel, person) == room_policy)
+    except SafetyError:
+        return False
+
+
+def _thread_record_names(thread: str, channel: str, person: str, *, codex: bool) -> bool:
+    """Whether the thread's Claude (or Codex) session record still names this channel and person."""
+    record = _get_openai_session_record(thread) if codex else _get_session_record(thread)
+    return bool(person) and record.get("user") == person and record.get("channel") == channel
+
+
+def _thread_message_room(channel: str, thread: str, channel_type: str, person: str) -> bool:
+    """A room a thread message may reach: a notice room, or this person's own 1:1 DM with the agent.
+
+    Only thread messages use the DM rule; review notices keep `_notice_room`. A configured room is decided
+    by its entry alone, so a review-only entry never passes as a DM.
+    """
+    if _notice_room(channel, thread):
+        return True
+    config = _load_model_config()
+    channels = (config.get("channels") or {}) if isinstance(config, dict) else {}
+    if channel in channels or channel_type != "im" or not channel.startswith("D") or not person:
+        return False
+    return _dm_counterpart(channel) == person
+
+
+_dm_counterpart_cache: dict[str, str] = {}
+
+
+def _dm_counterpart(channel_id: str) -> str:
+    """The person in a 1:1 DM with the agent, or "" when Slack cannot confirm one; only confirmed answers are cached."""
+    if channel_id in _dm_counterpart_cache:
+        return _dm_counterpart_cache[channel_id]
+    try:
+        info = slack_client.conversations_info(channel=channel_id)["channel"]
+    except Exception as exc:
+        logger.warning(f"Could not read DM {channel_id}: {type(exc).__name__}")
+        return ""
+    user = info.get("user") if info.get("is_im") and not info.get("is_mpim") else ""
+    if not isinstance(user, str) or not user:
+        return ""
+    _dm_counterpart_cache[channel_id] = user
+    return user
+
+
 # ---------------------------------------------------------------------------
 # In-thread stop (the Esc key for Slack)
 # ---------------------------------------------------------------------------
@@ -4735,6 +4987,7 @@ def _maybe_stop_from_message(event: dict) -> bool:
         )
         # A stopped turn does not hand off or release: drop those claims now.
         discard_handoff_claim(workspace.handoff_claim_file)
+        discard_thread_message_claim(workspace.thread_message_claim_file)
         discard_handoff_claim(bundle_release_file(workspace.bundle_claim_file))
         with _live_sessions_lock:
             _handoff_stops.add(thread_ts)
@@ -4988,10 +5241,17 @@ REVIEW_REFUSED_MESSAGE = (
     "Your peer agent declined to review {pr}: \"{reason}\" No review was posted on the PR."
 )
 REVIEW_REFUSED_NOTE = "The peer declined to review {pr}: {reason}"
+THREAD_MESSAGE_IDLE = "I could not pick up the message above from another thread. Tell me to continue when ready."
+THREAD_MESSAGE_LIMIT = (
+    "I hit a usage limit while picking up the message above from another thread. Tell me to continue when "
+    "ready, and repeat anything you sent during that turn."
+)
 
 
 def _notice_idle_text(review_notice: dict) -> str:
-    """The note left when a notice cannot wake the thread."""
+    """The note left when a notice (or a thread message) cannot wake the thread."""
+    if review_notice.get("message_from"):
+        return THREAD_MESSAGE_IDLE
     if review_notice.get("refused"):
         note = REVIEW_REFUSED_NOTE.format(pr=review_notice["pr"], reason=review_notice["refused"])
         return f"{note} Tell me to continue when ready."
@@ -4999,13 +5259,17 @@ def _notice_idle_text(review_notice: dict) -> str:
 
 
 def _post_notice_idle(channel: str, thread: str, review_notice: dict, outcome: str) -> None:
-    """Audit why a notice could not resume the thread, and leave it the idle note."""
-    audit_logger.info("REVIEW_NOTICE | CHANNEL:%s | THREAD:%s | PR:%s | OUTCOME:%s",
-                      channel, thread, review_notice["pr"], outcome)
+    """Audit why a notice (or a thread message) could not resume the thread, and leave it the idle note."""
+    if review_notice.get("message_from"):
+        audit_logger.info("THREAD_MESSAGE | CHANNEL:%s | FROM:%s | TO:%s | OUTCOME:%s",
+                          channel, review_notice["message_from"], thread, outcome)
+    else:
+        audit_logger.info("REVIEW_NOTICE | CHANNEL:%s | THREAD:%s | PR:%s | OUTCOME:%s",
+                          channel, thread, review_notice["pr"], outcome)
     try:
         slack_client.chat_postMessage(channel=channel, thread_ts=thread, text=_notice_idle_text(review_notice))
     except Exception as exc:
-        logger.warning(f"Could not post the review notice note in {thread}: {type(exc).__name__}")
+        logger.warning(f"Could not post the notice note in {thread}: {type(exc).__name__}")
 
 
 def _live_session_for(thread: str, channel: str) -> "LiveSession | None":
@@ -5044,24 +5308,25 @@ def _notice_record_user(record: dict, channel: str, requested_at: float, request
         return ""
 
 
+def _thread_resume_target(thread: str) -> tuple[bool, dict]:
+    """Whether the thread would run on Codex now, and that provider's session record ({} if none)."""
+    on_codex = use_openai_provider(_get_provider_override(thread), limit_paused=_limit_paused(),
+                                   has_openai_session=_get_openai_session(thread) is not None)
+    return on_codex, (_get_openai_session_record(thread) if on_codex else _get_session_record(thread))
+
+
 def _codex_notice_user(thread: str, channel: str, requested_at: float, requester: str) -> str:
     """The person a notice may resume the thread's Codex fallback session as, or "" if it may not."""
-    record = _get_openai_session_record(thread)
-    if not record:
-        return ""
-    if not use_openai_provider(_get_provider_override(thread), limit_paused=_limit_paused(),
-                               has_openai_session=True):
+    on_codex, record = _thread_resume_target(thread)
+    if not on_codex or not record:
         return ""
     return _notice_record_user(record, channel, requested_at, requester)
 
 
 def _claude_notice_user(thread: str, channel: str, requested_at: float, requester: str) -> tuple[str, str]:
     """The person and recorded Claude session id a notice may resume the thread as, or ("", "")."""
-    record = _get_session_record(thread)
-    if not record:
-        return "", ""
-    if use_openai_provider(_get_provider_override(thread), limit_paused=_limit_paused(),
-                           has_openai_session=_get_openai_session(thread) is not None):
+    on_codex, record = _thread_resume_target(thread)
+    if on_codex or not record:
         return "", ""
     user = _notice_record_user(record, channel, requested_at, requester)
     return (user, record["session_id"]) if user else ("", "")
@@ -5110,8 +5375,8 @@ def _start_review_notice(entry: dict, event: dict) -> None:
     try:
         session = _live_session_for(thread, channel)
         if session is not None:
-            # Its notice record is gone now, so mark it unevictable until its turn runs.
-            session.waking = True
+            # Its notice record is gone now, so pin it against eviction until its turn runs.
+            _pin_waking(session)
         elif _notice_room(channel, thread):
             # A notice filed without its requester's person never resumes a recorded session.
             requested_at, requester = entry.get("at"), entry.get("user")
@@ -5129,7 +5394,7 @@ def _start_review_notice(entry: dict, event: dict) -> None:
         note_ts = slack_client.chat_postMessage(channel=channel, thread_ts=thread, text=note)["ts"]
     except Exception as exc:
         if session is not None:
-            session.waking = False
+            _unpin_waking(session)
         restore(f"failed_{type(exc).__name__}")
         return
     audit("woken_codex" if codex_user else "woken_resumed" if claude_user else "woken")
@@ -5152,7 +5417,7 @@ def _start_review_notice(entry: dict, event: dict) -> None:
     finally:
         # Also covers process_message_async's early returns, so a refused notice never pins the session.
         if session is not None:
-            session.waking = False
+            _unpin_waking(session)
 
 
 def _spawn_review_admission(target, *args) -> None:

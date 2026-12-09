@@ -170,8 +170,8 @@ class PeerWiringTest(unittest.TestCase):
 
 	def test_a_peer_turn_never_spawns_a_session_or_hands_off(self):
 		process = ast.unparse(bot_function("process_message_async"))
-		self.assertIn("existing_only=bool(review_notice) and (not resume_claude) or bool(peer_turn)", process)
-		self.assertEqual(2, process.count("from_handoff=bool(handoff_from or review_notice or peer_turn or restart_note)"))
+		self.assertIn("existing_only=bool(notice) and (not resume_claude) or bool(peer_turn)", process)
+		self.assertEqual(2, process.count("from_handoff=harness_chained or restart_note"))
 		self.assertIn("peer_agent=bool(peer_turn)", process)
 		self.assertLess(process.index("if peer_turn and use_openai:"), process.index("_run_openai_fallback("))
 
@@ -204,7 +204,7 @@ class PeerRoundTwoWiringTest(unittest.TestCase):
 		self.process = ast.unparse(bot_function("process_message_async"))
 
 	def test_a_peer_waits_instead_of_steering_a_running_turn(self):
-		steer = self.process.index("if session and session.turn_lock.locked() and (peer_turn or restart_note):\n                raise _RerouteAfterTurn()")
+		steer = self.process.index("if session and session.turn_lock.locked() and (peer_turn or restart_note or thread_message):\n                raise _RerouteAfterTurn()")
 		self.assertLess(steer, self.process.index("session.turn_senders.add(user_id)"))
 
 	def test_a_peer_is_rechecked_against_codex_on_every_pass_and_never_replays_there(self):
@@ -214,7 +214,7 @@ class PeerRoundTwoWiringTest(unittest.TestCase):
 		                self.process.index("elif fallback_requested:"))
 
 	def test_the_session_must_still_belong_to_the_person_it_was_found_for(self):
-		self.assertIn("if (resume_claude or peer_turn) and session.user_id != process_user:", self.process)
+		self.assertIn("if (resume_claude or peer_turn or thread_message) and session.user_id != process_user:", self.process)
 
 	def test_is_authorized_never_admits_a_peer_and_peer_files_are_dropped(self):
 		self.assertIn("and (not _is_peer_bot(user_id))", ast.unparse(bot_function("is_authorized")))

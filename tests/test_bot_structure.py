@@ -59,7 +59,7 @@ class BotTurnStructureTest(unittest.TestCase):
         source = ast.unparse(self._function("process_message_async"))
         self.assertIn(
             "notify = addressed_to_bot(event_type=event.get('type', ''), is_dm=is_dm) and "
-            "(not (review_notice or handoff_from or forward or peer_turn or restart_resume))",
+            "(not (review_notice or handoff_from or forward or peer_turn or restart_resume or thread_message))",
             source,
         )
         self.assertIn("hold_thread_turn(_openai_turn_lock(thread_ts), queue_notice)", source)
@@ -98,10 +98,10 @@ class BotTurnStructureTest(unittest.TestCase):
     def test_a_codex_turn_rechecks_the_provider_after_waiting_and_a_notice_never_moves(self):
         source = self._flat("process_message_async")
         hold = "with hold_thread_turn(_openai_turn_lock(thread_ts), queue_notice):"
-        recheck = "if not _thread_uses_openai(thread_ts): if review_notice: raise _NoLiveSession() raise _RerouteAfterTurn()"
+        recheck = "if not _thread_uses_openai(thread_ts): if notice: raise _NoLiveSession('provider_changed') raise _RerouteAfterTurn()"
         self.assertIn(recheck, source)
         self.assertLess(source.index(hold), source.index(recheck))
-        self.assertIn("if review_notice and use_openai != notice_on_codex:", source)
+        self.assertIn("if notice and use_openai != notice_on_codex:", source)
 
     def test_limit_replays_inside_a_claude_turn_reuse_the_held_lock(self):
         source = self._flat("process_message_async")
@@ -113,16 +113,15 @@ class BotTurnStructureTest(unittest.TestCase):
         function = self._function("process_message_async")
         loop = next(node for node in function.body if isinstance(node, ast.While))
         body = re.sub(r"\s+", " ", ast.unparse(loop))
-        self.assertIn("if reroute: _wait_for_thread_turn(thread_ts, queue_notice)", body)
+        self.assertIn("if reroute: if wait_cancellable(lambda: _wait_for_thread_turn(thread_ts, queue_notice)): return", body)
         self.assertIn("continue break", body)
         # The one-time work (route claim, attachments, envelope) happens before the loop, once.
         before = re.sub(r"\s+", " ", ast.unparse(ast.Module(body=function.body[:function.body.index(loop)], type_ignores=[])))
         for once in ("_reply_routes.claim(", "download_slack_files(event)", "build_authority_envelope("):
             self.assertIn(once, before)
             self.assertNotIn(once, body)
-        self.assertIn("if review_notice and session is not None and (not reroute):", body)
         self.assertIn("if woken is not None and session is not woken:", body)
-        self.assertIn("if not reroute and woken is not None and (woken is not session): woken.waking = False", body)
+        self.assertNotIn("waking", body, "the turn never touches a notice's pin; its runner releases it")
 
     def test_the_wait_notes_only_a_codex_turn_and_only_once(self):
         self.assertIn(
@@ -168,7 +167,7 @@ class BotTurnStructureTest(unittest.TestCase):
         self.assertNotIn("evict_waiting", creation)
         self.assertIn("oldest_evictable_session(candidates, protected=waiting)", creation)
         rule = ast.unparse(self._function("_eviction_candidates"))
-        self.assertIn("if not live.waking and (not live.background_agents.running()) and (ts not in stranded)", rule)
+        self.assertIn("if not _pinned(live) and (not live.background_agents.running()) and (ts not in stranded)", rule)
         slot = ast.unparse(self._function("_work_slot_open"))
         self.assertIn("_eviction_candidates(work)", slot, "the slot wait shares the eviction rule")
         self.assertIn("raise _SessionsFull()", creation)
@@ -192,9 +191,10 @@ class BotTurnStructureTest(unittest.TestCase):
 
     def test_a_woken_thread_is_unevictable_until_its_turn_runs(self):
         notice = ast.unparse(self._function("_start_review_notice"))
-        self.assertLess(notice.index("session.waking = True"), notice.index("process_message_async("))
+        self.assertLess(notice.index("_pin_waking(session)"), notice.index("process_message_async("))
+        self.assertEqual(2, notice.count("_unpin_waking(session)"), "the failed note and the runner's finally")
         process = ast.unparse(self._function("process_message_async"))
-        self.assertIn("if review_notice and session is not None and (not reroute):\n                session.waking = False", process)
+        self.assertNotIn("waking", process)
 
     def test_owner_inactivity_waits_on_the_busy_check_and_logs_the_limit(self):
         source = ast.unparse(self._function("process_message_async"))
@@ -348,7 +348,7 @@ class BotTurnStructureTest(unittest.TestCase):
     def test_review_turns_never_touch_reply_routes(self):
         process = ast.unparse(self._function("process_message_async"))
         self.assertIn("elif not authority.allows(user_id) or _is_peer_bot(user_id):", process)
-        self.assertLess(process.index("if not review and (not handoff_from) and (not review_notice) and (not peer_turn) and (not restart_resume):"), process.index("_reply_routes.claim("))
+        self.assertLess(process.index("if not review and (not handoff_from) and (not review_notice) and (not peer_turn) and (not restart_resume) and (not thread_message):"), process.index("_reply_routes.claim("))
         self.assertNotIn("_reply_routes.add", process)
         self.assertLess(process.index("raise _ReviewBusy()"), process.index("_send_to_claude(session, text)"))
 
@@ -358,15 +358,15 @@ class BotTurnStructureTest(unittest.TestCase):
         self.assertLess(notice, process.index("elif not authority.allows(user_id) or _is_peer_bot(user_id):"))
         self.assertIn("if user_id not in peer_ids:", process[notice:notice + 300])
         self.assertIn("review_notice=review_notice['pr'] if review_notice else None", process)
-        self.assertEqual(2, process.count("from_handoff=bool(handoff_from or review_notice or peer_turn or restart_note)"))
-        self.assertLess(process.index("if review_notice and use_openai and (_get_openai_session(thread_ts) is None or resume_claude):"),
+        self.assertEqual(2, process.count("from_handoff=harness_chained or restart_note"))
+        self.assertLess(process.index("if notice and use_openai and (_get_openai_session(thread_ts) is None or resume_claude):"),
                         process.index("_run_openai_fallback("))
         self.assertIn("process_user = (review_notice or peer_turn)['room_user'] if review_notice or peer_turn else user_id", process)
         # Both notice runs of Codex are resume-only, as the thread's person.
         self.assertEqual(2, process.count("resume_only="))
-        self.assertIn("resume_only=bool(review_notice)", process)
-        self.assertIn("elif fallback_requested and review_notice:", process)
-        self.assertLess(process.index("elif fallback_requested and review_notice:"),
+        self.assertIn("resume_only=bool(notice)", process)
+        self.assertIn("elif fallback_requested and notice:", process)
+        self.assertLess(process.index("elif fallback_requested and notice:"),
                         process.index("elif fallback_requested:"))
         # Both Codex runs keep the recorded person on a forwarded reply; a Claude turn decides per turn.
         self.assertEqual(2, process.count("record_user=not forward"))
@@ -378,12 +378,12 @@ class BotTurnStructureTest(unittest.TestCase):
                         fallback.index("if resume_only"))
         self.assertIn("user_id=user_id if record_user else None", fallback)
         # A notice spawns a Claude process only to resume the recorded session, as its recorded person.
-        self.assertIn("existing_only=bool(review_notice) and (not resume_claude)", process)
+        self.assertIn("existing_only=bool(notice) and (not resume_claude)", process)
         self.assertEqual(1, process.count("existing_only="))
-        self.assertIn("resume_claude = (review_notice or {}).get('resume_claude') or ''", process)
+        self.assertIn("resume_claude = (notice or {}).get('resume_claude') or ''", process)
         self.assertIn("resume_session=resume_claude)", process)
         self.assertIn("thread_ts, channel, user_id=process_user,", process)
-        self.assertIn("if (resume_claude or peer_turn) and session.user_id != process_user:\n                        raise _NoLiveSession('other_user')", process)
+        self.assertIn("if (resume_claude or peer_turn or thread_message) and session.user_id != process_user:\n                        raise _NoLiveSession('other_user')", process)
         self.assertIn("except _NoLiveSession:", process)
         factory = ast.unparse(self._function("_get_or_create_live_session"))
         self.assertLess(factory.index("raise _NoLiveSession()"), factory.index("_spawn_claude_process("))
