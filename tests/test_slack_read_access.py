@@ -399,6 +399,11 @@ class QuickLiveSessionsTest(unittest.TestCase):
 		self.assertEqual(("https://x.slack.com/D0KIRKDM1/2.0", "secret DM step", False),
 		                 (dm["thread_link"], dm["progress"], dm["this_thread"]))
 
+	def test_nothing_is_listed_into_a_shared_or_unknown_room(self):
+		for room in ("C0SHARED1", "C0ORGSHRD", "C0MISSING"):
+			with self.subTest(room):
+				self.assertEqual([], self.sessions(room, "9.0"))
+
 	def test_meta_is_cached_but_expires(self):
 		self.tickets = {}
 		self.sessions()

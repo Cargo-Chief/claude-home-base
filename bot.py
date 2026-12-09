@@ -3276,8 +3276,12 @@ def _quick_session_room(channel: str) -> str:
 def _quick_live_sessions(channel: str, thread_ts: str, cancelled: threading.Event | None = None) -> list[dict]:
     """This agent's live work sessions: thread link, room, state, idle seconds, tickets and latest progress line.
 
-    A DM or private session in another room is listed by state, idle time and tickets only.
+    A DM or private session in another room is listed by state, idle time and tickets only. Nothing is
+    listed into a room shared outside the workspace or one Slack cannot describe.
     """
+    here = _slack_conversation(channel)
+    if here is None or here.get("is_ext_shared") or here.get("is_shared") or here.get("is_org_shared"):
+        return []
     with _live_sessions_lock:
         sessions = [(ts, live) for ts, live in _live_sessions.items()
                     if not live.review and live.proc.poll() is None]
