@@ -137,7 +137,7 @@ preflight. Keep broadly useful transport improvements separable so they can be p
   (private channels the bot is in included) and reads no content. The quick lane also checks the
   destination: no linked reads in a room shared outside the workspace or one Slack cannot describe,
   a linked DM only inside that DM, and `_quick_live_sessions` lists a DM or private session in any
-  other room by state, idle seconds and tickets only. See README
+  other room by state, idle seconds and tickets only, and nothing into a shared or unknown room. See README
 - Person turns are journaled for their lifetime (`turn_journal.py`, `_journaled`, applied to
   `process_message_async` by assignment so the source-loading tests get the bare function) and recovered
   at startup (`_recover_interrupted_turns`, `_recover_thread`, gated by `_recovery_admitted`). The

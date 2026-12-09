@@ -301,7 +301,8 @@ budget or a Slack page limit marks it incomplete, and a Slack failure leaves it 
 since its last activity, the ticket keys of its opening message, its latest status-line step while
 working, and which one is this thread; a session in a DM or private room, or one whose room Slack
 cannot describe, is listed in any other channel by room kind, state, idle seconds and tickets only,
-with no permalink, channel or progress line; permalinks and tickets are cached for ten minutes), up to
+with no permalink, channel or progress line, and none is listed into a room shared outside the
+workspace or one Slack cannot describe; permalinks and tickets are cached for ten minutes), up to
 two Slack threads the message links (`_quick_linked_threads`, strict permalink pattern
 `slack_permalinks`, read through `slack_read_allowed`, newest messages kept within
 `QUICK_LINKED_THREAD_BYTES` and cut at a message boundary; the destination is checked too, so in a
