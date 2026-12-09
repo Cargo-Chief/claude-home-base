@@ -90,7 +90,14 @@ python /path/to/bot.py --channel CHANNEL_ID "your message"
 # Reply in an existing thread (works with both --send and --channel)
 python /path/to/bot.py --send USER_ID "your message" --thread THREAD_TS
 python /path/to/bot.py --channel CHANNEL_ID "your message" --thread THREAD_TS
+
+# Read a channel or thread, or the thread a Slack message link points into
+python /path/to/bot.py --history CHANNEL_ID [--thread THREAD_TS] [--limit 50]
+python /path/to/bot.py --read-link https://WORKSPACE.slack.com/archives/CHANNEL_ID/p1234567890123456
 ```
+
+Both reads refuse anything but a public channel you are a member of or your own DM with a person:
+private channels, group DMs and public channels you are not in print a one-line refusal instead.
 
 <!-- Fill in Slack user IDs:
 - [Name]: UXXXXXXXXXX
@@ -208,7 +215,7 @@ See `trust-battery/README.md` for setup.
 When you need to recall past conversations:
 
 1. **Claude Code session logs** — stored as JSONL files in `~/.claude/projects/`. Each line is a JSON object with user messages, assistant responses, and tool calls.
-2. **Slack chat history** — use the Slack SDK to read channel and DM history via `conversations_history`.
+2. **Slack chat history** — use `bot.py --history` or `bot.py --read-link` (above); they enforce the read rule.
 
 ---
 

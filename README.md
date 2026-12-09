@@ -296,7 +296,13 @@ this agent itself posted over the last 24 hours in this thread and in up to six 
 the channel started that day (`_own_recent_posts`, read with the bot's own Slack client within a
 10-second budget, harness status lines left out). The list says whether it is complete: a cap, the
 budget or a Slack page limit marks it incomplete, and a Slack failure leaves it out altogether, so
-"you never sent it" is only said from a complete read, the agent's open Jira
+"you never sent it" is only said from a complete read, this agent's live work sessions
+(`_quick_live_sessions`: each one's thread permalink, channel and room kind, working or idle, seconds
+since its last activity, the ticket keys of its opening message, its latest status-line step while
+working, and which one is this thread), up to two Slack threads the message links
+(`_quick_linked_threads`, strict permalink pattern `slack_permalinks`, read through `slack_read_allowed`
+and additionally only the asker's own DM, newest messages kept within `QUICK_LINKED_THREAD_BYTES`; a
+link not read is listed with its reason), the agent's open Jira
 tickets, and up to three `CN-` tickets and two Cargo-Chief PR links the message
 names (`quick_lookup_commands`, with a read-only GitHub token and `CARGO_CHIEF_JIRA_READ_ONLY`; GitHub
 or Jira is skipped when its wrapper does not honour the read-only request). The environment has no AWS
@@ -620,6 +626,18 @@ in its own words; thread links only within the same channel; never a copied TASK
 a customer-named title, quotes, errors, security detail or production state; and only the ticket
 key for work whose thread is a DM or private channel. A shell job a holder left running with `run_in_background` is not tracked
 and dies with the holder's process.
+
+When a claim or a handoff binds a bundle, the harness sets one marked line in its `TASK.md`,
+`- **Thread:** <permalink>`, to the owning thread (`record_task_thread`, `_record_bundle_thread`):
+added above the first `- **Field:**` line, rewritten in place on a later bind, and otherwise
+leaving the file alone.
+
+Agent-facing Slack reads (`bot.py --history`, `bot.py --read-link <permalink>` and the quick lane's
+linked threads) all pass one gate, `slack_read_allowed`: a public channel the bot is a member of
+(all its threads) or the bot's own DM with a person. Private channels, group DMs and public channels
+it is not in are refused with a one-line reason and nothing is read; a DM between a person and
+another agent is not visible to this bot's token at all. The harness's own reads of the thread a turn
+runs in (`_fetch_thread_context`, `_own_recent_posts`, `_thread_ticket_keys`) do not use the gate.
 
 A claim only binds at turn end, so a thread could otherwise work in a bundle by its path and never
 claim it, and none of these checks would see that bundle. The `bundle_guard.py` PreToolUse hook,

@@ -126,7 +126,13 @@ preflight. Keep broadly useful transport improvements separable so they can be p
   `handoff` (`parse_quick_result`, `QUICK_HANDOFF_MARKER`), and every failure hands off. A handed-off
   message that finds every session busy queues in order instead of getting `SESSIONS_FULL_REPLY`
   (`quick_handed_off`, `_wait_in_work_queue`, `_queued_work_still_admitted`), and `stop` reaches every
-  quick turn and queued message in its thread (`_quick_cancels`, `_register_quick_cancel`). See README
+  quick turn and queued message in its thread (`_quick_cancels`, `_register_quick_cancel`). Linked Slack
+  threads reach it only through `_quick_linked_threads`, and never for a peer turn. See README
+- Every agent-facing Slack read (`fetch_channel_history` for `--history`, `read_slack_link` for
+  `--read-link`, `_quick_linked_threads`) goes through `slack_read_allowed`: a public channel the bot
+  is a member of, or its own DM. Private channels, group DMs and non-member public channels are refused.
+  A new read path an agent can steer must call it; the harness's reads of the turn's own thread do not.
+  See README
 - Person turns are journaled for their lifetime (`turn_journal.py`, `_journaled`, applied to
   `process_message_async` by assignment so the source-loading tests get the bare function) and recovered
   at startup (`_recover_interrupted_turns`, `_recover_thread`, gated by `_recovery_admitted`). The
