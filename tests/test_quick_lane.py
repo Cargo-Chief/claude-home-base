@@ -440,8 +440,8 @@ class RunQuickTurnTest(unittest.TestCase):
 			thread_bundle_task=lambda root, channel, thread: {"bundle": "CN-1-thing", "task_md": "step 4 of 6"},
 			_own_recent_posts=lambda channel, thread, cancelled: {"complete": True, "posts": [
 				{"ts": "2.0", "thread_ts": "1.0", "text": "deployed"}]},
-			_quick_live_sessions=lambda channel, thread: [{"this_thread": True, "thread_link": "https://x/1"}],
-			_quick_linked_threads=lambda text, user, cancelled: self.linked.append(text) or [],
+			_quick_live_sessions=lambda channel, thread, cancelled: [{"this_thread": True, "thread_link": "https://x/1"}],
+			_quick_linked_threads=lambda text, channel, cancelled: self.linked.append(text) or [],
 			stop_process_tree=lambda proc: self.stopped.append(proc.pid),
 			chunk_message=lambda text: [text[i:i + 10] for i in range(0, len(text), 10)],
 			post_response=self.post,

@@ -97,7 +97,15 @@ python /path/to/bot.py --read-link https://WORKSPACE.slack.com/archives/CHANNEL_
 ```
 
 Both reads refuse anything but a public channel you are a member of or your own DM with a person:
-private channels, group DMs and public channels you are not in print a one-line refusal instead.
+private channels, group DMs and public channels you are not in print a one-line refusal instead. The
+same rule governs every Slack read the harness gives you, including the quick lane's linked threads.
+The quick lane reads no linked thread into a room shared outside the workspace, reads a linked DM only
+inside that DM, and in any other room lists your DM and private sessions by state, idle time and
+tickets only. Your session environment still carries the Slack bot token, so this rule is not
+enforced against calling the Slack API directly; use these commands, not the API.
+
+`python /path/to/bot.py --find-channel SUBSTRING` lists matching channel names and ids, including
+private channels you are in, and reads no messages.
 
 <!-- Fill in Slack user IDs:
 - [Name]: UXXXXXXXXXX

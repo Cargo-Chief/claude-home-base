@@ -132,7 +132,12 @@ preflight. Keep broadly useful transport improvements separable so they can be p
   `--read-link`, `_quick_linked_threads`) goes through `slack_read_allowed`: a public channel the bot
   is a member of, or its own DM. Private channels, group DMs and non-member public channels are refused.
   A new read path an agent can steer must call it; the harness's reads of the turn's own thread do not.
-  See README
+  The gate covers the harness's read paths only: work sessions still hold the Slack bot token, so it is
+  not a boundary against an agent calling Slack directly. `--find-channel` lists names and ids
+  (private channels the bot is in included) and reads no content. The quick lane also checks the
+  destination: no linked reads in a room shared outside the workspace or one Slack cannot describe,
+  a linked DM only inside that DM, and `_quick_live_sessions` lists a DM or private session in any
+  other room by state, idle seconds and tickets only. See README
 - Person turns are journaled for their lifetime (`turn_journal.py`, `_journaled`, applied to
   `process_message_async` by assignment so the source-loading tests get the bare function) and recovered
   at startup (`_recover_interrupted_turns`, `_recover_thread`, gated by `_recovery_admitted`). The

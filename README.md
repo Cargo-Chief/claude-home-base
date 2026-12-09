@@ -299,10 +299,15 @@ budget or a Slack page limit marks it incomplete, and a Slack failure leaves it 
 "you never sent it" is only said from a complete read, this agent's live work sessions
 (`_quick_live_sessions`: each one's thread permalink, channel and room kind, working or idle, seconds
 since its last activity, the ticket keys of its opening message, its latest status-line step while
-working, and which one is this thread), up to two Slack threads the message links
-(`_quick_linked_threads`, strict permalink pattern `slack_permalinks`, read through `slack_read_allowed`
-and additionally only the asker's own DM, newest messages kept within `QUICK_LINKED_THREAD_BYTES`; a
-link not read is listed with its reason), the agent's open Jira
+working, and which one is this thread; a session in a DM or private room, or one whose room Slack
+cannot describe, is listed in any other channel by room kind, state, idle seconds and tickets only,
+with no permalink, channel or progress line; permalinks and tickets are cached for ten minutes), up to
+two Slack threads the message links (`_quick_linked_threads`, strict permalink pattern
+`slack_permalinks`, read through `slack_read_allowed`, newest messages kept within
+`QUICK_LINKED_THREAD_BYTES` and cut at a message boundary; the destination is checked too, so in a
+room shared outside the workspace (`is_ext_shared`, `is_shared`, `is_org_shared`) or one Slack cannot
+describe no linked thread is read, and a linked DM is read only when the turn is running in that same
+DM; a link not read is listed with its reason), the agent's open Jira
 tickets, and up to three `CN-` tickets and two Cargo-Chief PR links the message
 names (`quick_lookup_commands`, with a read-only GitHub token and `CARGO_CHIEF_JIRA_READ_ONLY`; GitHub
 or Jira is skipped when its wrapper does not honour the read-only request). The environment has no AWS
@@ -638,6 +643,13 @@ linked threads) all pass one gate, `slack_read_allowed`: a public channel the bo
 it is not in are refused with a one-line reason and nothing is read; a DM between a person and
 another agent is not visible to this bot's token at all. The harness's own reads of the thread a turn
 runs in (`_fetch_thread_context`, `_own_recent_posts`, `_thread_ticket_keys`) do not use the gate.
+`--history` and `--read-link` are mutually exclusive, `--read-link` takes no `--thread`, and a Slack
+API failure prints one `error: <code>` line and exits 1.
+
+The gate governs every read path the harness provides. It is not a boundary against an agent calling
+the Slack API itself: work sessions still have the Slack bot token in their environment (tracked
+separately). `bot.py --find-channel` lists channel names and ids, including private channels the bot
+is in, and reads no messages.
 
 A claim only binds at turn end, so a thread could otherwise work in a bundle by its path and never
 claim it, and none of these checks would see that bundle. The `bundle_guard.py` PreToolUse hook,

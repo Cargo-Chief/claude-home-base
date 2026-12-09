@@ -45,6 +45,7 @@ from flask import Flask, request, jsonify
 from slack_bolt import App, BoltResponse
 from slack_bolt.adapter.flask import SlackRequestHandler
 from slack_sdk import WebClient
+from slack_sdk.errors import SlackClientError
 
 from cargo_chief_safety import (
     AuthorityPolicy,
@@ -574,10 +575,10 @@ def slack_read_allowed(channel_id: str) -> tuple[bool, str]:
     info = _slack_conversation(channel_id)
     if info is None:
         return False, "could not check that conversation with Slack"
-    if info.get("is_im"):
-        return True, "this agent's own DM"
     if info.get("is_mpim"):
         return False, "it is a group DM"
+    if info.get("is_im"):
+        return True, "this agent's own DM"
     if info.get("is_private") or info.get("is_group"):
         return False, "it is a private channel"
     if info.get("is_channel") and info.get("is_member"):
@@ -2509,6 +2510,30 @@ def read_slack_link(url: str, limit: int = 50) -> str:
     return fetch_channel_history(link.channel, limit=limit, thread_ts=root)
 
 
+def _slack_error_label(exc: BaseException) -> str:
+    """A Slack failure's error code when Slack gave one, else its exception class; never the response body."""
+    response = getattr(exc, "response", None)
+    try:
+        code = response.get("error") if response is not None else None
+    except Exception:
+        code = None
+    return code if isinstance(code, str) and code else type(exc).__name__
+
+
+def _print_slack_read(history: str | None, read_link: str | None, thread: str | None, limit: int) -> None:
+    """Run --history or --read-link; a refusal or a Slack failure exits with one line on stderr."""
+    try:
+        if history:
+            print(fetch_channel_history(history, limit=limit, thread_ts=thread))
+        else:
+            print(read_slack_link(read_link, limit=limit))
+    except SlackReadRefused as exc:
+        raise SystemExit(f"refused: {exc}") from None
+    except (SlackClientError, OSError) as exc:
+        print(f"error: {_slack_error_label(exc)}", file=sys.stderr)
+        raise SystemExit(1) from None
+
+
 def find_channel(query: str, limit: int = 25) -> str:
     """List public + private channels whose name contains `query` (case-insensitive)."""
     q = query.lower()
@@ -3182,18 +3207,36 @@ def _quick_lookups(text: str, root, env: dict, cancelled: threading.Event) -> di
     return results
 
 
-def _quick_linked_threads(text: str, user_id: str, cancelled: threading.Event) -> list[dict]:
-    """The Slack threads a message links, read through the access gate and capped; refusals say why."""
+def _quick_linked_threads(text: str, channel: str, cancelled: threading.Event) -> list[dict]:
+    """The Slack threads a message links, read through the access gate and capped; refusals say why.
+
+    Nothing is read into a room shared outside the workspace, or one Slack cannot describe, and a DM
+    is read only into a turn running in that same DM.
+    """
+    links = slack_permalinks(text)
+    if not links:
+        return []
+    here = _slack_conversation(channel)
+    if here is None:
+        blocked = "could not check this room"
+    elif here.get("is_ext_shared") or here.get("is_shared") or here.get("is_org_shared"):
+        blocked = "this room is shared outside the workspace"
+    else:
+        blocked = ""
     found = []
-    for link in slack_permalinks(text):
+    for link in links:
         if cancelled.is_set():
             break
         entry = {"link": link.url}
+        if blocked:
+            found.append({**entry, "not_read": blocked})
+            continue
         allowed, reason = slack_read_allowed(link.channel)
         info = _slack_conversation(link.channel) if allowed else None
-        if allowed and info and info.get("is_im") and info.get("user") != user_id:
-            # Another person's DM with this agent is not read into a turn the asker sees.
-            allowed, reason = False, "it is this agent's DM with someone else"
+        if allowed and info is None:
+            allowed, reason = False, "could not check that conversation with Slack"
+        elif allowed and info.get("is_im") and link.channel != channel:
+            allowed, reason = False, "a DM is only read inside that DM"
         if not allowed:
             found.append({**entry, "not_read": reason})
             continue
@@ -3213,41 +3256,63 @@ def _quick_linked_threads(text: str, user_id: str, cancelled: threading.Event) -
     return found
 
 
-_quick_session_meta: dict[tuple[str, str], tuple[str, list[str]]] = {}
+QUICK_SESSION_META_SECONDS = 600.0
+_quick_session_meta: dict[tuple[str, str], tuple[float, str, list[str]]] = {}
+_quick_session_meta_lock = threading.Lock()
 
 
-def _quick_live_sessions(channel: str, thread_ts: str) -> list[dict]:
-    """This agent's live work sessions: thread link, room, state, idle seconds, tickets and latest progress line."""
+def _quick_session_room(channel: str) -> str:
+    """A live session's room for the quick lane: "dm", "channel" (public), or "private" when unsure."""
+    info = _slack_conversation(channel)
+    if info is None:
+        return "private"
+    if info.get("is_mpim") or info.get("is_private") or info.get("is_group"):
+        return "private"
+    if info.get("is_im"):
+        return "dm"
+    return "channel" if info.get("is_channel") else "private"
+
+
+def _quick_live_sessions(channel: str, thread_ts: str, cancelled: threading.Event | None = None) -> list[dict]:
+    """This agent's live work sessions: thread link, room, state, idle seconds, tickets and latest progress line.
+
+    A DM or private session in another room is listed by state, idle time and tickets only.
+    """
     with _live_sessions_lock:
         sessions = [(ts, live) for ts, live in _live_sessions.items()
                     if not live.review and live.proc.poll() is None]
     now = time.time()
     listed = []
     for ts, live in sessions:
+        if cancelled is not None and cancelled.is_set():
+            break
         key = (live.channel, ts)
-        meta = _quick_session_meta.get(key)
-        if meta is None:
-            meta = (_thread_link(live.channel, ts, ""), sorted(_thread_ticket_keys(live.channel, ts)))
-            # A thread's permalink and opening tickets do not change; a failed permalink is retried.
-            if meta[0]:
-                if len(_quick_session_meta) >= 500:
-                    _quick_session_meta.clear()
-                _quick_session_meta[key] = meta
-        link, tickets = meta
+        with _quick_session_meta_lock:
+            meta = _quick_session_meta.get(key)
+        if meta is None or time.monotonic() - meta[0] >= QUICK_SESSION_META_SECONDS:
+            meta = (time.monotonic(), _thread_link(live.channel, ts, ""),
+                    sorted(_thread_ticket_keys(live.channel, ts)))
+            # A failed permalink is retried next turn; a cached one expires so a missed ticket lookup recovers.
+            if meta[1]:
+                with _quick_session_meta_lock:
+                    if len(_quick_session_meta) >= 500:
+                        _quick_session_meta.clear()
+                    _quick_session_meta[key] = meta
+        _, link, tickets = meta
         working = live.turn_lock.locked()
+        state = "working" if working else "idle"
+        idle = max(0, int(now - live.last_activity))
+        room = _quick_session_room(live.channel)
+        if room != "channel" and live.channel != channel:
+            listed.append({"this_thread": False, "room": room, "state": state,
+                           "seconds_since_activity": idle, "tickets": tickets})
+            continue
         reporter = live.reporter
         progress = reporter.step if working and reporter is not None and reporter.active else ""
-        if live.channel.startswith("D"):
-            room = "dm"
-        elif _is_channel_private(live.channel):
-            room = "private"
-        else:
-            room = "channel"
         listed.append({
             "this_thread": ts == thread_ts and live.channel == channel,
             "thread_link": link or None, "channel": live.channel, "room": room,
-            "state": "working" if working else "idle",
-            "seconds_since_activity": max(0, int(now - live.last_activity)),
+            "state": state, "seconds_since_activity": idle,
             "tickets": tickets, "progress": progress or None,
         })
     return listed
@@ -3323,8 +3388,8 @@ def _run_quick_turn(*, lane, channel: str, thread_ts: str, user_id: str, room_po
             _quick_snapshot(root), found,
             thread_task=thread_bundle_task(root, channel=channel, thread=thread_ts) if extra else None,
             own_posts=_own_recent_posts(channel, thread_ts, cancelled) if extra else None,
-            live_sessions=_quick_live_sessions(channel, thread_ts) if extra else None,
-            linked_threads=_quick_linked_threads(message, user_id, cancelled) if extra else None,
+            live_sessions=_quick_live_sessions(channel, thread_ts, cancelled) if extra else None,
+            linked_threads=_quick_linked_threads(message, channel, cancelled) if extra else None,
         )
         if cancelled.is_set():
             outcome = "stopped"
@@ -5795,11 +5860,12 @@ def main():
         "--request-reboot-status", action="store_true",
         help="Post the fixed, privacy-safe reboot-needed status and exit",
     )
-    parser.add_argument(
+    read_mode = parser.add_mutually_exclusive_group()
+    read_mode.add_argument(
         "--history", metavar="CHANNEL_ID",
         help="Print recent messages from a public channel this bot is in, or its own DM (or a thread if --thread is set)",
     )
-    parser.add_argument(
+    read_mode.add_argument(
         "--read-link", metavar="SLACK_PERMALINK", dest="read_link",
         help="Print the thread a Slack message link points into, under the same access rule as --history",
     )
@@ -5841,6 +5907,8 @@ def main():
         parser.error("--request-reboot-status accepts no other argument")
     if args.post_daily_status is not None and not post_request_is_exact(sys.argv[1:]):
         parser.error("--post-daily-status accepts only the run directory")
+    if args.read_link and args.thread:
+        parser.error("--read-link reads the thread its link points into; --thread does not apply")
 
     # CLI modes — send and exit
     if args.post_daily_status is not None:
@@ -6013,13 +6081,7 @@ def main():
         return
 
     if args.history or args.read_link:
-        try:
-            if args.history:
-                print(fetch_channel_history(args.history, limit=args.limit, thread_ts=args.thread))
-            else:
-                print(read_slack_link(args.read_link, limit=args.limit))
-        except SlackReadRefused as exc:
-            raise SystemExit(f"refused: {exc}")
+        _print_slack_read(args.history, args.read_link, args.thread, args.limit)
         return
 
     if args.find_channel:

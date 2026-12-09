@@ -1,5 +1,7 @@
 import ast
 import builtins
+import contextlib
+import io
 import json
 import os
 from pathlib import Path
@@ -25,8 +27,8 @@ from cargo_chief_safety import (
 BOT = Path(__file__).parents[1] / "bot.py"
 LINK = "https://cargochief.slack.com/archives/C0PUBLIC1/p1765200000123456"
 READ_FUNCTIONS = ("SlackReadRefused", "_slack_conversation", "slack_read_allowed", "fetch_channel_history", "_thread_root",
-                  "read_slack_link", "_quick_linked_threads")
-SESSION_FUNCTIONS = ("_quick_live_sessions",)
+                  "read_slack_link", "_quick_linked_threads", "_slack_error_label", "_print_slack_read")
+SESSION_FUNCTIONS = ("_quick_session_room", "_quick_live_sessions")
 BUNDLE_FUNCTIONS = ("_record_bundle_thread",)
 
 
@@ -48,7 +50,20 @@ ROOMS = {
 	"G0GROUPDM": {"is_mpim": True, "is_private": True},
 	"D0KIRKDM1": {"is_im": True, "user": "UKIRK"},
 	"D0LISADM1": {"is_im": True, "user": "UOTHER"},
+	"G0CONTRA1": {"is_mpim": True, "is_im": True},
+	"C0SHARED1": {"is_channel": True, "is_private": False, "is_member": True, "is_ext_shared": True},
+	"C0ORGSHRD": {"is_channel": True, "is_private": False, "is_member": True, "is_org_shared": True},
 }
+
+
+class FakeSlackClientError(Exception):
+	pass
+
+
+class FakeSlackApiError(FakeSlackClientError):
+	def __init__(self, code):
+		super().__init__(f"The request to the Slack API failed. secret body {code}")
+		self.response = {"ok": False, "error": code}
 
 
 class FakeSlack:
@@ -76,7 +91,8 @@ class FakeSlack:
 def read_namespace(slack):
 	ns = load(READ_FUNCTIONS, slack_client=slack, _get_user_name=lambda user: f"name-{user}",
 	          parse_slack_permalink=parse_slack_permalink, slack_permalinks=slack_permalinks,
-	          newest_within=newest_within, QUICK_LINKED_THREAD_BYTES=safety.QUICK_LINKED_THREAD_BYTES)
+	          newest_within=newest_within, QUICK_LINKED_THREAD_BYTES=safety.QUICK_LINKED_THREAD_BYTES,
+	          SlackClientError=FakeSlackClientError, sys=sys)
 	return ns
 
 
@@ -110,6 +126,11 @@ class ReadGateTest(unittest.TestCase):
 
 	def test_its_own_dm_is_readable(self):
 		self.assertTrue(self.allowed("D0KIRKDM1")[0])
+
+	def test_a_conversation_that_claims_both_dm_and_group_dm_is_refused(self):
+		ok, reason = self.allowed("G0CONTRA1")
+		self.assertFalse(ok)
+		self.assertIn("group DM", reason)
 
 	def test_a_conversation_slack_cannot_describe_is_refused(self):
 		ok, reason = self.allowed("C0MISSING")
@@ -196,8 +217,8 @@ class QuickLinkedThreadsTest(unittest.TestCase):
 		self.slack = FakeSlack()
 		self.ns = read_namespace(self.slack)
 
-	def linked(self, text, user="UKIRK"):
-		return self.ns["_quick_linked_threads"](text, user, threading.Event())
+	def linked(self, text, channel="C0PUBLIC1"):
+		return self.ns["_quick_linked_threads"](text, channel, threading.Event())
 
 	def test_a_permitted_thread_is_read_and_a_refused_one_is_listed_with_its_reason(self):
 		found = self.linked(f"is <{LINK}> done? and https://cargochief.slack.com/archives/C0PRIVATE/p1765200000000001")
@@ -209,29 +230,109 @@ class QuickLinkedThreadsTest(unittest.TestCase):
 		self.assertNotIn("messages", found[1])
 		self.assertNotIn(("replies", "C0PRIVATE", "1765200000.000001"), self.slack.reads)
 
-	def test_only_the_askers_own_dm_is_read(self):
+	def test_a_dm_is_read_only_inside_that_dm(self):
 		mine = "https://cargochief.slack.com/archives/D0KIRKDM1/p1765200000000001"
 		theirs = "https://cargochief.slack.com/archives/D0LISADM1/p1765200000000001"
-		found = self.linked(f"{mine} {theirs}")
+		found = self.linked(f"{mine} {theirs}", channel="D0KIRKDM1")
 		self.assertIn("messages", found[0])
-		self.assertIn("someone else", found[1]["not_read"])
+		self.assertEqual("a DM is only read inside that DM", found[1]["not_read"])
 		self.assertEqual({"D0KIRKDM1"}, {channel for _, channel, _ in self.slack.reads})
 
+	def test_a_dm_link_posted_in_a_channel_is_not_read(self):
+		found = self.linked("https://cargochief.slack.com/archives/D0KIRKDM1/p1765200000000001")
+		self.assertEqual("a DM is only read inside that DM", found[0]["not_read"])
+		self.assertEqual([], self.slack.reads)
+
+	def test_nothing_is_read_into_a_room_shared_outside_the_workspace(self):
+		for room in ("C0SHARED1", "C0ORGSHRD"):
+			with self.subTest(room):
+				found = self.linked(f"{LINK} https://cargochief.slack.com/archives/C0PRIVATE/p1765200000000001", room)
+				self.assertEqual(["this room is shared outside the workspace"] * 2, [f["not_read"] for f in found])
+		self.assertEqual([], self.slack.reads)
+
+	def test_nothing_is_read_into_a_room_slack_cannot_describe(self):
+		found = self.linked(LINK, channel="C0MISSING")
+		self.assertEqual("could not check this room", found[0]["not_read"])
+		self.assertEqual([], self.slack.reads)
+
+	def test_a_message_without_links_checks_nothing(self):
+		self.assertEqual([], self.linked("no links here", channel="C0MISSING"))
+		self.assertEqual([], self.slack.info_calls)
+
 	def test_a_linked_thread_keeps_its_newest_messages_within_the_cap(self):
-		self.ns["QUICK_LINKED_THREAD_BYTES"] = 30
+		self.ns["QUICK_LINKED_THREAD_BYTES"] = 60
 		found = self.linked(LINK)
 		self.assertTrue(found[0]["older_messages_cut"])
-		self.assertIn("on dev", found[0]["messages"])
-		self.assertNotIn("root", found[0]["messages"])
+		self.assertEqual("[1765200001.000000] name-UNED (UNED): on dev", found[0]["messages"])
 
 	def test_the_context_carries_linked_threads_as_data(self):
 		payload = json.loads(quick_context({}, {}, linked_threads=self.linked(LINK)).split("\n", 1)[1])
 		self.assertIn("on dev", payload["linked_slack_threads"][0]["messages"])
 		self.assertNotIn("linked_slack_threads", json.loads(quick_context({}, {}).split("\n", 1)[1]))
 
-	def test_newest_within_cuts_at_a_line_start(self):
+	def test_newest_within_starts_at_a_message_header(self):
 		self.assertEqual(("a\nb", False), newest_within("a\nb", 10))
-		self.assertEqual(("ccc", True), newest_within("aaaa\nbbbb\nccc", 6))
+		text = "[1.1] a: one\n[2.2] b: two\nwrapped line\n[3.3] c: three"
+		self.assertEqual(("[3.3] c: three", True), newest_within(text, len("wrapped line\n[3.3] c: three")))
+		self.assertEqual(("[2.2] b: two\nwrapped line\n[3.3] c: three", True),
+		                 newest_within(text, len("[2.2] b: two\nwrapped line\n[3.3] c: three")))
+
+	def test_newest_within_without_a_header_returns_the_tail(self):
+		self.assertEqual(("bb\nccc", True), newest_within("aaaa\nbbbb\nccc", 6))
+
+	def test_newest_within_never_splits_a_character(self):
+		tail, cut = newest_within("[1.1] a: " + "\u00e9" * 10, 5)
+		self.assertTrue(cut)
+		self.assertEqual("\u00e9\u00e9", tail)
+		self.assertLessEqual(len(tail.encode("utf-8")), 5)
+
+
+class ReadCliTest(unittest.TestCase):
+	def setUp(self):
+		self.slack = FakeSlack()
+		self.ns = read_namespace(self.slack)
+
+	def run_read(self, **kwargs):
+		args = {"history": None, "read_link": None, "thread": None, "limit": 50}
+		args.update(kwargs)
+		out, err = io.StringIO(), io.StringIO()
+		with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+			try:
+				self.ns["_print_slack_read"](**args)
+				code = 0
+			except SystemExit as exc:
+				code = exc.code
+		return code, out.getvalue(), err.getvalue()
+
+	def test_a_slack_api_error_is_one_line_with_its_code(self):
+		def fail(**kwargs):
+			raise FakeSlackApiError("ratelimited")
+
+		self.slack.conversations_history = fail
+		code, out, err = self.run_read(history="C0PUBLIC1")
+		self.assertEqual((1, "", "error: ratelimited\n"), (code, out, err))
+
+	def test_another_client_failure_names_its_class(self):
+		def fail(**kwargs):
+			raise TimeoutError("socket timed out")
+
+		self.slack.conversations_replies = fail
+		code, _, err = self.run_read(read_link=LINK)
+		self.assertEqual((1, "error: TimeoutError\n"), (code, err))
+
+	def test_a_refusal_and_a_success(self):
+		self.assertEqual("refused: this agent is not a member of that public channel",
+		                 self.run_read(history="C0OUTSIDE")[0])
+		code, out, _ = self.run_read(history="C0PUBLIC1")
+		self.assertEqual(0, code)
+		self.assertIn("hello", out)
+
+	def test_history_and_read_link_are_exclusive_and_read_link_takes_no_thread(self):
+		source = BOT.read_text(encoding="utf-8")
+		self.assertIn('read_mode = parser.add_mutually_exclusive_group()', source)
+		self.assertIn('read_mode.add_argument(\n        "--history"', source)
+		self.assertIn('read_mode.add_argument(\n        "--read-link"', source)
+		self.assertIn("if args.read_link and args.thread:\n        parser.error(", source)
 
 
 class FakeReporter:
@@ -254,29 +355,73 @@ class QuickLiveSessionsTest(unittest.TestCase):
 	def setUp(self):
 		self.live = {
 			"1.0": FakeLive("C0PUBLIC1", busy=True, step="running the test suite", idle=30),
-			"2.0": FakeLive("D0KIRKDM1", step="stale", idle=600),
+			"2.0": FakeLive("D0KIRKDM1", busy=True, step="secret DM step", idle=600),
 			"3.0": FakeLive("C0PUBLIC1", review=True),
+			"4.0": FakeLive("C0PRIVATE", busy=True, step="private step"),
+			"5.0": FakeLive("C0MISSING", step="unknown room step"),
+			"6.0": FakeLive("G0GROUPDM"),
 		}
-		self.links = []
-		self.ns = load(SESSION_FUNCTIONS, _live_sessions=self.live, _live_sessions_lock=threading.Lock(),
-		               _quick_session_meta={}, _is_channel_private=lambda channel: False,
+		self.links, self.tickets = [], {"1.0": {"CN-7"}, "2.0": {"CN-8"}}
+		self.slack = FakeSlack()
+		self.ns = load(SESSION_FUNCTIONS + ("_slack_conversation",), _live_sessions=self.live,
+		               _live_sessions_lock=threading.Lock(), _quick_session_meta={},
+		               _quick_session_meta_lock=threading.Lock(), QUICK_SESSION_META_SECONDS=600.0,
+		               slack_client=self.slack,
 		               _thread_link=lambda channel, ts, fallback: self.links.append(ts) or f"https://x.slack.com/{channel}/{ts}",
-		               _thread_ticket_keys=lambda channel, ts: frozenset({"CN-7"}) if ts == "1.0" else frozenset())
+		               _thread_ticket_keys=lambda channel, ts: frozenset(self.tickets.get(ts, ())))
 
-	def test_each_work_session_carries_its_link_state_tickets_and_progress(self):
-		listed = {entry["thread_link"]: entry for entry in self.ns["_quick_live_sessions"]("C0PUBLIC1", "1.0")}
-		self.assertEqual(2, len(listed), "a review session is not work")
-		here = listed["https://x.slack.com/C0PUBLIC1/1.0"]
-		self.assertEqual((True, "working", ["CN-7"], "running the test suite", "channel"),
-		                 (here["this_thread"], here["state"], here["tickets"], here["progress"], here["room"]))
+	def sessions(self, channel="C0PUBLIC1", thread="1.0", cancelled=None):
+		return self.ns["_quick_live_sessions"](channel, thread, cancelled)
+
+	def test_a_public_session_carries_its_link_state_tickets_and_progress(self):
+		listed = self.sessions()
+		self.assertEqual(5, len(listed), "a review session is not work")
+		here = listed[0]
+		self.assertEqual(("https://x.slack.com/C0PUBLIC1/1.0", "C0PUBLIC1", True, "working", ["CN-7"],
+		                  "running the test suite", "channel"),
+		                 (here["thread_link"], here["channel"], here["this_thread"], here["state"], here["tickets"],
+		                  here["progress"], here["room"]))
 		self.assertGreaterEqual(here["seconds_since_activity"], 30)
-		dm = listed["https://x.slack.com/D0KIRKDM1/2.0"]
-		self.assertEqual((False, "idle", None, "dm"), (dm["this_thread"], dm["state"], dm["progress"], dm["room"]))
 
-	def test_permalinks_are_looked_up_once_per_thread(self):
-		self.ns["_quick_live_sessions"]("C0PUBLIC1", "1.0")
-		self.ns["_quick_live_sessions"]("C0PUBLIC1", "1.0")
-		self.assertEqual(["1.0", "2.0"], sorted(self.links))
+	def test_dm_and_private_sessions_elsewhere_show_only_state_idle_time_and_tickets(self):
+		listed = self.sessions()[1:]
+		self.assertEqual(["dm", "private", "private", "private"], [entry["room"] for entry in listed])
+		for entry in listed:
+			with self.subTest(entry["room"]):
+				self.assertEqual({"this_thread", "room", "state", "seconds_since_activity", "tickets"}, set(entry))
+				self.assertFalse(entry["this_thread"])
+		self.assertEqual(("working", ["CN-8"]), (listed[0]["state"], listed[0]["tickets"]))
+		self.assertGreaterEqual(listed[0]["seconds_since_activity"], 600)
+		self.assertNotIn("secret DM step", json.dumps(listed))
+
+	def test_a_dm_session_keeps_every_field_inside_its_own_dm(self):
+		dm = next(entry for entry in self.sessions("D0KIRKDM1", "9.0") if entry["room"] == "dm")
+		self.assertEqual(("https://x.slack.com/D0KIRKDM1/2.0", "secret DM step", False),
+		                 (dm["thread_link"], dm["progress"], dm["this_thread"]))
+
+	def test_meta_is_cached_but_expires(self):
+		self.tickets = {}
+		self.sessions()
+		self.sessions()
+		self.assertEqual(["1.0", "2.0", "4.0", "5.0", "6.0"], sorted(self.links), "one permalink lookup per thread")
+		self.tickets = {"1.0": {"CN-7"}}
+		self.assertEqual([], self.sessions()[0]["tickets"], "still cached")
+		meta = self.ns["_quick_session_meta"]
+		for key, value in list(meta.items()):
+			meta[key] = (value[0] - 601.0,) + value[1:]
+		self.assertEqual(["CN-7"], self.sessions()[0]["tickets"], "an expired entry is looked up again")
+
+	def test_the_cache_stays_bounded(self):
+		meta = self.ns["_quick_session_meta"]
+		meta.update({("C", str(i)): (time.monotonic(), "L", []) for i in range(500)})
+		self.sessions()
+		self.assertLessEqual(len(meta), 500)
+
+	def test_a_cancelled_turn_stops_listing(self):
+		cancelled = threading.Event()
+		cancelled.set()
+		self.assertEqual([], self.sessions(cancelled=cancelled))
+		self.assertEqual([], self.links)
 
 	def test_the_context_carries_them(self):
 		payload = json.loads(quick_context({}, {}, live_sessions=[{"thread_link": "L"}]).split("\n", 1)[1])
@@ -302,6 +447,72 @@ class TaskThreadLineTest(unittest.TestCase):
 		other = "https://cargochief.slack.com/archives/D0KIRKDM1/p1765200000000001"
 		self.assertTrue(record_task_thread(self.bundle, other))
 		self.assertEqual(first.replace(LINK, other), self.task.read_text())
+
+	def test_crlf_is_preserved_and_the_new_line_uses_it(self):
+		self.task.write_bytes(b"# CN-1\r\n\r\n- **Ticket:** CN-1\r\nnotes\r\n")
+		self.assertTrue(record_task_thread(self.bundle, LINK))
+		self.assertEqual(f"# CN-1\r\n\r\n- **Thread:** {LINK}\r\n- **Ticket:** CN-1\r\nnotes\r\n".encode(),
+		                 self.task.read_bytes())
+
+	def test_a_thread_line_deep_in_the_file_is_updated_in_place(self):
+		body = "# CN-1\n" + "".join(f"line {i}\n" for i in range(60))
+		self.task.write_text(body + "- **Thread:** https://cargochief.slack.com/archives/C0OLD0001/p1765200000000009\n"
+		                     "- **Thread:** second\n")
+		self.assertTrue(record_task_thread(self.bundle, LINK))
+		self.assertEqual(body + f"- **Thread:** {LINK}\n- **Thread:** second\n", self.task.read_text())
+
+	def test_mode_is_kept_and_no_temp_is_left(self):
+		self.task.write_text("x\n")
+		self.task.chmod(0o640)
+		self.assertTrue(record_task_thread(self.bundle, LINK))
+		self.assertEqual(0o640, self.task.stat().st_mode & 0o777)
+		self.assertEqual(["TASK.md"], os.listdir(self.bundle))
+
+	def test_a_file_changed_during_the_rewrite_is_left_alone(self):
+		self.task.write_text("x\n")
+		real = tempfile.mkstemp
+
+		def racing(**kwargs):
+			result = real(**kwargs)
+			self.task.write_text("someone else's edit\n")
+			return result
+
+		with mock.patch.object(safety.tempfile, "mkstemp", side_effect=racing):
+			self.assertFalse(record_task_thread(self.bundle, LINK))
+		self.assertEqual("someone else's edit\n", self.task.read_text())
+		self.assertEqual(["TASK.md"], os.listdir(self.bundle))
+
+	def test_a_task_swapped_for_a_symlink_during_the_rewrite_is_left_alone(self):
+		self.task.write_text("x\n")
+		target = Path(self.tmp.name) / "elsewhere.md"
+		target.write_text("x\n")
+		real = tempfile.mkstemp
+
+		def swap(**kwargs):
+			result = real(**kwargs)
+			self.task.unlink()
+			self.task.symlink_to(target)
+			return result
+
+		with mock.patch.object(safety.tempfile, "mkstemp", side_effect=swap):
+			self.assertFalse(record_task_thread(self.bundle, LINK))
+		self.assertTrue(self.task.is_symlink())
+		self.assertEqual("x\n", target.read_text())
+
+	def test_a_failed_write_removes_its_temp(self):
+		self.task.write_text("x\n")
+		with mock.patch.object(safety.os, "fchmod", side_effect=OSError("boom")):
+			with self.assertRaises(OSError):
+				record_task_thread(self.bundle, LINK)
+		self.assertEqual(["TASK.md"], os.listdir(self.bundle))
+		self.assertEqual("x\n", self.task.read_text())
+
+	def test_an_oversize_or_non_regular_task_writes_nothing(self):
+		self.task.write_text("x" * (safety.TASK_THREAD_MAX_BYTES + 1))
+		self.assertFalse(record_task_thread(self.bundle, LINK))
+		self.task.unlink()
+		self.task.mkdir()
+		self.assertFalse(record_task_thread(self.bundle, LINK))
 
 	def test_a_heading_only_file_gets_the_line_under_its_heading(self):
 		self.task.write_text("# CN-1\nnotes\n")

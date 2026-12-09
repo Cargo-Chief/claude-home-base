@@ -8,6 +8,7 @@ Claude process.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import errno
 import hashlib
 import json
 import os
@@ -15,8 +16,10 @@ from pathlib import Path
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from typing import Callable, Container, Iterable, Mapping
@@ -724,44 +727,88 @@ _TASK_THREAD_LINE = re.compile(r"^\s*[-*]\s+\*\*Thread:\*\*", re.IGNORECASE)
 _TASK_FIELD_LINE = re.compile(r"^\s*[-*]\s+\*\*[^*\n]{1,40}:\*\*")
 
 
+def _read_task_file(task: Path) -> tuple[str, os.stat_result] | None:
+    """TASK.md's text and the stat it was read under; None for a symlink, non-file, oversize or missing file."""
+    try:
+        fd = os.open(task, os.O_RDONLY | os.O_NOFOLLOW)
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            return None
+        raise
+    try:
+        before = os.fstat(fd)
+        if not stat.S_ISREG(before.st_mode) or before.st_size > TASK_THREAD_MAX_BYTES:
+            return None
+        chunks, total = [], 0
+        while total <= TASK_THREAD_MAX_BYTES:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        if total > TASK_THREAD_MAX_BYTES:
+            return None
+    finally:
+        os.close(fd)
+    return b"".join(chunks).decode("utf-8"), before
+
+
 def record_task_thread(bundle: Path, link: str) -> bool:
     """Set the one `Thread:` line of a bundle's TASK.md to the owning thread's permalink; True when written.
 
-    Idempotent, and nothing else in the file changes.
+    Idempotent, and nothing else in the file changes; a file that changes while being rewritten is left alone.
     """
     if parse_slack_permalink(link) is None:
         return False
     task = Path(bundle) / "TASK.md"
-    if task.is_symlink() or not task.is_file() or task.stat().st_size > TASK_THREAD_MAX_BYTES:
+    read = _read_task_file(task)
+    if read is None:
         return False
-    text = task.read_text(encoding="utf-8")
+    text, before = read
+    lines = [line for line in re.split(r"(?<=\n)", text) if line]
+    newline = next(("\r\n" if line.endswith("\r\n") else "\n" for line in lines if line.endswith("\n")), "\n")
     entry = f"- **Thread:** {link}"
-    lines = text.splitlines(keepends=True)
-    head = lines[:TASK_THREAD_HEAD_LINES]
-    found = next((i for i, line in enumerate(head) if _TASK_THREAD_LINE.match(line)), None)
+    found = next((i for i, line in enumerate(lines) if _TASK_THREAD_LINE.match(line)), None)
     if found is not None:
         if lines[found].rstrip("\r\n") == entry:
             return False
-        ending = lines[found][len(lines[found].rstrip("\r\n")):] or "\n"
+        ending = lines[found][len(lines[found].rstrip("\r\n")):] or newline
         lines[found] = entry + ending
     else:
+        head = lines[:TASK_THREAD_HEAD_LINES]
         field_at = next((i for i, line in enumerate(head) if _TASK_FIELD_LINE.match(line)), None)
         if field_at is not None:
-            lines.insert(field_at, entry + "\n")
+            lines.insert(field_at, entry + newline)
         elif lines and lines[0].startswith("#"):
             if not lines[0].endswith("\n"):
-                lines[0] += "\n"
-            lines[1:1] = ["\n", entry + "\n"]
+                lines[0] += newline
+            lines[1:1] = [newline, entry + newline]
         else:
-            lines[0:0] = [entry + "\n", "\n"] if lines else [entry + "\n"]
-    mode = task.stat().st_mode & 0o7777
-    temp = task.with_name(f".TASK.md.{os.getpid()}.{threading.get_ident()}.tmp")
+            lines[0:0] = [entry + newline, newline] if lines else [entry + newline]
+    data = "".join(lines).encode("utf-8")
+    fd, temp = tempfile.mkstemp(dir=task.parent, prefix=".TASK.md.")
     try:
-        temp.write_text("".join(lines), encoding="utf-8")
-        os.chmod(temp, mode)
+        try:
+            view = memoryview(data)
+            while view:
+                view = view[os.write(fd, view):]
+            os.fchmod(fd, stat.S_IMODE(before.st_mode))
+        finally:
+            os.close(fd)
+        now = os.lstat(task)
+        if (stat.S_ISLNK(now.st_mode) or now.st_ino != before.st_ino or now.st_size != before.st_size
+                or now.st_mtime_ns != before.st_mtime_ns):
+            return False
         os.replace(temp, task)
+        temp = None
     finally:
-        temp.unlink(missing_ok=True)
+        if temp is not None:
+            try:
+                os.unlink(temp)
+            except FileNotFoundError:
+                pass
     return True
 
 
@@ -2143,7 +2190,6 @@ _JIRA_READ_ONLY_MARKERS = (JIRA_READ_ONLY_ENV, "def read_only(", "READ_ONLY_COMM
 _JIRA_KEY_RE = re.compile(r"\bCN-[1-9][0-9]{0,6}\b")
 _PR_URL_RE = re.compile(r"https://github\.com/Cargo-Chief/[A-Za-z0-9._-]+/pull/[1-9][0-9]{0,6}\b")
 _HEAD_REF_RE = re.compile(r"ref: refs/heads/(\S{1,200})")
-# --restricted skips the user settings that carry the credential rails; the turn runs in the docs repo.
 QUICK_LINKED_THREADS = 2  # Slack thread links in a message that are read for a quick turn
 QUICK_LINKED_THREAD_BYTES = 32_768  # per linked thread; the newest messages are kept
 # A Slack permalink as chat.getPermalink writes it; Slack escapes "&" as "&amp;" in message text.
@@ -2152,7 +2198,6 @@ _SLACK_LINK_RE = re.compile(
     r"(\?[A-Za-z0-9_.=&;%-]{0,200})?(?![A-Za-z0-9_/])"
 )
 _SLACK_TS_RE = re.compile(r"[0-9]{1,14}\.[0-9]{6}")
-_SLACK_CHANNEL_RE = re.compile(r"[CDG][A-Z0-9]{2,20}")
 
 
 @dataclass(frozen=True)
@@ -2201,16 +2246,27 @@ def slack_permalinks(text: str, limit: int = QUICK_LINKED_THREADS) -> list[Slack
     return links
 
 
+_MESSAGE_HEADER_RE = re.compile(r"^\[\d+\.\d+\] ", re.MULTILINE)
+
+
 def newest_within(text: str, limit: int) -> tuple[str, bool]:
-    """The tail of a chronological transcript within ``limit`` bytes, cut at a line start; and whether it was cut."""
+    """The tail of a chronological transcript within ``limit`` bytes, starting at a message; and whether it was cut.
+
+    A message starts at a ``[<ts>] `` line, as fetch_channel_history writes them.
+    """
     data = text.encode("utf-8")
     if len(data) <= limit:
         return text, False
-    tail = data[-limit:].decode("utf-8", errors="ignore")
-    cut = tail.find("\n")
-    return (tail[cut + 1:] if cut >= 0 else tail), True
+    start = len(data) - max(limit, 0)
+    tail = data[start:].decode("utf-8", errors="ignore")
+    # A header at the very start of the tail counts only when the cut fell just after a newline.
+    header = _MESSAGE_HEADER_RE.search(tail, 0 if data[start - 1:start] == b"\n" else 1)
+    if header is not None:
+        return tail[header.start():], True
+    return tail, True
 
 
+# --restricted skips the user settings that carry the credential rails; the turn runs in the docs repo.
 QUICK_DENY_RULES = (
     "Read(**/.envrc)", "Read(**/.env)", "Read(**/.env.*)", "Read(**/*.env)", "Read(**/*_env_file.txt)",
     "Read(**/application*.yml)", "Read(**/application*.yaml)", "Read(**/*.pem)", "Read(**/*.key)",
