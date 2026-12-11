@@ -2,6 +2,7 @@ import dataclasses
 import fnmatch
 import re
 import json
+import sys
 import os
 from pathlib import Path
 import subprocess
@@ -1270,6 +1271,38 @@ class PreflightTest(unittest.TestCase):
             with self.assertRaisesRegex(SafetyError, "protected path"):
                 validate_codex_runtime(home=home, env={}, protected=protected)
 
+            # Entries it cannot judge are refused, never treated as carve-outs.
+            for grants in ('":root" = "write"', f'"{home}" = {{ "." = "write" }}',
+                           f'"{home}/.cache" = "read-write"', '"../.." = "write"'):
+                with self.subTest(grants=grants):
+                    self._profile(home, grants)
+                    with self.assertRaisesRegex(SafetyError, "cannot judge"):
+                        validate_codex_runtime(home=home, env={}, protected=protected)
+
+            # A write root that reaches a protected path through a symlink.
+            (home / "Downloads").mkdir()
+            (home / "Downloads" / "link").symlink_to(home / ".claude", target_is_directory=True)
+            self._profile(home, f'"{home}/Downloads/link" = "write"')
+            with self.assertRaisesRegex(SafetyError, "protected path"):
+                validate_codex_runtime(home=home, env={}, protected=protected)
+
+            if sys.platform == "darwin":
+                self._profile(home, f'"{home}/.CLAUDE" = "write"')
+                with self.assertRaisesRegex(SafetyError, "protected path"):
+                    validate_codex_runtime(home=home, env={}, protected=protected)
+
+            profile = self._profile(home, f'"{home}/.cache" = "write"')
+            for extra in ('sandbox_mode = "danger-full-access"\n', ""):
+                text = profile.read_text()
+                if extra:
+                    profile.write_text(extra + text)
+                else:
+                    profile.write_text(text.replace('extends = ":workspace"', 'extends = "wide"'))
+                with self.subTest(extra=extra or "extends"):
+                    with self.assertRaisesRegex(SafetyError, "sandbox mode or base"):
+                        validate_codex_runtime(home=home, env={}, protected=protected)
+                profile = self._profile(home, f'"{home}/.cache" = "write"')
+
             self._profile(home, "not toml at all = = =")
             with self.assertRaisesRegex(SafetyError, "cannot be read"):
                 validate_codex_runtime(home=home, env={}, protected=protected)
@@ -1289,6 +1322,17 @@ class PreflightTest(unittest.TestCase):
 
             rails.write_text("{broken")
             self.assertIn(home / ".claude", codex_protected_paths(home=home, workspace_root=workspace))
+
+            # A string where a list belongs adds nothing (iterating it would protect home itself).
+            rails.write_text(json.dumps({"agent_home": {"exceptions": ".aws"}}))
+            self.assertNotIn(home, codex_protected_paths(home=home, workspace_root=workspace))
+            self.assertNotIn(home / "a", codex_protected_paths(home=home, workspace_root=workspace))
+
+            # Without rails.json the built-in list still covers what runs on the agent's behalf.
+            rails.unlink()
+            fallback = codex_protected_paths(home=home, workspace_root=workspace)
+            for item in (".zshrc", ".config/gh", ".netrc", "Library/LaunchAgents", "scripts", ".codex"):
+                self.assertIn(home / item, fallback)
 
 
 class ReviewOnlyRoomTest(unittest.TestCase):

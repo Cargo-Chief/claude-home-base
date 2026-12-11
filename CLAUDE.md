@@ -227,6 +227,10 @@ preflight. Keep broadly useful transport improvements separable so they can be p
   sites; `bundle_guard.py` counts a pending release as freed (`freeing` in `_check_bundle_binding`).
   It never touches the worktree, and it and `--list-bundles` see only state files this Unix principal
   owns, so an agent never releases another agent's bundle. See README
+- `validate_codex_runtime(protected=...)` is the Codex fallback's sandbox gate: the work-turn call
+  passes `_codex_protected()`, the review call `()` (reviews run under `cc_review`), and
+  `test_bot_structure` requires the keyword at every call. `CODEX_PROTECTED_HOME_PATHS` copies the
+  kit's `agent_home.exceptions`; change them together. See README
 - The headless browser is `mcp/playwright/` (pinned, `npm ci` per checkout) wired in by
   `cargo_chief_safety.browser_mcp_config`, `BROWSER_DENY_RULES` and the `browser_guard.py` hook.
   A pin bump changes `BROWSER_MCP_REVIEWED_VERSION` with the regenerated lockfile, after

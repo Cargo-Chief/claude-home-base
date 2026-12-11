@@ -2884,8 +2884,10 @@ def _codex_protected() -> list[Path]:
 
 
 def _codex_review_ready() -> bool:
+    # A review runs under its own cc_review permissions (review_fallback), not the profile's table,
+    # so only the CLI and profile are checked here.
     try:
-        validate_codex_runtime(protected=_codex_protected())
+        validate_codex_runtime(protected=())
     except SafetyError as exc:
         logger.warning(f"Codex review unavailable: {exc}")
         return False

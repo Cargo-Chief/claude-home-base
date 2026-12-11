@@ -1286,11 +1286,20 @@ def build_codex_command(
 
 
 def _profile_path(value: str) -> Path:
-    return Path(os.path.normpath(os.path.expanduser(value)))
+    """Canonical form for comparison: resolved through symlinks, and case-folded on macOS, whose
+    default volume is case-insensitive."""
+    resolved = os.path.realpath(os.path.expanduser(value))
+    return Path(resolved.casefold() if sys.platform == "darwin" else resolved)
 
 
 def _covers(base: Path, path: Path) -> bool:
     return path == base or base in path.parents
+
+
+# Values that can only narrow access. Anything else that is not "write" is refused, not guessed at.
+_CODEX_NARROWING = ("read", "none", "deny")
+_CODEX_SANDBOX_MODES = (None, "read-only", "workspace-write")
+_CODEX_BASES = (None, ":read-only", ":workspace")
 
 
 def codex_profile_unprotected(profile: Path, protected: Iterable[Path]) -> list[Path]:
@@ -1303,27 +1312,36 @@ def codex_profile_unprotected(profile: Path, protected: Iterable[Path]) -> list[
         import tomllib
         data = tomllib.loads(profile.read_text())
         name = data["default_permissions"]
-        filesystem = data["permissions"][name]["filesystem"]
+        table = data["permissions"][name]
+        filesystem = table["filesystem"]
     except Exception as exc:
         raise SafetyError("Codex fallback profile cannot be read; run agent-kit setup") from exc
     if not isinstance(filesystem, dict):
         raise SafetyError("Codex fallback profile has no filesystem table; run agent-kit setup")
+    if data.get("sandbox_mode") not in _CODEX_SANDBOX_MODES or table.get("extends") not in _CODEX_BASES:
+        raise SafetyError("Codex fallback profile widens its sandbox mode or base; run agent-kit setup")
     writes, carve_outs = [], []
     for key, access in filesystem.items():
-        if not isinstance(key, str) or key.startswith(":"):
+        if not isinstance(key, str) or not isinstance(access, str):
+            raise SafetyError("Codex fallback profile has an entry the harness cannot judge; run agent-kit setup")
+        if access in _CODEX_NARROWING:
+            if not key.startswith(":"):
+                carve_outs.append(_profile_path(key))
             continue
-        (writes if access == "write" else carve_outs).append(_profile_path(key))
+        if access != "write" or key.startswith(":") or not os.path.isabs(os.path.expanduser(key)):
+            raise SafetyError("Codex fallback profile has an entry the harness cannot judge; run agent-kit setup")
+        writes.append(_profile_path(key))
     unprotected = []
-    for path in protected:
-        path = _profile_path(str(path))
+    for original in protected:
+        path = _profile_path(str(original))
         if any(_covers(path, w) and w != path for w in writes):
-            unprotected.append(path)
+            unprotected.append(Path(original))
             continue
         write = max((w for w in writes if _covers(w, path)), key=lambda w: len(w.parts), default=None)
         if write is None:
             continue
         if not any(_covers(c, path) and len(c.parts) > len(write.parts) for c in carve_outs):
-            unprotected.append(path)
+            unprotected.append(Path(original))
     return unprotected
 
 
@@ -1353,12 +1371,15 @@ def validate_codex_runtime(
     return profile
 
 
-# Home paths a Codex turn must never write, beyond the kit's own agent-home exception list.
+# Home paths a Codex turn must never write. A copy of the kit's agent_home.exceptions, so an
+# unreadable rails.json still protects all of them; the kit list is added on top at run time.
 CODEX_PROTECTED_HOME_PATHS = (
-    ".aws", ".config/cargo-chief", ".ssh", ".gitconfig", ".config/git",
+    ".aws", ".config/cargo-chief", ".config/gh", ".ssh", ".netrc", ".git-credentials",
     ".local/share/cargo-chief/identity/principles.md", ".local/state/cargo-chief",
-    ".local/share/cargo-chief/home-base-venv", ".local/bin", ".local/lib",
-    ".claude", ".claude.json",
+    ".claude", ".claude.json", ".codex", ".gitconfig", ".config/git", ".config/direnv",
+    ".zshrc", ".zshenv", ".zprofile", ".zlogin", ".zlogout", ".bashrc", ".bash_profile",
+    ".bash_login", ".bash_logout", ".profile", ".local/share/cargo-chief/home-base-venv",
+    ".local/bin", ".local/lib", "Library/LaunchAgents", "scripts",
 )
 
 
@@ -1368,15 +1389,18 @@ def codex_protected_paths(
     workspace_root: Path,
     extra: Iterable[Path] = (),
 ) -> list[Path]:
-    """Everything a Codex turn may not write: the workspace (cwd write comes from the profile's
-    ``:workspace``), the built-in home list, the kit's ``agent_home.exceptions`` and ``extra``."""
+    """Everything a Codex turn's own write roots may not reach: the workspace, the built-in home
+    list, the kit's ``agent_home.exceptions`` and ``extra``. The ``:workspace`` base grants the turn's
+    cwd, which the harness picks; that is not a write root here."""
     relative = set(CODEX_PROTECTED_HOME_PATHS)
     rails = workspace_root / "agent-kit" / "permissions" / "rails.json"
     try:
         exceptions = json.loads(rails.read_text()).get("agent_home", {}).get("exceptions", [])
-        relative.update(e for e in exceptions if isinstance(e, str) and e and not e.startswith("/"))
     except (OSError, ValueError, AttributeError):
-        pass
+        exceptions = []
+    if isinstance(exceptions, list):
+        relative.update(e for e in exceptions
+                        if isinstance(e, str) and e.strip("/.") and not e.startswith("/") and ".." not in e)
     return [workspace_root, *(home / item for item in sorted(relative)), *extra]
 
 
