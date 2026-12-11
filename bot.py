@@ -5927,6 +5927,14 @@ def health():
     return jsonify({"status": "ok", "bot": "ai-employee"})
 
 
+def _is_direct_local_request() -> bool:
+    """Localhost and not relayed by the Cloudflare tunnel, which reaches Flask from loopback
+    but always stamps these headers; the same-machine CLI never sends them."""
+    if request.remote_addr not in ("127.0.0.1", "::1"):
+        return False
+    return not any(h in request.headers for h in ("Cf-Connecting-Ip", "Cf-Ray", "X-Forwarded-For"))
+
+
 @flask_app.route("/internal/forward", methods=["POST"])
 def register_forward_endpoint():
     """Register a cross-thread forward. Called by `bot.py --send --forward-to`.
@@ -5935,7 +5943,7 @@ def register_forward_endpoint():
     a live target or validates the exact saved escalation source, then persists
     the terminal one-shot route to forwards.json.
     """
-    if request.remote_addr not in ("127.0.0.1", "::1"):
+    if not _is_direct_local_request():
         return jsonify({"error": "forbidden"}), 403
     data = request.get_json(silent=True) or {}
     from_channel = data.get("from_channel")
