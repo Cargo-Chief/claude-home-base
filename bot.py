@@ -2444,8 +2444,10 @@ def _register_forward_via_server(
     req = urllib.request.Request(
         url, data=payload, headers={"Content-Type": "application/json"}, method="POST",
     )
+    # No proxy: a relay's X-Forwarded-For would make /internal/forward refuse the call.
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     try:
-        with urllib.request.urlopen(req, timeout=5) as resp:
+        with opener.open(req, timeout=5) as resp:
             if resp.status != 200:
                 body = resp.read().decode(errors="replace")
                 logger.error(f"Forward registration failed: {resp.status} {body}")
@@ -5928,11 +5930,17 @@ def health():
 
 
 def _is_direct_local_request() -> bool:
-    """Localhost and not relayed by the Cloudflare tunnel, which reaches Flask from loopback
-    but always stamps these headers; the same-machine CLI never sends them."""
+    """The same-machine CLI: a loopback peer naming a loopback Host, without the headers the
+    Cloudflare tunnel (which also connects from loopback) or a browser always adds."""
     if request.remote_addr not in ("127.0.0.1", "::1"):
         return False
-    return not any(h in request.headers for h in ("Cf-Connecting-Ip", "Cf-Ray", "X-Forwarded-For"))
+    host = (request.host or "").lower()
+    name = host[1:host.find("]")] if host.startswith("[") else host.rsplit(":", 1)[0]
+    if name not in ("127.0.0.1", "::1", "localhost"):
+        return False
+    return not any(
+        h in request.headers for h in ("Cf-Connecting-Ip", "Cf-Ray", "X-Forwarded-For", "Origin")
+    )
 
 
 @flask_app.route("/internal/forward", methods=["POST"])
