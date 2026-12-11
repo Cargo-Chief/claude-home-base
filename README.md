@@ -28,6 +28,9 @@ exactly one `https://github.com/Cargo-Chief/<repo>/pull/<n>` link starts a fresh
 authority, and the turn gets a read/PR-write GitHub token request, no AWS variables or Slack
 secrets, and extra deny rules. It never resumes, steers, escalates or registers a reply route, and
 `bot.py --escalate`, `--forward-to` and `/internal/forward` refuse review-only rooms server-side.
+`/internal/forward` answers only the same-machine CLI: a loopback peer with a loopback `Host`, and none
+of `Cf-Connecting-Ip`, `Cf-Ray`, `X-Forwarded-For` or `Origin`, so tunnel, proxy and browser traffic
+gets 403 (`_is_direct_local_request`).
 Before the turn the harness refuses the agent's own PRs (`peer_review.self_github_login`), PRs that
 are not open, PRs it cannot look up, a GitHub wrapper too old to downscope its token, an unreadable
 cap record, and PRs past twice `peer_review.max_reviews_per_pr` (default 3, range 1–10) started
