@@ -34,6 +34,20 @@ class BotTurnStructureTest(unittest.TestCase):
         # and a review on Codex does not delegate.
         self.assertEqual(["str(DELEGATE_TIMEOUT)"], values)
 
+    def test_every_codex_runtime_check_passes_the_protected_paths(self):
+        tree = ast.parse(
+            (Path(__file__).parents[1] / "bot.py").read_text(encoding="utf-8")
+        )
+        calls = [
+            node for node in ast.walk(tree)
+            if isinstance(node, ast.Call) and getattr(node.func, "id", "") == "validate_codex_runtime"
+        ]
+
+        # A call without them would accept a profile that lets Codex write home-base's own code.
+        self.assertGreaterEqual(len(calls), 2)
+        for call in calls:
+            self.assertIn("protected", [keyword.arg for keyword in call.keywords], ast.unparse(call))
+
     def _function(self, name):
         tree = ast.parse(
             (Path(__file__).parents[1] / "bot.py").read_text(encoding="utf-8")

@@ -112,6 +112,7 @@ from cargo_chief_safety import (
     work_snapshot,
     validate_parking_claim,
     validate_codex_runtime,
+    codex_protected_paths,
     write_private_json,
 )
 from agent_identity import canonical_identity_root, load_identity_context, validate_store
@@ -2616,7 +2617,7 @@ def _run_openai_fallback(
     ``resume_only`` (a review notice) raises ``_NoLiveSession`` unless the thread's recorded Codex
     session resumes in this cwd as ``user_id``. ``record_user=False`` keeps the recorded person.
     """
-    validate_codex_runtime()
+    validate_codex_runtime(protected=_codex_protected())
     for warning in preflight_room(policy):
         logger.warning(f"Cargo Chief fallback preflight: {warning}")
     workspace = prepare_thread_workspace(
@@ -2873,9 +2874,18 @@ def _review_provider(thread_ts: str) -> str:
     ) else "claude"
 
 
+def _codex_protected() -> list[Path]:
+    """What a Codex turn's profile must not let it write: the workspace, the agent-home exceptions,
+    the harness runtime state, the credential env file and this interpreter."""
+    return codex_protected_paths(
+        home=Path.home(), workspace_root=WORKSPACE_ROOT,
+        extra=(RUNTIME_POLICY.root, ENV_FILE, Path(sys.prefix)),
+    )
+
+
 def _codex_review_ready() -> bool:
     try:
-        validate_codex_runtime()
+        validate_codex_runtime(protected=_codex_protected())
     except SafetyError as exc:
         logger.warning(f"Codex review unavailable: {exc}")
         return False

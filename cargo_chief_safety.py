@@ -1285,12 +1285,56 @@ def build_codex_command(
     ]
 
 
+def _profile_path(value: str) -> Path:
+    return Path(os.path.normpath(os.path.expanduser(value)))
+
+
+def _covers(base: Path, path: Path) -> bool:
+    return path == base or base in path.parents
+
+
+def codex_profile_unprotected(profile: Path, protected: Iterable[Path]) -> list[Path]:
+    """The protected paths a Codex write root reaches: one inside the path, or one over it with no
+    deeper read carve-out (principles.md inside the writable identity directory).
+
+    A stale or hand-widened profile must not reach a Codex turn.
+    """
+    try:
+        import tomllib
+        data = tomllib.loads(profile.read_text())
+        name = data["default_permissions"]
+        filesystem = data["permissions"][name]["filesystem"]
+    except Exception as exc:
+        raise SafetyError("Codex fallback profile cannot be read; run agent-kit setup") from exc
+    if not isinstance(filesystem, dict):
+        raise SafetyError("Codex fallback profile has no filesystem table; run agent-kit setup")
+    writes, carve_outs = [], []
+    for key, access in filesystem.items():
+        if not isinstance(key, str) or key.startswith(":"):
+            continue
+        (writes if access == "write" else carve_outs).append(_profile_path(key))
+    unprotected = []
+    for path in protected:
+        path = _profile_path(str(path))
+        if any(_covers(path, w) and w != path for w in writes):
+            unprotected.append(path)
+            continue
+        write = max((w for w in writes if _covers(w, path)), key=lambda w: len(w.parts), default=None)
+        if write is None:
+            continue
+        if not any(_covers(c, path) and len(c.parts) > len(write.parts) for c in carve_outs):
+            unprotected.append(path)
+    return unprotected
+
+
 def validate_codex_runtime(
     *,
     home: Path | None = None,
     env: Mapping[str, str] = os.environ,
+    protected: Iterable[Path] = (),
 ) -> Path:
-    """Fail closed unless the CLI and kit-generated Cargo Chief profile exist."""
+    """Fail closed unless the CLI and kit-generated Cargo Chief profile exist, and the profile lets
+    Codex write none of ``protected``."""
     if shutil.which("codex") is None:
         raise SafetyError("Codex fallback CLI is not installed on PATH")
     codex_home = Path(env.get("CODEX_HOME") or home or Path.home()).expanduser()
@@ -1299,7 +1343,41 @@ def validate_codex_runtime(
     profile = codex_home / "cargo-chief.config.toml"
     if not profile.is_file() or profile.is_symlink():
         raise SafetyError("Codex fallback profile is missing or unsafe; run agent-kit setup")
+    protected = list(protected)
+    if protected:
+        exposed = codex_profile_unprotected(profile, [*protected, codex_home])
+        if exposed:
+            raise SafetyError(
+                "Codex fallback profile lets Codex write a protected path; run agent-kit setup: "
+                + ", ".join(str(path) for path in exposed))
     return profile
+
+
+# Home paths a Codex turn must never write, beyond the kit's own agent-home exception list.
+CODEX_PROTECTED_HOME_PATHS = (
+    ".aws", ".config/cargo-chief", ".ssh", ".gitconfig", ".config/git",
+    ".local/share/cargo-chief/identity/principles.md", ".local/state/cargo-chief",
+    ".local/share/cargo-chief/home-base-venv", ".local/bin", ".local/lib",
+    ".claude", ".claude.json",
+)
+
+
+def codex_protected_paths(
+    *,
+    home: Path,
+    workspace_root: Path,
+    extra: Iterable[Path] = (),
+) -> list[Path]:
+    """Everything a Codex turn may not write: the workspace (cwd write comes from the profile's
+    ``:workspace``), the built-in home list, the kit's ``agent_home.exceptions`` and ``extra``."""
+    relative = set(CODEX_PROTECTED_HOME_PATHS)
+    rails = workspace_root / "agent-kit" / "permissions" / "rails.json"
+    try:
+        exceptions = json.loads(rails.read_text()).get("agent_home", {}).get("exceptions", [])
+        relative.update(e for e in exceptions if isinstance(e, str) and e and not e.startswith("/"))
+    except (OSError, ValueError, AttributeError):
+        pass
+    return [workspace_root, *(home / item for item in sorted(relative)), *extra]
 
 
 def _git(repo: Path, *args: str) -> str:

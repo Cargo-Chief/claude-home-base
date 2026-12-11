@@ -74,6 +74,7 @@ from cargo_chief_safety import (
     validate_secret_env_path,
     validate_existing_thread_workspace,
     validate_codex_runtime,
+    codex_protected_paths,
     write_private_json,
 )
 
@@ -1225,6 +1226,69 @@ class PreflightTest(unittest.TestCase):
                 profile.parent.mkdir()
                 profile.write_text("generated profile\n")
                 self.assertEqual(profile, validate_codex_runtime(home=home, env={}))
+
+    def _profile(self, home: Path, grants: str) -> Path:
+        profile = home / ".codex" / "cargo-chief.config.toml"
+        profile.parent.mkdir(exist_ok=True)
+        profile.write_text(
+            'default_permissions = "cargo-chief"\n\n[permissions.cargo-chief]\n'
+            'extends = ":workspace"\nfilesystem = { ' + grants + " }\n")
+        return profile
+
+    def test_codex_runtime_refuses_a_profile_that_lets_codex_write_a_protected_path(self):
+        with tempfile.TemporaryDirectory() as temp, \
+                mock.patch("cargo_chief_safety.shutil.which", return_value="/bin/codex"):
+            home = Path(temp)
+            workspace = home / "Code" / "cargo_chief"
+            protected = codex_protected_paths(home=home, workspace_root=workspace,
+                                              extra=(home / "venv",))
+
+            # The kit's profile: narrow write roots, principles.md carved back to read.
+            self._profile(home, (
+                f'"{home}/.cache" = "write", '
+                f'"{home}/.local/share/cargo-chief/identity" = "write", '
+                f'"{home}/.local/share/cargo-chief/identity/principles.md" = "read"'))
+            validate_codex_runtime(home=home, env={}, protected=protected)
+
+            # A write root over all of home exposes everything it holds.
+            self._profile(home, f'"{home}" = "write", "{home}/.aws" = "read"')
+            with self.assertRaisesRegex(SafetyError, "protected path") as caught:
+                validate_codex_runtime(home=home, env={}, protected=protected)
+            message = str(caught.exception)
+            for exposed in (workspace, home / ".claude", home / ".codex", home / "venv",
+                            home / ".local/state/cargo-chief"):
+                self.assertIn(str(exposed), message)
+            self.assertNotIn(f"{home / '.aws'},", message + ",")
+
+            # The identity directory without its principles.md carve-out.
+            self._profile(home, f'"{home}/.local/share/cargo-chief/identity" = "write"')
+            with self.assertRaisesRegex(SafetyError, "principles.md"):
+                validate_codex_runtime(home=home, env={}, protected=protected)
+
+            # A carve-out SHALLOWER than the write root does not protect it.
+            self._profile(home, f'"{home}/.claude/skills" = "write", "{home}/.claude" = "read"')
+            with self.assertRaisesRegex(SafetyError, "protected path"):
+                validate_codex_runtime(home=home, env={}, protected=protected)
+
+            self._profile(home, "not toml at all = = =")
+            with self.assertRaisesRegex(SafetyError, "cannot be read"):
+                validate_codex_runtime(home=home, env={}, protected=protected)
+
+    def test_codex_protected_paths_include_the_kit_exceptions(self):
+        with tempfile.TemporaryDirectory() as temp:
+            home = Path(temp) / "home"
+            workspace = Path(temp) / "ws"
+            rails = workspace / "agent-kit" / "permissions" / "rails.json"
+            rails.parent.mkdir(parents=True)
+            rails.write_text(json.dumps({"agent_home": {"exceptions": ["scripts", "/abs", ""]}}))
+            paths = codex_protected_paths(home=home, workspace_root=workspace)
+            self.assertIn(workspace, paths)
+            self.assertIn(home / "scripts", paths)
+            self.assertIn(home / ".claude", paths)
+            self.assertNotIn(Path("/abs"), paths)
+
+            rails.write_text("{broken")
+            self.assertIn(home / ".claude", codex_protected_paths(home=home, workspace_root=workspace))
 
 
 class ReviewOnlyRoomTest(unittest.TestCase):
