@@ -626,6 +626,7 @@ class RunQuickTurnTest(unittest.TestCase):
 
 	def test_the_audit_line_keeps_its_old_prefix_and_appends_timings_and_sizes(self):
 		self.ns["_identity_prompt"] = lambda: "I am Ned."
+		self.ns["_quick_linked_threads"] = lambda text, channel, cancelled: [{"thread_link": "https://x/2"}]
 		self.assertEqual("answered", self.run_turn())
 		line = self.audit_line()
 		self.assertTrue(line.startswith("QUICK_TURN | CHANNEL:C1 | THREAD:1.0 | USER:UKIRK | OUTCOME:answered | "))
@@ -685,6 +686,32 @@ class RunQuickTurnTest(unittest.TestCase):
 		parts = dict(part.split("=") for part in self.fields(self.audit_line())["PARTS"].split(","))
 		self.assertEqual("-", parts["task"])
 		self.assertEqual("-", parts["posts"])
+
+	def test_a_part_that_cannot_be_measured_never_changes_the_outcome(self):
+		self.ns["json"] = mock.MagicMock(dumps=mock.MagicMock(side_effect=RecursionError("deep")))
+		self.ns["quick_context"] = lambda *args, **kwargs: "CARGO_CHIEF_QUICK_CONTEXT {}"
+		self.assertEqual("answered", self.run_turn())
+		fields = self.fields(self.audit_line())
+		self.assertEqual("answered", fields["OUTCOME"])
+		self.assertIn("snapshot=?", fields["PARTS"])
+
+	def test_empty_task_and_links_are_dashed_like_the_context_omits_them(self):
+		self.ns["thread_bundle_task"] = lambda root, channel, thread: {}
+		self.run_turn()
+		parts = dict(part.split("=") for part in self.fields(self.audit_line())["PARTS"].split(","))
+		self.assertEqual(("-", "-"), (parts["task"], parts["linked"]))
+		self.assertTrue(parts["posts"].isdigit())
+
+	def test_a_failed_spawn_logs_no_run_time(self):
+		def fail(cmd, **kwargs):
+			raise FileNotFoundError("claude")
+
+		self.ns["subprocess"].Popen = fail
+		self.assertEqual("handoff", self.run_turn())
+		fields = self.fields(self.audit_line())
+		self.assertEqual("failed_FileNotFoundError", fields["OUTCOME"])
+		self.assertEqual("-", fields["RUN"])
+		self.assertNotEqual("-", fields["LOOKUP"])
 
 	def test_an_exception_still_logs_the_fields(self):
 		self.ns["build_quick_command"] = mock.MagicMock(side_effect=RuntimeError("boom"))

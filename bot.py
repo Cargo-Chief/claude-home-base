@@ -3422,7 +3422,8 @@ def _quick_part_size(part) -> str:
         return "-"
     try:
         return str(len(json.dumps(part, indent=1, default=str)))
-    except (TypeError, ValueError):
+    except Exception:
+        # Measuring must never change the turn's outcome.
         return "?"
 
 
@@ -3468,8 +3469,9 @@ def _run_quick_turn(*, lane, channel: str, thread_ts: str, user_id: str, room_po
         context = quick_context(snapshot, found, thread_task=thread_task, own_posts=own_posts,
                                 live_sessions=live_sessions, linked_threads=linked_threads)
         stats["CONTEXT_CHARS"] = len(context)
-        parts = (("snapshot", snapshot), ("lookups", found if lookups else None), ("task", thread_task),
-                 ("posts", own_posts), ("sessions", live_sessions), ("linked", linked_threads))
+        # Dash exactly the parts quick_context leaves out.
+        parts = (("snapshot", snapshot), ("lookups", found if lookups else None), ("task", thread_task or None),
+                 ("posts", own_posts), ("sessions", live_sessions), ("linked", linked_threads or None))
         stats["PARTS"] = ",".join(f"{name}={_quick_part_size(part)}" for name, part in parts)
         if cancelled.is_set():
             outcome = "stopped"
@@ -3477,9 +3479,9 @@ def _run_quick_turn(*, lane, channel: str, thread_ts: str, user_id: str, room_po
         identity = _identity_prompt()
         stats["IDENTITY_CHARS"] = len(identity)
         cmd = build_quick_command(lane, identity_prompt=identity)
-        spawned = time.perf_counter()
         proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                 text=True, cwd=root / "docs", env=env, start_new_session=True)
+        spawned = time.perf_counter()
         deadline = time.monotonic() + lane.timeout
         stdout, pending = None, f"{prompt}\n\n{context}"
         while stdout is None:
@@ -3488,8 +3490,8 @@ def _run_quick_turn(*, lane, channel: str, thread_ts: str, user_id: str, room_po
             except subprocess.TimeoutExpired:
                 pending = None
                 if cancelled.is_set() or time.monotonic() >= deadline:
-                    stop_process_tree(proc)
                     ended = time.perf_counter()
+                    stop_process_tree(proc)
                     for pipe in (proc.stdout, proc.stdin):
                         try:
                             if pipe:
