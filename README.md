@@ -12,6 +12,23 @@ generated `AGENTS.md`, and a `CLAUDE.md` symlink to it. Room entries must explic
 root, permission mode, overlay, private escalation channel, primary model/effort, explicit OpenAI
 fallback, and role.
 
+The `docs` clone keeps itself current. At startup and then every 15 minutes
+(`DOCS_FETCH_INTERVAL`) the bot fetches `origin master` for each root a valid room entry names,
+through the GitHub App wrapper (`with_github_app_token.py`) with a read-only token request. It skips
+a root whose wrapper does not downscope tokens. SSH GitHub remotes are rewritten to https so the
+wrapper's token is used, never an ambient SSH key. After that fetch, and at each preflight, it
+fast-forwards local `master` to the local `origin/master` (`fast_forward_shared_clone`). A
+fast-forward runs only on a clean `master` whose HEAD is an ancestor of `origin/master`, holds
+`docs-ff.lock` in the clone's git dir (preflight's clean check runs under the same lock), and never
+resets, rebases, stashes or fetches. Harness git runs without repo hooks or fsmonitor and with only
+`PATH`, `HOME` and `LANG` from the bot's environment. A failed fetch or fast-forward logs a warning
+and the session starts anyway. `agent-kit` is never fast-forwarded: installed skills symlink into
+it, so updating it stays an operator step, and preflight only warns when it is behind.
+
+The bot executes the wrapper from the root's `docs` tree, as it already does for review and
+quick-lane lookups, so a merged change to `docs/scripts/ops/` runs in the bot within about 15
+minutes.
+
 A top-level `default_channel` entry, with the same required keys, serves every channel the app is
 invited to that has no `channels` entry of its own. It never applies to DMs, which use `dm_users`,
 and a default marked `review_only` is ignored. In a default-served channel the agent acts only on

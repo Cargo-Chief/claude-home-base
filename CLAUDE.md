@@ -240,3 +240,9 @@ preflight. Keep broadly useful transport improvements separable so they can be p
   It is wired in by `cargo_chief_safety.notion_mcp_config`, `NOTION_DENY_RULES` and the
   `notion_guard.py` hook, and shares one `--mcp-config` with the browser. A pin bump changes
   `NOTION_MCP_REVIEWED_VERSION` after re-checking the tool list. See README
+- The `docs` clone fast-forwards itself (`fast_forward_shared_clone`, under `docs-ff.lock` in its git
+  dir) at preflight and after the bot's periodic fetch (`_docs_fetch_loop`, `refresh_docs_clone`,
+  roots from `configured_roots`). `agent-kit` never does: skills symlink into it. Preflight and the
+  fast-forward run git through `_git` with `GIT_SAFE_OPTIONS` and `git_safe_env` (no hooks, no
+  fsmonitor, no token-bearing env), the fetch uses the same options and env, and it skips a wrapper
+  that fails `github_wrapper_downscopes`. Keep new git calls on those paths. See README
