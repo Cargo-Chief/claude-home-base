@@ -804,7 +804,8 @@ class DirectMessageTest(unittest.TestCase):
         self.assertEqual([], turns)
         self.assertIn("OUTCOME:idle", logs.output[-1])
         source = Path(review_turn.BOT).read_text(encoding="utf-8")
-        self.assertEqual(3, source.count("_thread_message_room("), "definition, start and re-check only")
+        self.assertEqual(4, source.count("_thread_message_room("),
+                         "definition, start, re-check and the PR wait room check (_pr_wait_room_ok) only")
 
 
 class ReviewFixTurnTest(unittest.TestCase):

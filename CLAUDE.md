@@ -116,8 +116,8 @@ preflight. Keep broadly useful transport improvements separable so they can be p
     `_claude_notice_user`; only `_notice_record_user` checks `saved_at`). `_thread_record_names` re-checks
     the record inside the turn lock on the live path and after every wait. The room is `_thread_message_room`: `_notice_room`
     or the same 1:1 DM whose counterpart (`_dm_counterpart`, fail closed) is the source person. Use it
-    only on the thread-message path, at start and in `_thread_message_still_admitted`; never widen
-    `_notice_room`, which review notices and eviction also read;
+    only on the thread-message path, at start, in `_thread_message_still_admitted` and in the PR
+    wait's `_pr_wait_room_ok`; never widen `_notice_room`, which review notices and eviction also read;
   - the `thread_message` bypasses in `process_message_async`, which share the notice wake path through
     `notice = review_notice or thread_message` (`resume_claude`, `existing_only`, `resume_only`,
     `notice_on_codex`, `woken`, the slot wait with `_thread_message_still_admitted`), plus its own
@@ -137,6 +137,25 @@ preflight. Keep broadly useful transport improvements separable so they can be p
   No chains holds against cooperative sessions only: every session shares one Unix user, so one can plant
   another thread's claim (the same limit as `handoff-claim.json` and the bot token, CN-9838). The target
   checks are the bound. Change them together. See README
+- A PR wait (`pr_waits.py`, thread-wake plan phase 3) wakes a thread when a PR it registered with
+  `--wait-pr` changes. The coupled pieces:
+  - the CLI (`register_wait`, `unregister_wait`, `list_waits_text`) and the woken-turn mark
+    (`_harness_woken_turn` around `process_message_async` in `_start_review_notice`,
+    `_run_thread_message` and `_run_pr_wake`; `clear_all_chained` at startup), which is how a woken turn
+    is refused a wait (no chains, cooperative sessions only, like the thread-message claim);
+  - `PrWaitMonitor` (poll, `compare`, stale notes, `_dispatch` with `WAKE_MIN_INTERVAL` and
+    `_thread_busy`) and `PrEventListener` (one subscription and `gh event listen` child per PR, each
+    through the wrapper), both driven by `_pr_wait_loop`;
+  - `_start_pr_wake`, which reuses the thread-message target rules (`thread_message_target_refusal`,
+    `_thread_message_room` via `_pr_wait_room_ok`, `_thread_resume_target`, `_live_session_for`) and
+    runs the turn as `thread_message={"pr_wake": ...}`. Every `thread_message` bypass in
+    `process_message_async` therefore covers it too; the pieces that switch on `pr_wake` are
+    `build_authority_envelope(pr_wake=...)` (operator, never approver), `_audit_notice`,
+    `_notice_idle_text`, the limit note (`PR_WAKE_LIMIT`) and the `pr_wake` prompt line in
+    `_build_harness_prompt`. A new `thread_message` site must not assume `message_from` is set.
+
+  Nothing GitHub wrote reaches a prompt: `snapshot` keeps ids and states, and the listener reads only
+  the event type. See README
 - One provider works a thread at a time. A Codex turn and a non-review Claude turn each hold the
   thread's turn lock (`_openai_turn_lock`) while they run. The Claude path takes it with
   `_take_thread_turn` (non-blocking, then a provider re-check) after its work slot and before any
