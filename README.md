@@ -873,7 +873,12 @@ runs on the new one. `provider openai new` keeps the OpenAI pin
 but discards that thread's saved Codex resume id, for explicit recovery from a rejected session.
 
 Fallback turns run as `codex --profile cargo-chief exec --json`: the generated Cargo Chief profile
-keeps the workspace sandbox, network policy and automatic approval reviewer active. The same
+keeps the workspace sandbox, network policy and automatic approval reviewer active. Before each
+turn `validate_codex_runtime` reads that profile and refuses it when a write root reaches a
+protected path (`codex_protected_paths`: the workspace, the harness state, venv and env file,
+`CODEX_HOME`, and the kit's agent-home exceptions), when an entry or the sandbox mode is one it
+cannot judge, or when it cannot be read. The fix it names is re-running agent-kit setup. Review
+turns run under their own `cc_review` table and check only that the CLI and profile exist. The same
 authenticated Slack authority envelope, autonomous overlay, working directory or bound bundle,
 private escalation route, parking claim and audit metadata are carried into the fallback turn.
 The OpenAI session id is persisted per Slack thread, so a thread that crosses providers remains on

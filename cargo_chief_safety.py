@@ -1285,12 +1285,74 @@ def build_codex_command(
     ]
 
 
+def _profile_path(value: str) -> Path:
+    """Canonical form for comparison: resolved through symlinks, and case-folded on macOS, whose
+    default volume is case-insensitive."""
+    resolved = os.path.realpath(os.path.expanduser(value))
+    return Path(resolved.casefold() if sys.platform == "darwin" else resolved)
+
+
+def _covers(base: Path, path: Path) -> bool:
+    return path == base or base in path.parents
+
+
+# Values that can only narrow access. Anything else that is not "write" is refused, not guessed at.
+_CODEX_NARROWING = ("read", "none", "deny")
+_CODEX_SANDBOX_MODES = (None, "read-only", "workspace-write")
+_CODEX_BASES = (None, ":read-only", ":workspace")
+
+
+def codex_profile_unprotected(profile: Path, protected: Iterable[Path]) -> list[Path]:
+    """The protected paths a Codex write root reaches: one inside the path, or one over it with no
+    deeper read carve-out (principles.md inside the writable identity directory).
+
+    A stale or hand-widened profile must not reach a Codex turn.
+    """
+    try:
+        import tomllib
+        data = tomllib.loads(profile.read_text())
+        name = data["default_permissions"]
+        table = data["permissions"][name]
+        filesystem = table["filesystem"]
+    except Exception as exc:
+        raise SafetyError("Codex fallback profile cannot be read; run agent-kit setup") from exc
+    if not isinstance(filesystem, dict):
+        raise SafetyError("Codex fallback profile has no filesystem table; run agent-kit setup")
+    if data.get("sandbox_mode") not in _CODEX_SANDBOX_MODES or table.get("extends") not in _CODEX_BASES:
+        raise SafetyError("Codex fallback profile widens its sandbox mode or base; run agent-kit setup")
+    writes, carve_outs = [], []
+    for key, access in filesystem.items():
+        if not isinstance(key, str) or not isinstance(access, str):
+            raise SafetyError("Codex fallback profile has an entry the harness cannot judge; run agent-kit setup")
+        if access in _CODEX_NARROWING:
+            if not key.startswith(":"):
+                carve_outs.append(_profile_path(key))
+            continue
+        if access != "write" or key.startswith(":") or not os.path.isabs(os.path.expanduser(key)):
+            raise SafetyError("Codex fallback profile has an entry the harness cannot judge; run agent-kit setup")
+        writes.append(_profile_path(key))
+    unprotected = []
+    for original in protected:
+        path = _profile_path(str(original))
+        if any(_covers(path, w) and w != path for w in writes):
+            unprotected.append(Path(original))
+            continue
+        write = max((w for w in writes if _covers(w, path)), key=lambda w: len(w.parts), default=None)
+        if write is None:
+            continue
+        if not any(_covers(c, path) and len(c.parts) > len(write.parts) for c in carve_outs):
+            unprotected.append(Path(original))
+    return unprotected
+
+
 def validate_codex_runtime(
     *,
     home: Path | None = None,
     env: Mapping[str, str] = os.environ,
+    protected: Iterable[Path] = (),
 ) -> Path:
-    """Fail closed unless the CLI and kit-generated Cargo Chief profile exist."""
+    """Fail closed unless the CLI and kit-generated Cargo Chief profile exist, and the profile lets
+    Codex write none of ``protected``."""
     if shutil.which("codex") is None:
         raise SafetyError("Codex fallback CLI is not installed on PATH")
     codex_home = Path(env.get("CODEX_HOME") or home or Path.home()).expanduser()
@@ -1299,7 +1361,47 @@ def validate_codex_runtime(
     profile = codex_home / "cargo-chief.config.toml"
     if not profile.is_file() or profile.is_symlink():
         raise SafetyError("Codex fallback profile is missing or unsafe; run agent-kit setup")
+    protected = list(protected)
+    if protected:
+        exposed = codex_profile_unprotected(profile, [*protected, codex_home])
+        if exposed:
+            raise SafetyError(
+                "Codex fallback profile lets Codex write a protected path; run agent-kit setup: "
+                + ", ".join(str(path) for path in exposed))
     return profile
+
+
+# Home paths a Codex turn must never write. A copy of the kit's agent_home.exceptions, so an
+# unreadable rails.json still protects all of them; the kit list is added on top at run time.
+CODEX_PROTECTED_HOME_PATHS = (
+    ".aws", ".config/cargo-chief", ".config/gh", ".ssh", ".netrc", ".git-credentials",
+    ".local/share/cargo-chief/identity/principles.md", ".local/state/cargo-chief",
+    ".claude", ".claude.json", ".codex", ".gitconfig", ".config/git", ".config/direnv",
+    ".zshrc", ".zshenv", ".zprofile", ".zlogin", ".zlogout", ".bashrc", ".bash_profile",
+    ".bash_login", ".bash_logout", ".profile", ".local/share/cargo-chief/home-base-venv",
+    ".local/bin", ".local/lib", "Library/LaunchAgents", "scripts",
+)
+
+
+def codex_protected_paths(
+    *,
+    home: Path,
+    workspace_root: Path,
+    extra: Iterable[Path] = (),
+) -> list[Path]:
+    """Everything a Codex turn's own write roots may not reach: the workspace, the built-in home
+    list, the kit's ``agent_home.exceptions`` and ``extra``. The ``:workspace`` base grants the turn's
+    cwd, which the harness picks; that is not a write root here."""
+    relative = set(CODEX_PROTECTED_HOME_PATHS)
+    rails = workspace_root / "agent-kit" / "permissions" / "rails.json"
+    try:
+        exceptions = json.loads(rails.read_text()).get("agent_home", {}).get("exceptions", [])
+    except (OSError, ValueError, AttributeError):
+        exceptions = []
+    if isinstance(exceptions, list):
+        relative.update(e for e in exceptions
+                        if isinstance(e, str) and e.strip("/.") and not e.startswith("/") and ".." not in e)
+    return [workspace_root, *(home / item for item in sorted(relative)), *extra]
 
 
 def _git(repo: Path, *args: str) -> str:

@@ -122,7 +122,7 @@ class Base(unittest.TestCase):
             run_codex_turn=self.run_codex,
             post_review=self.post_review,
             peer_review_config=lambda config: peer,
-            validate_codex_runtime=lambda: None,
+            validate_codex_runtime=lambda **_: None,
             TEMP_DIR=self.root / "tmp",
         )
 
@@ -199,7 +199,7 @@ class CodexReviewTest(Base):
         self.assertEqual("unavailable", self.review())
         self.assertEqual([], self.runs)
         self.result = CodexTurnResult(error="Codex fallback exited with status 1")
-        self.ns["validate_codex_runtime"] = lambda: None
+        self.ns["validate_codex_runtime"] = lambda **_: None
         self.write_request = False
         self.assertEqual("unavailable", self.review())
         self.assertEqual([], self.posted)
