@@ -472,6 +472,14 @@ class ResumedStartupResultTest(unittest.TestCase):
         self.assertEqual(1, len(ends), "only the reply's result ends the turn")
         self.assertEqual(["4"], posted)
 
+    def test_a_subagent_event_does_not_count_as_the_turns_output(self):
+        subagent = dict(assistant_text("internal"), parent_tool_use_id="toolu_1")
+        reply = {"type": "result", "subtype": "success", "is_error": False, "num_turns": 1, "result": "4",
+                 "session_id": "s-1"}
+        posted, ends = self.run_reader([subagent, self.startup_result(), assistant_text("4"), reply])
+        self.assertEqual(1, len(ends), "subagent chatter does not make the startup result an answer")
+        self.assertEqual(["4"], posted)
+
     def test_an_interrupted_turn_still_ends_on_its_empty_result(self):
         _, ends = self.run_reader([self.startup_result()], interrupting=True)
         self.assertEqual(1, len(ends))

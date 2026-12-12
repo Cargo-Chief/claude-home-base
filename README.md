@@ -353,16 +353,22 @@ relevance rule, quick lane, steering or handoff), and its envelope carries `turn
 the person's operator authority, never approval. A review, a turn home-base started (a restart or a
 continuation), a peer, notice, thread-message or forwarded turn, a process that may still be running,
 a thread someone stopped or whose bundle was handed off, a person or room that no longer qualifies,
-and a thread with neither a live process nor a saved session all stop and ask, as before
-(`TURN_LIMIT_RESUME` audit line). The Codex fallback's own hard limit does not continue.
-
-A resumed Claude process whose session ended with a background task still running emits a `result`
-with no model turn before it answers. The reader ignores such a result (`is_unanswered_result`: zero
-`num_turns`, no text, no error, no assistant event since the turn began, no interrupt pending), so the
-turn ends on its reply instead of finishing empty while the model is still working. Gate A also writes metadata-only audit records, removes stale temporary files
+and a thread with neither a live process nor a saved session all stop and ask, as before. Until the
+continuation's turn begins, a `stop` in the thread or the person's next message cancels it
+(`_limit_resumes`, `_register_quick_cancel`), and as it begins it checks the stop mark, the shutdown,
+and the person and room again (`_limit_resume_dropped`). With every session busy it queues like a
+handed-off message; while Claude is paused at its usage limit it is dropped with a note, since a Codex
+session never saw the stopped turn. Its journal entry replaces the stopped turn's, which stays recorded
+until then. `TURN_LIMIT_RESUME` audit lines record it as scheduled and any drop with its reason. The
+Codex fallback's own hard limit does not continue. Gate A also writes metadata-only audit records, removes stale temporary files
 at startup, and refuses file transfer or transcript search. Additional Slack threads wait behind
 the two active turns and start automatically when capacity is available; requests are not
 discarded at the session cap.
+
+A resumed Claude process whose session ended with a background task still running emits a `result`
+with no model turn before it answers. The reader ignores such a result (`is_unanswered_result`: zero
+`num_turns`, no text, no error, no main-loop assistant event since the turn began, no interrupt pending), so the
+turn ends on its reply instead of finishing empty while the model is still working.
 
 **Quick-answer lane.** With a `quick_lane` block in `model-config.json` (`model`, a Claude model;
 `effort`; optional `timeout`, 30–900 s, default 240), a person's message is first answered by a short
