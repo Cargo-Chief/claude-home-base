@@ -7,6 +7,7 @@ Claude process.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 import errno
 import fcntl
@@ -1408,18 +1409,43 @@ def codex_protected_paths(
     return [workspace_root, *(home / item for item in sorted(relative)), *extra]
 
 
+# Repo-local hooks and fsmonitor are agent-writable, so harness git never runs them.
+GIT_SAFE_OPTIONS = ("-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false")
+GIT_ENV_KEYS = ("PATH", "HOME", "LANG")
+
+
+def git_safe_env(base: Mapping[str, str] = os.environ) -> dict[str, str]:
+    """A minimal git environment: PATH, HOME and LANG only, never a token-bearing variable."""
+    result = {key: base[key] for key in GIT_ENV_KEYS if key in base}
+    result.update({"GIT_CONFIG_NOSYSTEM": "1", "GIT_TERMINAL_PROMPT": "0"})
+    return result
+
+
 def _git(repo: Path, *args: str, timeout: float | None = None) -> str:
     try:
-        result = subprocess.run(
-            ["git", "-C", str(repo), *args],
-            check=True,
-            capture_output=True,
+        proc = subprocess.Popen(
+            ["git", *GIT_SAFE_OPTIONS, "-C", str(repo), *args],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             text=True,
-            timeout=timeout,
+            env=git_safe_env(),
         )
-    except (OSError, subprocess.SubprocessError) as exc:
+    except OSError as exc:
         raise SafetyError(f"cannot inspect git checkout {repo}") from exc
-    return result.stdout.strip()
+    try:
+        stdout, _ = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired as exc:
+        # SIGTERM first so git can remove its own index.lock.
+        proc.terminate()
+        try:
+            proc.communicate(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.communicate()
+        raise SafetyError(f"cannot inspect git checkout {repo}") from exc
+    if proc.returncode:
+        raise SafetyError(f"cannot inspect git checkout {repo}")
+    return stdout.strip()
 
 
 DOCS_FF_LOCK_TIMEOUT = 5.0
@@ -1427,53 +1453,67 @@ DOCS_FF_GIT_TIMEOUT = 30.0
 DOCS_FF_LOCK_NAME = "docs-ff.lock"
 
 
-def fast_forward_shared_clone(repo: Path, *, lock_timeout: float | None = None) -> tuple[int, str]:
-    """Fast-forward a clean master clone to its local origin/master; return the commits moved and the new HEAD.
+class FastForwardLockError(SafetyError):
+    """The docs fast-forward lock could not be taken."""
 
-    Never fetches, resets or discards anything; any condition short of a clean fast-forward raises SafetyError.
-    """
+
+@contextmanager
+def _ff_lock(repo: Path, timeout: float | None = None):
     git_dir = Path(_git(repo, "rev-parse", "--absolute-git-dir"))
     try:
-        fd = os.open(git_dir / DOCS_FF_LOCK_NAME, os.O_RDWR | os.O_CREAT, 0o600)
+        fd = os.open(git_dir / DOCS_FF_LOCK_NAME, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
     except OSError as exc:
-        raise SafetyError("cannot open the fast-forward lock") from exc
+        raise FastForwardLockError("cannot open the fast-forward lock") from exc
     try:
-        deadline = time.monotonic() + (DOCS_FF_LOCK_TIMEOUT if lock_timeout is None else lock_timeout)
+        deadline = time.monotonic() + (DOCS_FF_LOCK_TIMEOUT if timeout is None else timeout)
         while True:
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 break
             except BlockingIOError:
                 if time.monotonic() >= deadline:
-                    raise SafetyError("timed out waiting for the fast-forward lock") from None
+                    raise FastForwardLockError("timed out waiting for the fast-forward lock") from None
                 time.sleep(0.05)
         try:
-            # Re-checked under the lock: another session may have moved or dirtied the clone.
-            if _git(repo, "branch", "--show-current") != "master":
-                raise SafetyError("clone is not on master")
-            if _git(repo, "status", "--porcelain"):
-                raise SafetyError("clone is not clean")
-            head = _git(repo, "rev-parse", "HEAD")
-            target = _git(repo, "rev-parse", "--verify", "origin/master^{commit}")
-            if head == target:
-                return 0, head
-            try:
-                _git(repo, "merge-base", "--is-ancestor", head, target)
-            except SafetyError:
-                raise SafetyError("local master is not an ancestor of origin/master") from None
-            behind = int(_git(repo, "rev-list", "--count", f"{head}..{target}") or "0")
-            _git(repo, "merge", "--ff-only", "--quiet", target, timeout=DOCS_FF_GIT_TIMEOUT)
-            return behind, target
+            yield
         finally:
             fcntl.flock(fd, fcntl.LOCK_UN)
     finally:
         os.close(fd)
 
 
-def _fast_forward_docs(repo: Path, name: str) -> bool:
+def _fast_forward_locked(repo: Path) -> tuple[int, str]:
+    # Re-checked under the lock: another session may have moved or dirtied the clone.
+    if _git(repo, "branch", "--show-current") != "master":
+        raise SafetyError("clone is not on master")
+    if _git(repo, "status", "--porcelain"):
+        raise SafetyError("clone is not clean")
+    head = _git(repo, "rev-parse", "HEAD")
+    target = _git(repo, "rev-parse", "--verify", "origin/master^{commit}")
+    if head == target:
+        return 0, head
+    try:
+        _git(repo, "merge-base", "--is-ancestor", head, target)
+    except SafetyError:
+        raise SafetyError("local master is not an ancestor of origin/master") from None
+    behind = int(_git(repo, "rev-list", "--count", f"{head}..{target}") or "0")
+    _git(repo, "merge", "--ff-only", "--quiet", target, timeout=DOCS_FF_GIT_TIMEOUT)
+    return behind, target
+
+
+def fast_forward_shared_clone(repo: Path, *, lock_timeout: float | None = None) -> tuple[int, str]:
+    """Fast-forward a clean master clone to its local origin/master; return the commits moved and the new HEAD.
+
+    Never fetches, resets or discards anything; any condition short of a clean fast-forward raises SafetyError.
+    """
+    with _ff_lock(repo, lock_timeout):
+        return _fast_forward_locked(repo)
+
+
+def _fast_forward_docs(repo: Path, name: str, *, locked: bool = False) -> bool:
     """Try the docs fast-forward; log the outcome and report whether the clone is now current."""
     try:
-        moved, head = fast_forward_shared_clone(repo)
+        moved, head = _fast_forward_locked(repo) if locked else fast_forward_shared_clone(repo)
     except (SafetyError, ValueError, OSError) as exc:
         logger.warning(f"{name} fast-forward skipped: {exc}")
         return False
@@ -1482,23 +1522,35 @@ def _fast_forward_docs(repo: Path, name: str) -> bool:
     return True
 
 
-def _check_shared_clone(repo: Path, name: str, *, fast_forward: bool = False) -> list[str]:
-    if not repo.is_dir():
-        raise SafetyError(f"{name} clone is missing: {repo}")
+def _inspect_shared_clone(repo: Path, name: str) -> tuple[list[str], int]:
     branch = _git(repo, "branch", "--show-current")
     if branch != "master":
         raise SafetyError(f"{name} clone is on {branch or 'detached HEAD'}, expected master")
     if _git(repo, "status", "--porcelain"):
         raise SafetyError(f"{name} clone is not clean")
-
-    warnings = []
     try:
-        behind = int(_git(repo, "rev-list", "--count", "HEAD..origin/master") or "0")
+        return [], int(_git(repo, "rev-list", "--count", "HEAD..origin/master") or "0")
     except (SafetyError, ValueError):
-        warnings.append(f"{name} local origin/master staleness could not be checked")
+        return [f"{name} local origin/master staleness could not be checked"], 0
+
+
+def _check_shared_clone(repo: Path, name: str, *, fast_forward: bool = False) -> list[str]:
+    if not repo.is_dir():
+        raise SafetyError(f"{name} clone is missing: {repo}")
+    if not fast_forward:
+        warnings, behind = _inspect_shared_clone(repo, name)
     else:
-        if behind and not (fast_forward and _fast_forward_docs(repo, name)):
-            warnings.append(f"{name} is {behind} commit(s) behind local origin/master")
+        try:
+            # Checked under the lock so a concurrent fast-forward never reads as a dirty clone.
+            with _ff_lock(repo):
+                warnings, behind = _inspect_shared_clone(repo, name)
+                if behind and _fast_forward_docs(repo, name, locked=True):
+                    behind = 0
+        except FastForwardLockError as exc:
+            logger.warning(f"{name} fast-forward skipped: {exc}")
+            warnings, behind = _inspect_shared_clone(repo, name)
+    if behind:
+        warnings.append(f"{name} is {behind} commit(s) behind local origin/master")
     return warnings
 
 
@@ -1695,40 +1747,51 @@ def github_wrapper_path(root: Path) -> Path:
 DOCS_FETCH_INTERVAL = 900
 DOCS_FETCH_TIMEOUT = 120
 DOCS_FETCH_TOKEN_PERMISSIONS = {"contents": "read"}
+# SSH remotes go over https so the wrapper's token is used, never an ambient SSH key; a stalled transfer aborts.
+DOCS_FETCH_GIT_OPTIONS = (
+    *GIT_SAFE_OPTIONS,
+    "-c", "url.https://github.com/.insteadOf=git@github.com:",
+    "-c", "url.https://github.com/.insteadOf=ssh://git@github.com/",
+    "-c", "protocol.ssh.allow=never",
+    "-c", "http.lowSpeedLimit=1000",
+    "-c", "http.lowSpeedTime=60",
+)
+WRAPPER_AUTH_FAILURE = "GitHub App authentication failed"
 
 
 def configured_roots(config: object) -> list[Path]:
-    """Every distinct workspace root a room in model-config.json names."""
+    """Every distinct root of a room entry that resolve_room_policy accepts."""
     if not isinstance(config, Mapping):
         return []
-    entries: list[object] = [config.get("default_channel")]
-    for section in ("channels", "dm_users"):
-        values = config.get(section)
-        if isinstance(values, Mapping):
-            entries.extend(values.values())
-    roots = {
-        Path(entry["root"]).expanduser().resolve()
-        for entry in entries
-        if isinstance(entry, Mapping) and isinstance(entry.get("root"), str) and entry["root"]
-    }
+    probes: list[tuple[str, str]] = []
+    channels = config.get("channels")
+    if isinstance(channels, Mapping):
+        probes.extend((str(channel), "") for channel in channels)
+    dm_users = config.get("dm_users")
+    if isinstance(dm_users, Mapping):
+        probes.extend(("D0", str(user)) for user in dm_users)
+    if isinstance(config.get("default_channel"), Mapping):
+        probes.append(("C0DEFAULTROOTPROBE", ""))
+    roots = set()
+    for channel, user in probes:
+        try:
+            roots.add(resolve_room_policy(dict(config), channel, user).root)
+        except (SafetyError, TypeError, ValueError, AttributeError):
+            continue
     return sorted(roots)
 
 
 def docs_fetch_command(root: Path, python: str) -> list[str]:
     return [
         python, str(github_wrapper_path(root)), "--",
-        "git", "-C", str(root / "docs"), "fetch", "--quiet", "origin", "master",
+        "git", *DOCS_FETCH_GIT_OPTIONS, "-C", str(root / "docs"), "fetch", "--quiet", "origin", "master",
     ]
 
 
-def docs_fetch_env(base: Mapping[str, str], *, root: Path) -> dict[str, str]:
-    """The fetch's environment: no AWS or service secrets, a read-only GitHub token request."""
-    result = {
-        key: value for key, value in claude_owner_env(base).items()
-        if not _review_strips(key) and not key.startswith("CARGO_CHIEF_")
-    }
+def docs_fetch_env(base: Mapping[str, str] = os.environ) -> dict[str, str]:
+    """The fetch's environment: the minimal git environment plus a read-only token request."""
+    result = git_safe_env(base)
     result[TOKEN_PERMISSIONS_ENV] = json.dumps(DOCS_FETCH_TOKEN_PERMISSIONS, separators=(",", ":"))
-    result["CARGO_CHIEF_ROOT"] = str(root)
     return result
 
 
@@ -1737,16 +1800,21 @@ def refresh_docs_clone(
     timeout: float = DOCS_FETCH_TIMEOUT,
 ) -> bool:
     """Fetch the docs clone's origin/master through the App wrapper, then fast-forward it; never raises."""
+    if not github_wrapper_downscopes(root):
+        logger.warning(f"docs fetch for {root} skipped: its GitHub App wrapper does not downscope tokens")
+        return False
     try:
         result = runner(
             docs_fetch_command(root, python), capture_output=True, text=True, timeout=timeout,
-            env=docs_fetch_env(base_env, root=root), cwd=str(root), check=False,
+            env=docs_fetch_env(base_env), cwd=str(root), check=False,
         )
     except (OSError, subprocess.SubprocessError) as exc:
         logger.warning(f"docs fetch for {root} failed: {type(exc).__name__}")
         return False
     if result.returncode != 0:
-        logger.warning(f"docs fetch for {root} exited {result.returncode}")
+        # Only the wrapper's fixed failure line is named; other stderr may carry remote detail.
+        reason = f" ({WRAPPER_AUTH_FAILURE})" if WRAPPER_AUTH_FAILURE in (result.stderr or "") else ""
+        logger.warning(f"docs fetch for {root} exited {result.returncode}{reason}")
         return False
     return _fast_forward_docs(root / "docs", "docs")
 

@@ -12,6 +12,7 @@ from unittest import mock
 import cargo_chief_safety
 from cargo_chief_safety import (
     DOCS_FF_LOCK_NAME,
+    GIT_SAFE_OPTIONS,
     SafetyError,
     TOKEN_PERMISSIONS_ENV,
     _check_shared_clone,
@@ -19,8 +20,11 @@ from cargo_chief_safety import (
     docs_fetch_command,
     docs_fetch_env,
     fast_forward_shared_clone,
+    git_safe_env,
     refresh_docs_clone,
 )
+
+TOKEN_SHAPED = ("TOKEN", "SECRET", "KEY", "PASSWORD", "AWS_", "SLACK", "ANTHROPIC", "OPENAI", "CREDENTIAL")
 
 
 def git(repo: Path, *args: str) -> str:
@@ -220,31 +224,96 @@ class FastForwardTest(DocsCloneFixture):
         self.assertEqual(self.origin(), self.head())
 
 
+    def test_planted_hooks_never_run(self):
+        self.push_upstream(1)
+        marker = Path(self.temp.name) / "hook-ran"
+        hook = f"#!/bin/sh\ntouch {marker}\n"
+        hooks = self.clone / ".git" / "hooks"
+        custom = Path(self.temp.name) / "custom-hooks"
+        custom.mkdir()
+        for directory in (hooks, custom):
+            for name in ("post-merge", "reference-transaction", "post-checkout"):
+                (directory / name).write_text(hook)
+                (directory / name).chmod(0o755)
+        git(self.clone, "config", "core.hooksPath", str(custom))
+        git(self.clone, "config", "core.fsmonitor", f"touch {marker}; true")
+        moved, _ = fast_forward_shared_clone(self.clone)
+        self.assertEqual(1, moved)
+        self.assertEqual(self.origin(), self.head())
+        self.assertFalse(marker.exists())
+
+    def test_git_gets_no_token_bearing_environment(self):
+        self.push_upstream(1)
+        seen = []
+        real_popen = subprocess.Popen
+
+        def recording_popen(command, **kwargs):
+            seen.append((command, kwargs.get("env")))
+            return real_popen(command, **kwargs)
+
+        secrets = {"SLACK_BOT_TOKEN": "x", "AWS_SECRET_ACCESS_KEY": "x", "ANTHROPIC_API_KEY": "x",
+                   "GH_TOKEN": "x", "OPENAI_API_KEY": "x", "DB_PASSWORD": "x"}
+        with mock.patch.dict(os.environ, secrets), \
+                mock.patch.object(cargo_chief_safety.subprocess, "Popen", side_effect=recording_popen):
+            _check_shared_clone(self.clone, "docs", fast_forward=True)
+        self.assertEqual(self.origin(), self.head())
+        self.assertTrue(any("merge" in command for command, _ in seen))
+        for command, env in seen:
+            self.assertEqual(list(GIT_SAFE_OPTIONS), command[1:5])
+            self.assertIsNotNone(env)
+            self.assertLessEqual(set(env), {"PATH", "HOME", "LANG", "GIT_CONFIG_NOSYSTEM", "GIT_TERMINAL_PROMPT"})
+            for key in env:
+                self.assertFalse(any(part in key for part in TOKEN_SHAPED), key)
+
+    def test_symlinked_lock_is_refused(self):
+        self.push_upstream(1)
+        before = self.head()
+        target = Path(self.temp.name) / "elsewhere"
+        (self.clone / ".git" / DOCS_FF_LOCK_NAME).symlink_to(target)
+        with self.assertRaisesRegex(SafetyError, "cannot open the fast-forward lock"):
+            fast_forward_shared_clone(self.clone)
+        self.assertFalse(target.exists())
+        self.assertEqual(before, self.head())
+
+
 class DocsFetchTest(DocsCloneFixture):
     def setUp(self):
         super().setUp()
         self.root = self.clone.parent
+        downscopes = mock.patch.object(cargo_chief_safety, "github_wrapper_downscopes", return_value=True)
+        self.downscopes = downscopes.start()
+        self.addCleanup(downscopes.stop)
 
     def test_command_runs_git_fetch_through_the_app_wrapper(self):
+        command = docs_fetch_command(self.root, "/py")
         self.assertEqual(
-            [
-                "/py", str(self.root / "docs" / "scripts" / "ops" / "with_github_app_token.py"), "--",
-                "git", "-C", str(self.root / "docs"), "fetch", "--quiet", "origin", "master",
-            ],
-            docs_fetch_command(self.root, "/py"),
+            ["/py", str(self.root / "docs" / "scripts" / "ops" / "with_github_app_token.py"), "--", "git"],
+            command[:4],
         )
+        self.assertEqual(["-C", str(self.root / "docs"), "fetch", "--quiet", "origin", "master"], command[-6:])
+        options = command[4:-6]
+        self.assertEqual(list(GIT_SAFE_OPTIONS), options[:4])
+        for setting in ("url.https://github.com/.insteadOf=git@github.com:", "protocol.ssh.allow=never",
+                        "http.lowSpeedTime=60"):
+            self.assertIn(setting, options)
 
-    def test_env_requests_read_only_token_and_drops_secrets(self):
+    def test_env_is_minimal_with_a_read_only_token_request(self):
         env = docs_fetch_env({
-            "HOME": "/home/agent", "PATH": "/bin", "AWS_PROFILE": "prod", "SLACK_BOT_TOKEN": "x",
-            "CARGO_CHIEF_DELEGATION_REQUEST_FILE": "/f", "CARGO_CHIEF_ROOT": "/elsewhere",
-        }, root=self.root)
-        self.assertEqual("/home/agent", env["HOME"])
-        self.assertEqual("/bin", env["PATH"])
-        self.assertEqual({"contents": "read"}, json.loads(env[TOKEN_PERMISSIONS_ENV]))
-        self.assertEqual(str(self.root), env["CARGO_CHIEF_ROOT"])
-        for key in ("AWS_PROFILE", "SLACK_BOT_TOKEN", "CARGO_CHIEF_DELEGATION_REQUEST_FILE"):
-            self.assertNotIn(key, env)
+            "HOME": "/home/agent", "PATH": "/bin", "LANG": "C", "AWS_PROFILE": "prod", "SLACK_BOT_TOKEN": "x",
+            "SSH_AUTH_SOCK": "/s", "CARGO_CHIEF_DELEGATION_REQUEST_FILE": "/f", "GH_TOKEN": "x",
+        })
+        self.assertEqual({"contents": "read"}, json.loads(env.pop(TOKEN_PERMISSIONS_ENV)))
+        self.assertEqual(git_safe_env({"HOME": "/home/agent", "PATH": "/bin", "LANG": "C"}), env)
+        self.assertEqual({"HOME", "PATH", "LANG", "GIT_CONFIG_NOSYSTEM", "GIT_TERMINAL_PROMPT"}, set(env))
+
+    def test_fetch_is_skipped_when_the_wrapper_does_not_downscope(self):
+        self.downscopes.return_value = False
+        runner = mock.Mock()
+        with self.assertLogs("bot.safety", "WARNING") as logs:
+            self.assertFalse(refresh_docs_clone(self.root, {}, python="/py", runner=runner))
+        runner.assert_not_called()
+        self.downscopes.assert_called_with(self.root)
+        self.assertIn("does not downscope", logs.output[0])
 
     def test_successful_fetch_then_fast_forwards(self):
         self._commit(self.writer, "new.md", "new\n")
@@ -271,8 +340,12 @@ class DocsFetchTest(DocsCloneFixture):
         runner = mock.Mock(return_value=subprocess.CompletedProcess([], 1, "", "GitHub App authentication failed"))
         with self.assertLogs("bot.safety", "WARNING") as logs:
             self.assertFalse(refresh_docs_clone(self.root, {}, python="/py", runner=runner))
-        self.assertIn("exited 1", logs.output[0])
-        self.assertNotIn("authentication", logs.output[0])
+        self.assertIn("exited 1 (GitHub App authentication failed)", logs.output[0])
+        runner.return_value = subprocess.CompletedProcess([], 128, "", "fatal: https://example/secret-path")
+        with self.assertLogs("bot.safety", "WARNING") as logs:
+            refresh_docs_clone(self.root, {}, python="/py", runner=runner)
+        self.assertIn("exited 128", logs.output[0])
+        self.assertNotIn("secret-path", logs.output[0])
         self.assertEqual(before, self.head())
 
     def test_fetch_exception_warns_and_does_not_raise(self):
@@ -288,16 +361,26 @@ class DocsFetchTest(DocsCloneFixture):
             self.assertFalse(refresh_docs_clone(self.root, {}, python="/py", runner=runner))
         self.assertIn("not clean", logs.output[0])
 
-    def test_configured_roots_are_distinct_and_cover_every_section(self):
+    def test_configured_roots_are_distinct_and_only_from_valid_entries(self):
+        def room(root, **extra):
+            return {
+                "root": root, "permission_mode": "auto", "autonomous_overlay": "agent-kit/modes/autonomous.md",
+                "private_escalation_channel": "D1", "backend": "claude", "model": "claude-opus-5-5",
+                "effort": "high", "fallback": {"backend": "codex", "model": "gpt-6-sol", "effort": "high"},
+                **extra,
+            }
+
         config = {
-            "channels": {"C1": {"root": "/a"}, "C2": {"root": "/a"}, "C3": {"name": "no root"}},
-            "dm_users": {"U1": {"root": "/b"}},
-            "default_channel": {"root": "/c"},
+            "models": ["claude-opus-5-5"],
+            "channels": {"C1": room("/a"), "C2": room("/a"), "C3": {"root": "/half-configured"}},
+            "dm_users": {"U1": room("/b")},
+            "default_channel": room("/c"),
         }
         self.assertEqual([Path("/a").resolve(), Path("/b").resolve(), Path("/c").resolve()],
                          configured_roots(config))
+        config["default_channel"] = room("/ignored", review_only=True)
+        self.assertNotIn(Path("/ignored").resolve(), configured_roots(config))
         self.assertEqual([], configured_roots(None))
-
 
 if __name__ == "__main__":
     unittest.main()

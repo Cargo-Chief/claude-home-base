@@ -5213,12 +5213,12 @@ def _reporter_heartbeat() -> None:
 def _docs_fetch_loop() -> None:
     """Keep each room root's docs origin/master current, and fast-forward the clone after each fetch."""
     while True:
-        time.sleep(DOCS_FETCH_INTERVAL)
         try:
             for root in configured_roots(_load_model_config()):
                 refresh_docs_clone(root, os.environ, python=sys.executable)
         except Exception as exc:
             logger.warning(f"Docs fetch pass failed: {type(exc).__name__}")
+        time.sleep(DOCS_FETCH_INTERVAL)
 
 
 def _maybe_stop_from_message(event: dict) -> bool:
