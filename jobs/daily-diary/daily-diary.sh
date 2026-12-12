@@ -34,7 +34,12 @@ DIARY_FILE="$DIARY_DIR/$DATE.md"
 AUTHOR_PROMPT_FILE="$HOME/scripts/diary-prompt.md"
 REVIEW_PROMPT_FILE="$HOME/scripts/diary-review-prompt.md"
 LOG_FILE="$HOME/scripts/diary-cron.log"
-TIMEOUT=2700  # 45 minutes — kill the run if it hangs
+TIMEOUT="${DIARY_TIMEOUT_SECONDS:-2700}"  # 45 minutes — kill the run if it hangs
+KILL_GRACE="${DIARY_KILL_GRACE_SECONDS:-30}"  # seconds between TERM and KILL
+if [[ ! "$TIMEOUT" =~ ^[1-9][0-9]*$ || ! "$KILL_GRACE" =~ ^[1-9][0-9]*$ ]]; then
+    echo "DIARY_TIMEOUT_SECONDS and DIARY_KILL_GRACE_SECONDS must be positive integers" >&2
+    exit 2
+fi
 PIPELINE="$HOME_BASE_DIR/diary_pipeline.py"
 # claude runs with the bot's token: launchd does not start this job with it, and the fallback login expires
 HOME_BASE_PYTHON="$HOME/.local/share/cargo-chief/home-base-venv/bin/python"
@@ -101,6 +106,47 @@ if ! STAGE_DIR=$(python3 "$PIPELINE" prepare --root "$IDENTITY_DIR" --date "$DAT
     exit 1
 fi
 
+still_running() {
+    kill -0 "$1" 2>/dev/null
+}
+
+# Runs in the background: TERM after TIMEOUT, KILL after KILL_GRACE, and logs what actually happened.
+timeout_watchdog() {
+    local phase="$1"
+    local pid="$2"
+    local waited=0
+    sleep "$TIMEOUT" &
+    local sleeper=$!
+    trap 'kill "$sleeper" 2>/dev/null; exit 0' TERM
+    wait "$sleeper"
+    # Past the deadline, finish escalating and logging even if run_model's cleanup signals us.
+    trap '' TERM
+    still_running "$pid" || exit 0
+    kill -TERM "$pid" 2>/dev/null
+    echo "[$DATE] TIMEOUT: $phase sent TERM after ${TIMEOUT}s" >> "$LOG_FILE"
+    while (( waited < KILL_GRACE )) && still_running "$pid"; do
+        sleep 1
+        waited=$((waited + 1))
+    done
+    if ! still_running "$pid"; then
+        echo "[$DATE] TIMEOUT: $phase exited after TERM" >> "$LOG_FILE"
+        exit 0
+    fi
+    # Children first: once the parent dies they reparent to launchd and pkill -P matches nothing.
+    pkill -KILL -P "$pid" 2>/dev/null
+    kill -KILL "$pid" 2>/dev/null
+    waited=0
+    while (( waited < 5 )) && still_running "$pid"; do
+        sleep 1
+        waited=$((waited + 1))
+    done
+    if still_running "$pid"; then
+        echo "[$DATE] TIMEOUT: $phase still alive after KILL (pid $pid)" >> "$LOG_FILE"
+    else
+        echo "[$DATE] TIMEOUT: $phase killed with KILL after ignoring TERM for ${KILL_GRACE}s" >> "$LOG_FILE"
+    fi
+}
+
 run_model() {
     local phase="$1"
     local prompt="$2"
@@ -109,8 +155,7 @@ run_model() {
         claude -p --permission-mode auto "$prompt" \
         >/dev/null 2>> "$LOG_FILE") &
     local model_pid=$!
-    (sleep "$TIMEOUT" && kill -TERM "$model_pid" 2>/dev/null && \
-        echo "[$DATE] TIMEOUT: $phase killed after ${TIMEOUT}s" >> "$LOG_FILE") &
+    timeout_watchdog "$phase" "$model_pid" &
     local watchdog_pid=$!
     wait "$model_pid" 2>/dev/null
     local model_status=$?
