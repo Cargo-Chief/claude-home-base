@@ -167,12 +167,23 @@ class BotWatchdogTest(unittest.TestCase):
         self.assertIn("STATUS NOT POSTED", self.escalations[0])
         self.assertTrue(state["incident"]["alerted"])
 
-    def test_missing_alert_command_is_escalated_without_running_it(self):
-        Path(self.cfg.alert_command[1]).unlink()
+    def test_missing_alert_command_is_escalated(self):
+        fake = FakeLaunchd([DOWN])
+
+        def run(args, **kwargs):
+            if args[0] != bw.LAUNCHCTL:
+                raise FileNotFoundError(args[0])
+            return fake(args, **kwargs)
+
+        self.assertEqual("escalated", bw.tick(self.cfg, self.deps(run), self.state(kickstarts=6)))
+        self.assertIn("STATUS NOT POSTED", self.escalations[0])
+
+    def test_alert_never_chdirs_into_the_agent_controlled_root(self):
+        self.cfg.root = self.tmp / "agent-chosen-root"
         fake = FakeLaunchd([DOWN])
         bw.tick(self.cfg, self.deps(fake), self.state(kickstarts=6))
-        self.assertEqual([], fake.alerts())
-        self.assertIn("STATUS NOT POSTED", self.escalations[0])
+        _, kwargs = fake.alerts()[0]
+        self.assertEqual(str(self.cfg.agent_home), kwargs["cwd"])
 
     def test_alert_from_another_non_root_user_is_refused(self):
         fake = FakeLaunchd([DOWN])
@@ -192,6 +203,43 @@ class BotWatchdogTest(unittest.TestCase):
         self.assertEqual("unknown", bw.tick(self.cfg, self.deps(fake), state))
         self.assertEqual([], fake.commands("kickstart"))
         self.assertIsNone(state["incident"])
+        self.assertEqual(1, state["unknown_ticks"])
+
+    def test_persistent_launchctl_failure_alerts_once(self):
+        fake = FakeLaunchd([(5, "")])
+        state = self.state()
+        outcomes = [bw.tick(self.cfg, self.deps(fake), state) for _ in range(4)]
+        self.assertEqual(["unknown", "unknown", "alerted", "already_alerted"], outcomes)
+        self.assertEqual([], fake.commands("kickstart"))
+        self.assertIn("launchctl could not report the service for 3 ticks", self.escalations[0])
+        # A known status resets the streak.
+        fake.prints = [RUNNING]
+        bw.tick(self.cfg, self.deps(fake), state)
+        self.assertEqual(0, state["unknown_ticks"])
+        self.assertIsNone(state["incident"])
+
+    def test_unknown_recheck_after_kickstart_is_not_a_failed_revive(self):
+        fake = FakeLaunchd([DOWN, (5, "")])
+        state = self.state()
+        self.assertEqual("unknown", bw.tick(self.cfg, self.deps(fake), state))
+        self.assertEqual(1, len(fake.commands("kickstart")))
+        self.assertEqual([], fake.alerts())
+        self.assertEqual([], self.escalations)
+
+    def test_recheck_window_is_bounded_by_wall_clock(self):
+        clock = [0.0]
+        fake = FakeLaunchd([DOWN])
+
+        def slow_run(args, **kwargs):
+            clock[0] += 10
+            return fake(args, **kwargs)
+
+        deps = self.deps(slow_run)
+        deps.monotonic = lambda: clock[0]
+        self.cfg.recheck_seconds = 20
+        bw.tick(self.cfg, deps, self.state())
+        # Probe, kickstart, then rechecks only until the 20 s window is spent.
+        self.assertLessEqual(len(fake.commands("print")), 3)
 
     def test_launchctl_timeout_does_nothing(self):
         def hangs(args, **kwargs):
@@ -250,6 +298,7 @@ class BotWatchdogTest(unittest.TestCase):
         started = time.monotonic()
         self.assertEqual(1, bw.run_once(self.cfg, self.deps(stuck)))
         self.assertLess(time.monotonic() - started, 4)
+        self.assertIn("tick abandoned after 1s", self.escalations[0])
 
     def test_plist_runs_the_root_owned_copy_every_five_minutes(self):
         job = plistlib.loads((JOB / "com.cargo-chief.bot-watchdog.daemon.plist").read_bytes())

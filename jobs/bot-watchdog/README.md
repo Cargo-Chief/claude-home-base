@@ -17,10 +17,13 @@ browser, temp-file or stalled-session checks, and no model calls.
    `~agent/.local/share/cargo-chief/home-base-venv/bin/python <root>/claude-home-base/bot.py --request-reboot-status`.
    A new incident won't alert within an hour of the last alert. Every alert is also appended to an
    escalation file, marked `status posted` or `STATUS NOT POSTED`.
-5. If `launchctl` itself fails or times out, the tick does nothing.
+5. If `launchctl` itself fails or times out, the tick does nothing, including on the re-check
+   after a kickstart. After 3 such ticks in a row it alerts once, because a watchdog that can't see
+   the service can't protect it.
 
 It kills nothing. A non-blocking `flock` skips a tick while the previous one still runs, every
-subprocess has a timeout, and the whole tick is abandoned after 150 s.
+subprocess has a timeout, and the whole tick is abandoned after 150 s, with a line in the
+escalation file (the worst case without a hang is about 95 s).
 
 ### Does the alert work while the bot is down?
 
@@ -40,7 +43,16 @@ this job is a root LaunchDaemon, one per agent. Two rules follow from that:
   `/usr/bin/python3 -I` and only the standard library. Never point the plist at the agent's
   checkout: the agent can write that file, so root running it would hand the agent root.
 - **The alert runs as the agent**, with the agent's uid, gid, no supplementary groups, and `HOME`
-  set to the agent's home. Root never runs agent-writable code.
+  set to the agent's home. Its working directory is the agent's home from the account database,
+  never `--root`: the child changes directory before it drops privileges. Root never checks or
+  opens a path inside the agent's home, so a symlink there gets root nothing.
+- **Install from GitHub, never from the agent's checkout.** The agent can write every file under
+  its own home, so copying `bot_watchdog.py` or the plist template from there would let it choose
+  what root runs. The install below fetches both at the merged commit with the operator's own
+  `gh`.
+
+`WorkingDirectory` is `/`, unlike the other jobs: this one never runs `claude`, so the
+home-directory rule in `jobs/README.md` doesn't apply.
 
 ## Files
 
@@ -60,51 +72,55 @@ State and logs, all root-only:
 
 ## Install (once per agent, from an administrator account)
 
-Run it from the operator's terminal for each agent (`ned`, `lisa`). Set the agent first:
+Run this from the operator's terminal, signed in to `gh` as the operator. Paste the whole block:
+the subshell's `set -e` stops at the first failed step, so a bad fetch, a leftover placeholder or a
+plist that doesn't lint installs nothing. Set `SHA` to the merge commit that is on `main`.
 
 ```bash
-AGENT=ned
+(
+set -euo pipefail
+AGENT=ned                  # then lisa
+SHA=FULL_40_CHAR_MERGE_SHA   # the merge commit on main
+[[ "$SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "set SHA to the full merge commit"; exit 1; }
 ROOT=/Users/$AGENT/Code/cargo_chief
-JOB=$ROOT/claude-home-base/jobs/bot-watchdog
 LABEL=com.cargochief.$AGENT
-sudo test -f /Library/LaunchDaemons/$LABEL.plist && echo "bot daemon found" || echo "STOP: no $LABEL daemon"
-```
+LIBEXEC=/usr/local/libexec/cargo-chief
+sudo test -f /Library/LaunchDaemons/$LABEL.plist   # the bot daemon must exist
 
-Install the root-owned copy of the script. Both agents share it, so this only needs to happen once
-per update, after the change is merged and pulled:
+TMP=$(mktemp -d)
+trap 'rm -rf "$TMP"' EXIT
+for f in bot_watchdog.py com.cargo-chief.bot-watchdog.daemon.plist; do
+  gh api -H "Accept: application/vnd.github.raw" \
+    "repos/Cargo-Chief/claude-home-base/contents/jobs/bot-watchdog/$f?ref=$SHA" > "$TMP/$f"
+done
+/usr/bin/python3 -m py_compile "$TMP/bot_watchdog.py"
 
-```bash
-sudo install -d -o root -g wheel -m 755 /usr/local/libexec/cargo-chief
-sudo install -o root -g wheel -m 755 "$JOB/bot_watchdog.py" /usr/local/libexec/cargo-chief/bot_watchdog.py
+# Root-owned copy, shared by both agents.
+sudo install -d -o root -g wheel -m 755 "$LIBEXEC"
+sudo install -o root -g wheel -m 755 "$TMP/bot_watchdog.py" "$LIBEXEC/bot_watchdog.py"
 sudo install -d -o root -g wheel -m 700 /var/log/cargo-chief /var/db/cargo-chief
-```
 
-Dry run: it probes and logs, but doesn't kickstart, alert or write state. With the bot up, expect
-`dry run outcome for system/com.cargochief.<agent>: running`:
+# Dry run: expect "dry run outcome for system/com.cargochief.<agent>: running".
+sudo /usr/bin/python3 -I "$LIBEXEC/bot_watchdog.py" --agent "$AGENT" --label "$LABEL" --root "$ROOT" --dry-run
 
-```bash
-sudo /usr/bin/python3 -I /usr/local/libexec/cargo-chief/bot_watchdog.py \
-  --agent "$AGENT" --label "$LABEL" --root "$ROOT" --dry-run
-```
-
-Render the plist, check it, and load it:
-
-```bash
-RENDERED=$(mktemp)
-sudo sed -e "s|YOUR_AGENT|$AGENT|g" -e "s|BOT_LABEL_PLACEHOLDER|$LABEL|g" \
-  -e "s|CARGO_CHIEF_ROOT_PLACEHOLDER|$ROOT|g" "$JOB/com.cargo-chief.bot-watchdog.daemon.plist" > "$RENDERED"
-! grep -q "PLACEHOLDER\|YOUR_" "$RENDERED" && plutil -lint "$RENDERED"
-sudo install -o root -g wheel -m 644 "$RENDERED" /Library/LaunchDaemons/com.cargo-chief.bot-watchdog.$AGENT.plist
-rm -f "$RENDERED"
+sed -e "s|YOUR_AGENT|$AGENT|g" -e "s|BOT_LABEL_PLACEHOLDER|$LABEL|g" -e "s|CARGO_CHIEF_ROOT_PLACEHOLDER|$ROOT|g" \
+  "$TMP/com.cargo-chief.bot-watchdog.daemon.plist" > "$TMP/rendered.plist"
+if grep -q "PLACEHOLDER\|YOUR_" "$TMP/rendered.plist"; then echo "unrendered placeholder"; exit 1; fi
+plutil -lint "$TMP/rendered.plist"
+sudo install -o root -g wheel -m 644 "$TMP/rendered.plist" /Library/LaunchDaemons/com.cargo-chief.bot-watchdog.$AGENT.plist
 sudo launchctl bootstrap system /Library/LaunchDaemons/com.cargo-chief.bot-watchdog.$AGENT.plist
 sudo launchctl print system/com.cargo-chief.bot-watchdog.$AGENT | grep -E "state =|runs =|last exit"
+)
 ```
+
+The dry run doesn't kickstart, alert or write `state.json`. It does create the state and log
+directories, `tick.lock` and the log file.
 
 The first tick runs 5 minutes after loading. After it, `runs = 1` and `last exit code = 0`, and the
 log has no `ERROR` lines:
 
 ```bash
-sudo tail /var/log/cargo-chief/bot-watchdog.$AGENT.log
+sudo tail /var/log/cargo-chief/bot-watchdog.<agent>.log
 ```
 
 ### Operating it
@@ -115,7 +131,8 @@ sudo tail /var/log/cargo-chief/bot-watchdog.$AGENT.log
 - **After an alert**: read the escalation file, fix the cause, and check the bot with
   `sudo launchctl print system/$LABEL`. Once the bot is running again the next tick closes the
   incident. To allow more kickstarts today, delete `state.json`.
-- **Updating**: re-run the `install` line for `bot_watchdog.py`. The next tick uses it.
+- **Updating**: re-run the fetch and the `sudo install` of `bot_watchdog.py` from the block above
+  with the new `SHA`. The next tick uses it.
 - **Removing**: `sudo launchctl bootout system/com.cargo-chief.bot-watchdog.$AGENT`, then delete
   the plist, `/var/db/cargo-chief/bot-watchdog/$AGENT` and its logs.
 

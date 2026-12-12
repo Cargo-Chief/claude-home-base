@@ -29,6 +29,7 @@ LAUNCHCTL = "/bin/launchctl"
 SERVICE_NOT_FOUND = 113
 LAUNCHCTL_TIMEOUT = 10
 ALERT_TIMEOUT = 45
+UNKNOWN_TICKS_BEFORE_ALERT = 3
 LOG_MAX_BYTES = 256 * 1024
 
 RUNNING = "running"
@@ -83,12 +84,13 @@ class Deps:
     run: Callable[..., subprocess.CompletedProcess] = subprocess.run
     sleep: Callable[[float], None] = time.sleep
     now: Callable[[], float] = time.time
+    monotonic: Callable[[], float] = time.monotonic
     euid: Callable[[], int] = os.geteuid
     escalate: Optional[Callable[[str], None]] = None
 
 
 def fresh_state(day: str) -> dict:
-    return {"day": day, "kickstarts": 0, "incident": None, "last_alert_at": 0}
+    return {"day": day, "kickstarts": 0, "incident": None, "last_alert_at": 0, "unknown_ticks": 0}
 
 
 def local_day(now: float) -> str:
@@ -114,6 +116,8 @@ def load_state(path: Path, day: str) -> dict:
         clean["incident"] = {"since": incident["since"], "alerted": bool(incident.get("alerted"))}
     if isinstance(state.get("last_alert_at"), (int, float)):
         clean["last_alert_at"] = state["last_alert_at"]
+    if isinstance(state.get("unknown_ticks"), int) and state["unknown_ticks"] >= 0:
+        clean["unknown_ticks"] = state["unknown_ticks"]
     return clean
 
 
@@ -172,9 +176,6 @@ def kickstart(cfg: Config, deps: Deps) -> bool:
 
 def send_alert(cfg: Config, deps: Deps) -> bool:
     """Run the privacy-safe status command as the agent; True only when it reports delivery."""
-    if not all(Path(part).is_file() for part in cfg.alert_command[:2]):
-        logger.warning("alert command is not installed for %s", cfg.agent)
-        return False
     kwargs = {}
     if deps.euid() == 0:
         if cfg.agent_uid is None or cfg.agent_gid is None:
@@ -193,13 +194,15 @@ def send_alert(cfg: Config, deps: Deps) -> bool:
     }
     try:
         result = deps.run(
-            cfg.alert_command, cwd=str(cfg.root), env=env, stdin=subprocess.DEVNULL,
+            # cwd is the passwd home: chdir happens before the uid drop, so it must not be agent-chosen.
+            cfg.alert_command, cwd=str(cfg.agent_home), env=env, stdin=subprocess.DEVNULL,
             capture_output=True, text=True, timeout=ALERT_TIMEOUT, check=False, **kwargs,
         )
     except subprocess.TimeoutExpired:
         logger.warning("alert command timed out after %ss", ALERT_TIMEOUT)
         return False
     except OSError as exc:
+        # Includes a missing venv or bot.py: the path is resolved only after the uid drop.
         logger.warning("alert command could not run (%s)", type(exc).__name__)
         return False
     # Output is not logged: the command's errors may quote configuration.
@@ -243,10 +246,11 @@ def maybe_alert(cfg: Config, deps: Deps, state: dict, reason: str, now: float) -
 
 def wait_for_pid(cfg: Config, deps: Deps) -> Tuple[str, Optional[int]]:
     status, pid = UNKNOWN, None
+    deadline = deps.monotonic() + cfg.recheck_seconds
     for _ in range(max(1, cfg.recheck_seconds // 2)):
         deps.sleep(2)
         status, pid = probe(cfg, deps)
-        if status == RUNNING:
+        if status == RUNNING or deps.monotonic() >= deadline:
             break
     return status, pid
 
@@ -259,13 +263,20 @@ def tick(cfg: Config, deps: Deps, state: dict) -> str:
         state["day"] = day
         state["kickstarts"] = 0
     status, pid = probe(cfg, deps)
+    if status != UNKNOWN:
+        state["unknown_ticks"] = 0
     if status == RUNNING:
         if state["incident"] is not None:
             logger.info("%s is running again (pid %s); incident closed", cfg.target, pid)
             state["incident"] = None
         return "running"
     if status == UNKNOWN:
-        return "unknown"
+        state["unknown_ticks"] += 1
+        if state["unknown_ticks"] < UNKNOWN_TICKS_BEFORE_ALERT:
+            return "unknown"
+        if state["incident"] is None:
+            state["incident"] = {"since": now, "alerted": False}
+        return maybe_alert(cfg, deps, state, f"launchctl could not report the service for {state['unknown_ticks']} ticks", now)
     if state["incident"] is None:
         state["incident"] = {"since": now, "alerted": False}
     if status == UNLOADED:
@@ -288,6 +299,9 @@ def tick(cfg: Config, deps: Deps, state: dict) -> str:
         logger.info("%s revived (pid %s)", cfg.target, pid)
         state["incident"] = None
         return "revived"
+    if status == UNKNOWN:
+        logger.warning("could not re-check %s after the kickstart", cfg.target)
+        return "unknown"
     logger.warning("%s still has no PID after kickstart", cfg.target)
     return maybe_alert(cfg, deps, state, "kickstart did not bring the service back", now)
 
@@ -327,6 +341,12 @@ def run_once(cfg: Config, deps: Deps) -> int:
         return 0
     except TickTimeout:
         logger.error("tick exceeded its %ss ceiling; abandoned", cfg.tick_ceiling)
+        stamp = datetime.datetime.fromtimestamp(deps.now()).strftime("%Y-%m-%d %H:%M:%S")
+        try:
+            (deps.escalate or (lambda text: write_escalation(cfg, text)))(
+                f"{stamp} {cfg.target}: watchdog tick abandoned after {cfg.tick_ceiling}s; operator must check the service")
+        except OSError as exc:
+            logger.error("escalation file write failed (%s)", type(exc).__name__)
         return 1
     finally:
         signal.alarm(0)
@@ -363,7 +383,7 @@ def build_config(argv: List[str]) -> Config:
     parser.add_argument("--alert-cooldown", type=positive, default=3600, help="seconds between alerts")
     parser.add_argument("--recheck-seconds", type=positive, default=20)
     parser.add_argument("--tick-ceiling", type=positive, default=150)
-    parser.add_argument("--dry-run", action="store_true", help="probe and log only; no kickstart, alert or state write")
+    parser.add_argument("--dry-run", action="store_true", help="probe and log only; no kickstart, alert or state.json write")
     args = parser.parse_args(argv)
     if not AGENT_RE.fullmatch(args.agent):
         parser.error("--agent must be a lowercase account name")
@@ -371,8 +391,9 @@ def build_config(argv: List[str]) -> Config:
         parser.error("--label has unexpected characters")
     if not DOMAIN_RE.fullmatch(args.domain):
         parser.error("--domain must be system, gui/<uid> or user/<uid>")
-    if args.recheck_seconds + ALERT_TIMEOUT >= args.tick_ceiling:
-        parser.error("--tick-ceiling must exceed the recheck window plus the alert timeout")
+    # Worst case: probe, kickstart, the recheck window plus one overrunning probe, then the alert.
+    if args.recheck_seconds + 3 * LAUNCHCTL_TIMEOUT + ALERT_TIMEOUT >= args.tick_ceiling:
+        parser.error("--tick-ceiling must exceed the recheck window plus every subprocess timeout")
     try:
         account = pwd.getpwnam(args.agent)
     except KeyError:
