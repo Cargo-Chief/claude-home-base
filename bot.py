@@ -234,6 +234,8 @@ from session_lifecycle import (
     REVIEW_SESSION_SLOTS,
     ReviewSlots,
     MAX_LIMIT_RESUMES,
+    PROGRESS_INCOMPLETE,
+    BackgroundFingerprint,
     TurnAdmission,
     bundle_fingerprint,
     bundle_progressed,
@@ -4356,20 +4358,25 @@ def process_message_async(
                     if thread_message and not _thread_record_names(thread_ts, channel, process_user, codex=False):
                         # The thread's record no longer names the person the message was checked against.
                         raise _NoLiveSession("record_changed")
-                    dropped = _limit_resume_dropped(restart_resume, event) if limit_resume else None
+                    dropped = _limit_resume_dropped(restart_resume, event, starting=True) if limit_resume else None
                     if dropped:
                         # Checked here, after every wait, so a stop, a newer message or a revocation still wins.
                         _drop_limit_resume(restart_resume, event, dropped)
                         return
                     turn_limit = min(MAX_TURN_RUNTIME, REVIEW_MAX_RUNTIME) if review else MAX_TURN_RUNTIME
                     turn_deadline = time.monotonic() + turn_limit
-                    turn_began = time.monotonic()
+                    # Thread work newer than this joined the turn: since the limit that led to a continuation
+                    # (any earlier work would have cancelled it), else since this turn began.
+                    count_from = restart_resume["pending"]["since"] if limit_resume else time.monotonic()
+                    turn_began_ns = time.time_ns()
                     # Turn kinds that never continue after a hard-limit stop; every other harness turn kind joins.
                     home_base_turn = bool(review or review_notice or peer_turn or thread_message or forward)
                     # The baseline a hard-limit stop compares against: the bundle state and the posts so far.
                     posted_before = texts_posted
                     progress_bundles = [] if home_base_turn else _progress_bundles(session.workspace)
-                    progress_before = bundle_fingerprint(progress_bundles)
+                    # Read on its own thread so the turn never waits for it; an edit before it finishes is missed.
+                    progress_before = BackgroundFingerprint(progress_bundles,
+                                                            repos_root=_progress_repos_root(session.workspace))
                     session._on_text = on_text
                     if session.reporter and session.reporter.active:
                         session.reporter.finish(state="stopped")
@@ -4408,6 +4415,8 @@ def process_message_async(
                     ):
                         timeout_limit = "hard" if time.monotonic() >= turn_deadline else "inactivity"
                         limit_hit_at = time.monotonic()
+                        # Counted now: the reporter's stop flush below posts held narration, which is not progress.
+                        posted_during_turn = texts_posted > posted_before
                         try: slack_client.reactions_remove(channel=reaction_channel, name="eyes", timestamp=reaction_msg_ts)
                         except Exception: pass
                         while session.pending_reactions:
@@ -4424,17 +4433,14 @@ def process_message_async(
                         if not home_base_turn:
                             with _live_sessions_lock:
                                 # A person's message that joined this turn starts the count again.
-                                person_joined = _thread_work_at.get(thread_ts, 0.0) > turn_began
+                                person_joined = _thread_work_at.get(thread_ts, 0.0) > count_from
                             resumes = 0 if person_joined else (restart_resume or {}).get("limit_resumes", 0)
-                        # Read before the stop note is posted, so the note itself is never progress.
+                        # Read before the stop note is posted, so neither the note nor the flush is ever progress.
                         limit_outcome = continues_after_limit(
                             limit=timeout_limit, review=review, stop_outcome=stop_outcome,
                             home_base_turn=home_base_turn, resumes=resumes,
-                            progressed=lambda: texts_posted > posted_before or bundle_progressed(
-                                progress_before,
-                                bundle_fingerprint(dict.fromkeys(
-                                    [*progress_bundles, *_progress_bundles(session.workspace)])),
-                            ),
+                            progressed=lambda: posted_during_turn or _bundles_progressed(
+                                progress_before, progress_bundles, session.workspace, turn_began_ns, thread_ts),
                         )
                         continues = limit_outcome == "continue" and _limit_resume_ready(event, session)
                         if review:
@@ -6280,7 +6286,11 @@ def _progress_bundles(workspace: ThreadWorkspace | None) -> list[Path]:
     """Where a turn's commits and edits land: the thread's bound bundle and any its pending claim names."""
     if workspace is None:
         return []
-    bundles = [resolve_thread_bundle(workspace)]
+    bundles = []
+    try:
+        bundles.append(resolve_thread_bundle(workspace))
+    except (OSError, ValueError, AttributeError, SafetyError):
+        pass
     claim = workspace.bundle_claim_file
     try:
         if claim.is_file() and not claim.is_symlink() and claim.stat().st_size <= 256:
@@ -6290,19 +6300,42 @@ def _progress_bundles(workspace: ThreadWorkspace | None) -> list[Path]:
     return list(dict.fromkeys(bundle for bundle in bundles if bundle))
 
 
+def _progress_repos_root(workspace: ThreadWorkspace | None) -> Path:
+    """The canonical clones a bundle worktree must belong to for its progress to count."""
+    # With no workspace there are no bundles, so the root only has to match nothing.
+    return Path(workspace.root) / "repos" if workspace is not None else Path(os.devnull)
+
+
+def _bundles_progressed(baseline: BackgroundFingerprint, bundles: list[Path], workspace: ThreadWorkspace | None,
+                        since_ns: int, thread_ts: str) -> bool:
+    """Whether the thread's bundles changed since the turn's baseline; a pass cut short is no progress."""
+    before = baseline.result()
+    after = bundle_fingerprint(dict.fromkeys([*bundles, *_progress_bundles(workspace)]),
+                               repos_root=_progress_repos_root(workspace))
+    if PROGRESS_INCOMPLETE in before or PROGRESS_INCOMPLETE in after:
+        logger.warning("Progress check for thread %s ran out of budget; counting no bundle progress", thread_ts)
+        return False
+    return bundle_progressed(before, after, since_ns=since_ns)
+
+
 def _note_thread_work(thread_ts: str) -> None:
     """Newer work starts in the thread: it supersedes a hard-limit continuation that has not started."""
     with _live_sessions_lock:
         _thread_work_at[thread_ts] = time.monotonic()
-        pending = _limit_resumes.pop(thread_ts, None)
+        # A continuation already running is joined by the work, not replaced; its count resets at its stop.
+        pending = None if _limit_resumes.get(thread_ts, {}).get("running") else _limit_resumes.pop(thread_ts, None)
     if pending is not None:
         pending["cancel"].set()
         # A restart must not bring back what newer work replaced.
         _journal("remove", pending.get("entry"))
 
 
-def _limit_resume_dropped(restart_resume: dict, event: dict) -> str | None:
-    """Why a hard-limit continuation must not start now, or None; checked at each step before it runs."""
+def _limit_resume_dropped(restart_resume: dict, event: dict, *, starting: bool = False) -> str | None:
+    """Why a hard-limit continuation must not start now, or None; checked at each step before it runs.
+
+    ``starting`` is the last check, as its turn begins: from then on newer work joins the running turn
+    instead of superseding it, so ``_note_thread_work`` leaves it (and its live journal entry) alone.
+    """
     thread_ts = event.get("thread_ts") or event.get("ts") or ""
     pending = restart_resume["pending"]
     if pending["cancel"].is_set():
@@ -6313,6 +6346,8 @@ def _limit_resume_dropped(restart_resume: dict, event: dict) -> str | None:
         if _thread_work_at.get(thread_ts, 0.0) > pending["since"]:
             # A message in the stop window was steered into the stopping turn; it still supersedes this.
             return "superseded"
+        if starting:
+            pending["running"] = True
     if _shutting_down.is_set():
         return "shutdown"
     if not _recovery_admitted({"event": event, "channel": event.get("channel", "")}):

@@ -351,17 +351,27 @@ when capacity is available; requests are not discarded at the session cap.
 
 When a person's work turn reaches the hard limit and its process stopped, home-base continues it by
 itself (`continues_after_limit`, `_limit_resume_ready`, `_start_limit_resume`) up to `MAX_LIMIT_RESUMES`
-(three) times in a row, and each time only if the stopped turn made visible progress: HEAD moved or the
-uncommitted changes changed in a repository of the thread's bound or pending-claimed bundle
-(`_progress_bundles`, `bundle_fingerprint`, `bundle_progressed`; a repository git cannot read is no
-evidence), or the turn posted agent text in the thread (`texts_posted`, counted in `on_text` only, so
-the stop note, status line and progress notices never count). Progress is read before the stop note is
-posted. With no progress, or once the third continuation also reaches the limit, the stop note says the
+(three) times in a row, and each time only if the stopped turn made visible progress: a worktree of the
+thread's bound or pending-claimed bundle changed (`_progress_bundles`, `bundle_fingerprint`,
+`bundle_progressed`), or the turn posted agent text in the thread (`texts_posted`, counted in `on_text`
+only and read before the reporter's stop flush, so the stop note, the flushed narration, the status line
+and progress notices never count). The check runs no git: the agent controls a worktree's config and
+attributes (fsmonitor, filters, diff drivers), which git would run inside home-base. It reads the
+worktree's `HEAD`, its branch ref and reflog, and a stat walk (path, size, mtime) of its files that skips
+`.git`, dependency and build directories (`PROGRESS_SKIP_DIRS`), only for a real child of the bundle whose
+`.git` file names a worktree of a canonical clone in `repos/`. One pass is bounded by `PROGRESS_DEADLINE`,
+`PROGRESS_MAX_REPOS` and `PROGRESS_MAX_ENTRIES`; a pass cut short is no progress and is logged. A worktree
+absent from the baseline counts only if it was created after the turn began, so claiming an existing
+bundle is not progress. The turn-start baseline runs on its own thread (`BackgroundFingerprint`), so a
+turn never waits for it; an edit made before it finishes is missed, which only ever reads as less
+progress. Progress is read before the stop note is posted. With no progress, or once the third continuation also reaches the limit, the stop note says the
 work needs a person and `TURN_LIMIT_RESUME` audits `needs_person_no_progress` or
 `needs_person_exhausted`. The count is how many continuations led to the turn (`limit_resumes` on the
 continuation, its `restart_resume` and its journal entry, so a restart neither resets nor spends it); a
 person's message that becomes work in the thread starts it again (`_note_thread_work`, read through
-`_thread_work_at` against the turn's start), while home-base's own turns, review notices, peer and
+`_thread_work_at` against the turn's start, or for a continuation against the limit that led to it, since
+earlier work would have cancelled it); once a continuation's last check passes it is marked `running`, and
+newer work then joins it rather than cancelling it or removing its journal entry, while home-base's own turns, review notices, peer and
 thread-message turns and the continuation itself never note work. A turn recovered after a restart can
 continue too, with the count its entry carried.
 

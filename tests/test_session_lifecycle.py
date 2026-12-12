@@ -10,6 +10,8 @@ from unittest import mock
 from session_lifecycle import (
     BackgroundAgents,
     MAX_LIMIT_RESUMES,
+    PROGRESS_INCOMPLETE,
+    BackgroundFingerprint,
     PendingTools,
     ReviewSlots,
     TurnAdmission,
@@ -518,61 +520,106 @@ class ContinuesAfterLimitTest(unittest.TestCase):
 class BundleProgressTest(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.TemporaryDirectory()
-        self.bundle = Path(self.dir.name) / "CN-1-x"
-        self.repo = self.bundle / "svc"
-        self.repo.mkdir(parents=True)
+        self.root = Path(self.dir.name)
+        self.repos = self.root / "repos"
+        self.canonical = self.repos / "svc"
+        self.canonical.mkdir(parents=True)
+        self.bundle = self.root / "worktrees" / "CN-1-x"
+        self.bundle.mkdir(parents=True)
         (self.bundle / "TASK.md").write_text("task\n")
-        self.git("init", "-q")
-        (self.repo / "a.txt").write_text("one\n")
-        self.git("add", "a.txt")
+        self.git(self.canonical, "init", "-q")
+        (self.canonical / "a.txt").write_text("one\n")
+        self.git(self.canonical, "add", "a.txt")
         self.commit("first")
+        self.repo = self.bundle / "svc"
+        self.git(self.canonical, "worktree", "add", "-q", "-b", "work", str(self.repo))
+        self.since = time.time_ns()
 
     def tearDown(self):
         self.dir.cleanup()
 
-    def git(self, *args):
-        subprocess.run(["git", "-C", str(self.repo), *args], check=True, capture_output=True,
+    def git(self, repo, *args):
+        subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True,
                        env={**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_SYSTEM": os.devnull})
 
-    def commit(self, message):
-        self.git("-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "--allow-empty", "-m", message)
+    def commit(self, message, repo=None):
+        self.git(repo or self.canonical, "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q",
+                 "--allow-empty", "-m", message)
+
+    def fingerprint(self, bundles=None, **kwargs):
+        return bundle_fingerprint([self.bundle] if bundles is None else bundles, repos_root=self.repos, **kwargs)
 
     def progressed(self, change):
-        before = bundle_fingerprint([self.bundle])
+        before = self.fingerprint()
         change()
-        return bundle_progressed(before, bundle_fingerprint([self.bundle]))
+        return bundle_progressed(before, self.fingerprint(), since_ns=self.since)
 
     def test_nothing_changed_is_no_progress(self):
-        self.assertEqual([str(self.repo)], list(bundle_fingerprint([self.bundle])))
+        self.assertEqual([str(self.repo)], list(self.fingerprint()))
         self.assertFalse(self.progressed(lambda: None))
 
     def test_a_commit_moves_head(self):
-        self.assertTrue(self.progressed(lambda: self.commit("second")))
+        self.assertTrue(self.progressed(lambda: self.commit("second", self.repo)))
 
-    def test_an_edit_to_a_tracked_file_changes_the_diff(self):
+    def test_an_edit_to_a_tracked_file_counts(self):
         self.assertTrue(self.progressed(lambda: (self.repo / "a.txt").write_text("two\n")))
 
-    def test_a_further_edit_to_an_already_changed_file_still_counts(self):
-        (self.repo / "a.txt").write_text("two\n")
-        self.assertTrue(self.progressed(lambda: (self.repo / "a.txt").write_text("three\n")))
-
-    def test_a_new_untracked_file_counts(self):
+    def test_a_new_file_counts(self):
         self.assertTrue(self.progressed(lambda: (self.repo / "b.txt").write_text("new\n")))
 
-    def test_a_bundle_the_turn_created_or_claimed_counts(self):
-        self.assertTrue(bundle_progressed({}, bundle_fingerprint([self.bundle])))
+    def test_dependency_and_build_output_is_not_walked(self):
+        (self.repo / "node_modules").mkdir()
+        self.assertFalse(self.progressed(lambda: (self.repo / "node_modules" / "x.js").write_text("x\n")))
 
-    def test_an_unreadable_repository_is_never_progress(self):
-        failing = mock.MagicMock(side_effect=subprocess.TimeoutExpired("git", 20))
-        broken = bundle_fingerprint([self.bundle], run=failing)
-        self.assertEqual({str(self.repo): ("unreadable",)}, broken)
-        self.assertFalse(bundle_progressed(broken, bundle_fingerprint([self.bundle])))
-        self.assertFalse(bundle_progressed(bundle_fingerprint([self.bundle]), broken))
-        self.assertFalse(bundle_progressed({}, broken))
+    def test_a_worktree_the_turn_created_counts_and_an_existing_one_it_only_claimed_does_not(self):
+        # setUp created the worktree before self.since: created after a turn began it counts, before it not.
+        created = self.fingerprint()
+        self.assertTrue(bundle_progressed({}, created, since_ns=self.since - 10**10))
+        self.assertFalse(bundle_progressed({}, created, since_ns=self.since))
+
+    def test_repo_config_never_runs_because_no_git_runs(self):
+        marker = self.root / "ran"
+        with open(self.canonical / ".git" / "config", "a") as config:
+            config.write(f"[core]\n\tfsmonitor = touch {marker}\n")
+        (self.repo / ".gitattributes").write_text("* filter=x\n")
+        with mock.patch("subprocess.run") as run, mock.patch("subprocess.Popen") as popen:
+            self.progressed(lambda: (self.repo / "a.txt").write_text("two\n"))
+        run.assert_not_called()
+        popen.assert_not_called()
+        self.assertFalse(marker.exists())
+
+    def test_only_a_worktree_of_a_canonical_clone_is_read(self):
+        outside = self.root / "elsewhere"
+        outside.mkdir()
+        self.git(outside, "init", "-q")
+        (self.bundle / "plain").mkdir()
+        self.git(self.bundle / "plain", "init", "-q")
+        (self.bundle / "linked").symlink_to(self.repo, target_is_directory=True)
+        (self.bundle / "pointed").mkdir()
+        (self.bundle / "pointed" / ".git").write_text(f"gitdir: {outside / '.git'}\n")
+        self.assertEqual([str(self.repo)], list(self.fingerprint()))
+
+    def test_a_pass_past_its_budget_is_never_progress(self):
+        ticks = iter(range(1000))
+        cut = self.fingerprint(deadline=2, clock=lambda: next(ticks))
+        self.assertEqual({PROGRESS_INCOMPLETE: ()}, cut)
+        self.assertFalse(bundle_progressed(cut, self.fingerprint(), since_ns=0))
+        self.assertFalse(bundle_progressed(self.fingerprint(), cut, since_ns=0))
+        with mock.patch("session_lifecycle.PROGRESS_MAX_ENTRIES", 1):
+            self.assertEqual({PROGRESS_INCOMPLETE: ()}, self.fingerprint())
 
     def test_no_bundle_reads_nothing(self):
-        self.assertEqual({}, bundle_fingerprint([]))
-        self.assertEqual({}, bundle_fingerprint([Path(self.dir.name) / "missing"]))
+        self.assertEqual({}, self.fingerprint([]))
+        self.assertEqual({}, self.fingerprint([self.root / "missing"]))
+
+    def test_the_baseline_runs_in_the_background_and_a_late_one_is_incomplete(self):
+        self.assertEqual(self.fingerprint(), BackgroundFingerprint([self.bundle], repos_root=self.repos).result())
+        self.assertEqual({}, BackgroundFingerprint([], repos_root=self.repos).result())
+        gate = threading.Event()
+        with mock.patch("session_lifecycle.bundle_fingerprint", side_effect=lambda *a, **k: gate.wait() and {}):
+            late = BackgroundFingerprint([self.bundle], repos_root=self.repos)
+            self.assertEqual({PROGRESS_INCOMPLETE: ()}, late.result(timeout=0.01))
+            gate.set()
 
 
 if __name__ == "__main__":

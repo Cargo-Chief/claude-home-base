@@ -185,7 +185,8 @@ preflight. Keep broadly useful transport improvements separable so they can be p
   note (`turn_limit` in `restart_resume`, `_start_limit_resume`, `turn_limit_resume_at`): up to
   `MAX_LIMIT_RESUMES` in a row, each only after visible progress (`bundle_fingerprint` and
   `bundle_progressed` over `_progress_bundles`, or `texts_posted` from `on_text`, read before the stop
-  note). The count is `limit_resumes`, carried by the continuation, its `restart_resume`, the journal entry
+  note and the reporter's stop flush). The progress check reads worktree files and never runs git: repo
+  config and attributes are agent-writable. Its baseline runs on a thread (`BackgroundFingerprint`). The count is `limit_resumes`, carried by the continuation, its `restart_resume`, the journal entry
   (`TurnJournal.add`, `_journaled`) and `_recover_thread`; change them together. A person's work resets
   it through `_thread_work_at`. Two lists must name every harness turn kind, so a new kind joins both: the
   `home_base_turn` list set at turn start, and the condition before `_note_thread_work` (newer work

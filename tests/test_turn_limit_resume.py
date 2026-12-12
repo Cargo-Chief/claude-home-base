@@ -3,6 +3,7 @@
 bot.py is compiled against stub globals, as in test_review_turn.py, whose loader and room this reuses.
 """
 
+import ast
 import os
 from pathlib import Path
 import subprocess
@@ -16,9 +17,20 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).parent))
 sys.path.insert(0, str(Path(__file__).parents[1]))
 
-from session_lifecycle import MAX_LIMIT_RESUMES, bundle_fingerprint, bundle_progressed, continues_after_limit
-from test_review_turn import ENV, FakeSession, Room, load
+from session_lifecycle import (
+    MAX_LIMIT_RESUMES, PROGRESS_INCOMPLETE, BackgroundFingerprint, bundle_fingerprint, bundle_progressed,
+    continues_after_limit,
+)
+from test_review_turn import BOT, ENV, FakeSession, Room, load
 from turn_reporter import format_elapsed
+
+class SettledBaseline(BackgroundFingerprint):
+    """The baseline finished before the turn is sent, so an edit the stub agent makes is never raced."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.result()
+
 
 GIT_ENV = {**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_SYSTEM": os.devnull}
 
@@ -29,11 +41,15 @@ class HardLimitStopTest(unittest.TestCase):
         self.addCleanup(self.room.close)
         self.bundle_dir = tempfile.TemporaryDirectory()
         self.addCleanup(self.bundle_dir.cleanup)
-        self.bundle = Path(self.bundle_dir.name) / "CN-1-x"
-        self.repo = self.bundle / "svc"
+        self.root = Path(self.bundle_dir.name)
+        self.bundle = self.root / "worktrees" / "CN-1-x"
+        self.bundle.mkdir(parents=True)
+        self.repo = self.root / "repos" / "svc"
         self.repo.mkdir(parents=True)
         self.git("init", "-q")
         self.commit("first")
+        self.git("worktree", "add", "-q", "-b", "work", str(self.bundle / "svc"))
+        self.repo = self.bundle / "svc"
         self.posts = []
         self.started = []
         self.audits = []
@@ -48,9 +64,9 @@ class HardLimitStopTest(unittest.TestCase):
             self.order.append("note")
             self.posts.append(kwargs["text"])
 
-        def progressed(before, after):
+        def progressed(before, after, *, since_ns):
             self.order.append("progress")
-            return bundle_progressed(before, after)
+            return bundle_progressed(before, after, since_ns=since_ns)
 
         def send(session, text):
             self.agent(session)
@@ -70,10 +86,13 @@ class HardLimitStopTest(unittest.TestCase):
             continues_after_limit=continues_after_limit,
             bundle_fingerprint=bundle_fingerprint,
             bundle_progressed=progressed,
+            BackgroundFingerprint=SettledBaseline,
+            PROGRESS_INCOMPLETE=PROGRESS_INCOMPLETE,
             format_elapsed=format_elapsed,
             _progress_bundles=lambda workspace: [self.bundle],
+            _progress_repos_root=lambda workspace: self.root / "repos",
             _limit_resume_ready=lambda event, session: True,
-            _limit_resume_dropped=lambda restart_resume, event: None,
+            _limit_resume_dropped=lambda restart_resume, event, starting=False: None,
             _start_limit_resume=lambda event, continuation, handoff_from: self.started.append(continuation),
             _register_quick_cancel=lambda *args, **kwargs: None,
             _journal_turn=threading.local(),
@@ -83,6 +102,10 @@ class HardLimitStopTest(unittest.TestCase):
             _take_handoff=lambda *args, **kwargs: None,
         )
         self.ns["_get_or_create_live_session"] = lambda *args, **kwargs: self.session
+        # The real progress reader, run against this namespace's stubs.
+        node = next(node for node in ast.parse(BOT.read_text(encoding="utf-8")).body
+                    if isinstance(node, ast.FunctionDef) and node.name == "_bundles_progressed")
+        exec(compile(ast.Module(body=[node], type_ignores=[]), str(BOT), "exec"), self.ns)
 
     def git(self, *args):
         subprocess.run(["git", "-C", str(self.repo), *args], check=True, capture_output=True, env=GIT_ENV)
