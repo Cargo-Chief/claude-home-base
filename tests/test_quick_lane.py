@@ -197,13 +197,13 @@ class ParseQuickResultTest(unittest.TestCase):
 
 
 FUNCTIONS = ("_quick_lane", "_quick_lane_for", "_run_quick_turn", "_wait_in_work_queue", "_queued_work_still_admitted",
-             "_register_quick_cancel")
+             "_register_quick_cancel", "_quick_part_size", "_audit_quick_turn")
 
 
 def load_functions(names=FUNCTIONS, **namespace):
 	tree = ast.parse(BOT.read_text(encoding="utf-8"))
 	nodes = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in names]
-	ns = {"os": os, "subprocess": subprocess, "threading": threading, "time": time, "SafetyError": SafetyError,
+	ns = {"json": json, "os": os, "subprocess": subprocess, "threading": threading, "time": time, "SafetyError": SafetyError,
 	      "logger": mock.MagicMock(), "audit_logger": mock.MagicMock(), "QUICK_LANE_QUEUE_WAIT": 0,
 	      "QUICK_LANE_POLL": 0.01}
 	ns.update(namespace)
@@ -616,6 +616,110 @@ class RunQuickTurnTest(unittest.TestCase):
 		self.slots.acquire()
 		self.assertEqual("handoff", self.run_turn())
 		self.assertEqual([], self.spawned)
+
+	def audit_line(self):
+		call = self.ns["audit_logger"].info.call_args
+		return call.args[0] % call.args[1:]
+
+	def fields(self, line):
+		return dict(part.split(":", 1) for part in line.split(" | ")[1:])
+
+	def test_the_audit_line_keeps_its_old_prefix_and_appends_timings_and_sizes(self):
+		self.ns["_identity_prompt"] = lambda: "I am Ned."
+		self.ns["_quick_linked_threads"] = lambda text, channel, cancelled: [{"thread_link": "https://x/2"}]
+		self.assertEqual("answered", self.run_turn())
+		line = self.audit_line()
+		self.assertTrue(line.startswith("QUICK_TURN | CHANNEL:C1 | THREAD:1.0 | USER:UKIRK | OUTCOME:answered | "))
+		fields = self.fields(line)
+		self.assertEqual(["CHANNEL", "THREAD", "USER", "OUTCOME", "QUEUE_WAIT", "LOOKUP", "RUN", "PROMPT_CHARS",
+		                  "CONTEXT_CHARS", "PARTS", "IDENTITY_CHARS", "TIMEOUT"], list(fields))
+		for key in ("QUEUE_WAIT", "LOOKUP", "RUN"):
+			self.assertGreaterEqual(float(fields[key]), 0, key)
+		self.assertEqual(str(len("envelope")), fields["PROMPT_CHARS"])
+		self.assertEqual(str(len(self.proc.prompts[0]) - len("envelope\n\n")), fields["CONTEXT_CHARS"])
+		self.assertEqual(str(len("I am Ned.")), fields["IDENTITY_CHARS"])
+		self.assertEqual("240", fields["TIMEOUT"])
+		parts = dict(part.split("=") for part in fields["PARTS"].split(","))
+		self.assertEqual(["snapshot", "lookups", "task", "posts", "sessions", "linked"], list(parts))
+		self.assertTrue(all(value.isdigit() for value in parts.values()), parts)
+
+	def test_the_audit_line_carries_sizes_never_content(self):
+		self.ns["_identity_prompt"] = lambda: "I am Ned."
+		self.run_turn()
+		line = self.audit_line()
+		for text in ("step 4 of 6", "deployed", "It is on dev", "envelope", "I am Ned", "CN-1-thing", "status of",
+		             "https://x/1", "QUICK_CONTEXT"):
+			self.assertNotIn(text, line)
+
+	def test_a_timeout_logs_its_run_time_and_the_lane_timeout(self):
+		self.proc = FakeProc(hang=None)
+		with mock.patch.object(time, "monotonic", side_effect=[0, 1000, 1000, 1000]):
+			self.assertEqual("handoff", self.run_turn(timeout=30))
+		fields = self.fields(self.audit_line())
+		self.assertEqual("timeout", fields["OUTCOME"])
+		self.assertEqual("30", fields["TIMEOUT"])
+		self.assertNotEqual("-", fields["RUN"])
+		self.assertNotEqual("-", fields["CONTEXT_CHARS"])
+
+	def test_busy_logs_the_queue_wait_and_dashes_for_what_never_ran(self):
+		self.slots.acquire()
+		self.slots.acquire()
+		self.assertEqual("handoff", self.run_turn())
+		fields = self.fields(self.audit_line())
+		self.assertEqual("busy", fields["OUTCOME"])
+		self.assertGreaterEqual(float(fields["QUEUE_WAIT"]), 0)
+		self.assertEqual(str(len("envelope")), fields["PROMPT_CHARS"])
+		self.assertEqual("240", fields["TIMEOUT"])
+		for key in ("LOOKUP", "RUN", "CONTEXT_CHARS", "PARTS", "IDENTITY_CHARS"):
+			self.assertEqual("-", fields[key], key)
+
+	def test_a_stop_before_the_run_and_a_peer_turn_log_what_they_measured(self):
+		self.cancel.set()
+		self.assertEqual("stopped", self.run_turn())
+		fields = self.fields(self.audit_line())
+		self.assertEqual("stopped", fields["OUTCOME"])
+		self.assertNotEqual("-", fields["LOOKUP"])
+		self.assertEqual(("-", "-"), (fields["RUN"], fields["IDENTITY_CHARS"]))
+		self.cancel.clear()
+		self.proc = FakeProc(result("SKIP"))
+		self.assertEqual("skipped", self.peer_turn())
+		parts = dict(part.split("=") for part in self.fields(self.audit_line())["PARTS"].split(","))
+		self.assertEqual("-", parts["task"])
+		self.assertEqual("-", parts["posts"])
+
+	def test_a_part_that_cannot_be_measured_never_changes_the_outcome(self):
+		self.ns["json"] = mock.MagicMock(dumps=mock.MagicMock(side_effect=RecursionError("deep")))
+		self.ns["quick_context"] = lambda *args, **kwargs: "CARGO_CHIEF_QUICK_CONTEXT {}"
+		self.assertEqual("answered", self.run_turn())
+		fields = self.fields(self.audit_line())
+		self.assertEqual("answered", fields["OUTCOME"])
+		self.assertIn("snapshot=?", fields["PARTS"])
+
+	def test_empty_task_and_links_are_dashed_like_the_context_omits_them(self):
+		self.ns["thread_bundle_task"] = lambda root, channel, thread: {}
+		self.run_turn()
+		parts = dict(part.split("=") for part in self.fields(self.audit_line())["PARTS"].split(","))
+		self.assertEqual(("-", "-"), (parts["task"], parts["linked"]))
+		self.assertTrue(parts["posts"].isdigit())
+
+	def test_a_failed_spawn_logs_no_run_time(self):
+		def fail(cmd, **kwargs):
+			raise FileNotFoundError("claude")
+
+		self.ns["subprocess"].Popen = fail
+		self.assertEqual("handoff", self.run_turn())
+		fields = self.fields(self.audit_line())
+		self.assertEqual("failed_FileNotFoundError", fields["OUTCOME"])
+		self.assertEqual("-", fields["RUN"])
+		self.assertNotEqual("-", fields["LOOKUP"])
+
+	def test_an_exception_still_logs_the_fields(self):
+		self.ns["build_quick_command"] = mock.MagicMock(side_effect=RuntimeError("boom"))
+		self.assertEqual("handoff", self.run_turn())
+		fields = self.fields(self.audit_line())
+		self.assertEqual("failed_RuntimeError", fields["OUTCOME"])
+		self.assertNotEqual("-", fields["CONTEXT_CHARS"])
+		self.assertEqual("-", fields["RUN"])
 
 
 class WorkQueueTest(unittest.TestCase):

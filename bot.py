@@ -3416,14 +3416,38 @@ def _register_quick_cancel(thread_ts: str, cancel: threading.Event, add: bool) -
             del _quick_cancels[thread_ts]
 
 
+def _quick_part_size(part) -> str:
+    """Encoded size of one quick-context part, or "-" when it was not fetched."""
+    if part is None:
+        return "-"
+    try:
+        return str(len(json.dumps(part, indent=1, default=str)))
+    except Exception:
+        # Measuring must never change the turn's outcome.
+        return "?"
+
+
+def _audit_quick_turn(channel: str, thread_ts: str, user_id: str, outcome: str, stats: dict) -> None:
+    """One QUICK_TURN audit line: the outcome, then timings and sizes, never content."""
+    fields = ("QUEUE_WAIT", "LOOKUP", "RUN", "PROMPT_CHARS", "CONTEXT_CHARS", "PARTS", "IDENTITY_CHARS", "TIMEOUT")
+    extra = " | ".join(f"{key}:{stats.get(key, '-')}" for key in fields)
+    audit_logger.info("QUICK_TURN | CHANNEL:%s | THREAD:%s | USER:%s | OUTCOME:%s | %s",
+                      channel, thread_ts, user_id, outcome, extra)
+
+
 def _run_quick_turn(*, lane, channel: str, thread_ts: str, user_id: str, room_policy, prompt: str,
                     message: str, cancelled: threading.Event, lookups: bool = True,
                     reply_prefix: str = "", peer: bool = False) -> str:
     """Run one read-only quick turn: "answered", "skipped", "stopped" or "handoff" (any failure hands off)."""
+    started = time.perf_counter()
+    stats = {"PROMPT_CHARS": len(prompt), "TIMEOUT": lane.timeout}
     if not _quick_slots.acquire(timeout=QUICK_LANE_QUEUE_WAIT):
-        audit_logger.info("QUICK_TURN | CHANNEL:%s | THREAD:%s | USER:%s | OUTCOME:busy", channel, thread_ts, user_id)
+        stats["QUEUE_WAIT"] = f"{time.perf_counter() - started:.2f}"
+        _audit_quick_turn(channel, thread_ts, user_id, "busy", stats)
         return "handoff"
-    outcome, posted = "handoff", False
+    acquired = time.perf_counter()
+    stats["QUEUE_WAIT"] = f"{acquired - started:.2f}"
+    outcome, posted, spawned, ended = "handoff", False, None, None
     try:
         root = room_policy.root
         try:
@@ -3437,19 +3461,27 @@ def _run_quick_turn(*, lane, channel: str, thread_ts: str, user_id: str, room_po
         found = _quick_lookups(message, root, env, cancelled) if lookups else {}
         # A person asking about this thread also gets its bundle's whole TASK.md and what this agent sent.
         extra = lookups and not peer
-        context = quick_context(
-            _quick_snapshot(root), found,
-            thread_task=thread_bundle_task(root, channel=channel, thread=thread_ts) if extra else None,
-            own_posts=_own_recent_posts(channel, thread_ts, cancelled) if extra else None,
-            live_sessions=_quick_live_sessions(channel, thread_ts, cancelled) if extra else None,
-            linked_threads=_quick_linked_threads(message, channel, cancelled) if extra else None,
-        )
+        snapshot = _quick_snapshot(root)
+        thread_task = thread_bundle_task(root, channel=channel, thread=thread_ts) if extra else None
+        own_posts = _own_recent_posts(channel, thread_ts, cancelled) if extra else None
+        live_sessions = _quick_live_sessions(channel, thread_ts, cancelled) if extra else None
+        linked_threads = _quick_linked_threads(message, channel, cancelled) if extra else None
+        context = quick_context(snapshot, found, thread_task=thread_task, own_posts=own_posts,
+                                live_sessions=live_sessions, linked_threads=linked_threads)
+        stats["CONTEXT_CHARS"] = len(context)
+        # Dash exactly the parts quick_context leaves out.
+        parts = (("snapshot", snapshot), ("lookups", found if lookups else None), ("task", thread_task or None),
+                 ("posts", own_posts), ("sessions", live_sessions), ("linked", linked_threads or None))
+        stats["PARTS"] = ",".join(f"{name}={_quick_part_size(part)}" for name, part in parts)
         if cancelled.is_set():
             outcome = "stopped"
             return "stopped"
-        cmd = build_quick_command(lane, identity_prompt=_identity_prompt())
+        identity = _identity_prompt()
+        stats["IDENTITY_CHARS"] = len(identity)
+        cmd = build_quick_command(lane, identity_prompt=identity)
         proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                 text=True, cwd=root / "docs", env=env, start_new_session=True)
+        spawned = time.perf_counter()
         deadline = time.monotonic() + lane.timeout
         stdout, pending = None, f"{prompt}\n\n{context}"
         while stdout is None:
@@ -3458,6 +3490,7 @@ def _run_quick_turn(*, lane, channel: str, thread_ts: str, user_id: str, room_po
             except subprocess.TimeoutExpired:
                 pending = None
                 if cancelled.is_set() or time.monotonic() >= deadline:
+                    ended = time.perf_counter()
                     stop_process_tree(proc)
                     for pipe in (proc.stdout, proc.stdin):
                         try:
@@ -3467,6 +3500,7 @@ def _run_quick_turn(*, lane, channel: str, thread_ts: str, user_id: str, room_po
                             pass
                     outcome = "stopped" if cancelled.is_set() else "timeout"
                     return "stopped" if cancelled.is_set() else "handoff"
+        ended = time.perf_counter()
         if cancelled.is_set():
             outcome = "stopped"
             return "stopped"
@@ -3491,8 +3525,11 @@ def _run_quick_turn(*, lane, channel: str, thread_ts: str, user_id: str, room_po
         return "answered" if posted else "handoff"
     finally:
         _quick_slots.release()
-        audit_logger.info("QUICK_TURN | CHANNEL:%s | THREAD:%s | USER:%s | OUTCOME:%s",
-                          channel, thread_ts, user_id, outcome)
+        now = time.perf_counter()
+        stats["LOOKUP"] = f"{(now if spawned is None else spawned) - acquired:.2f}"
+        if spawned is not None:
+            stats["RUN"] = f"{(now if ended is None else ended) - spawned:.2f}"
+        _audit_quick_turn(channel, thread_ts, user_id, outcome, stats)
 
 
 def _peer_turn_allowed(thread_ts: str, now: float | None = None) -> tuple[bool, bool]:
