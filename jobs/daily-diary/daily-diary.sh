@@ -110,19 +110,25 @@ still_running() {
     kill -0 "$1" 2>/dev/null
 }
 
+group_alive() {
+    kill -0 -- "-$1" 2>/dev/null
+}
+
 # Runs in the background: TERM after TIMEOUT, KILL after KILL_GRACE, and logs what actually happened.
+# run_model starts the model as its own process group, so signals to -pid reach every descendant.
 timeout_watchdog() {
     local phase="$1"
     local pid="$2"
     local waited=0
-    sleep "$TIMEOUT" &
-    local sleeper=$!
+    local sleeper=""
     trap 'kill "$sleeper" 2>/dev/null; exit 0' TERM
+    sleep "$TIMEOUT" &
+    sleeper=$!
     wait "$sleeper"
     # Past the deadline, finish escalating and logging even if run_model's cleanup signals us.
     trap '' TERM
     still_running "$pid" || exit 0
-    kill -TERM "$pid" 2>/dev/null
+    kill -TERM -- "-$pid" 2>/dev/null
     echo "[$DATE] TIMEOUT: $phase sent TERM after ${TIMEOUT}s" >> "$LOG_FILE"
     while (( waited < KILL_GRACE )) && still_running "$pid"; do
         sleep 1
@@ -130,26 +136,36 @@ timeout_watchdog() {
     done
     if ! still_running "$pid"; then
         echo "[$DATE] TIMEOUT: $phase exited after TERM" >> "$LOG_FILE"
-        exit 0
-    fi
-    # Children first: once the parent dies they reparent to launchd and pkill -P matches nothing.
-    pkill -KILL -P "$pid" 2>/dev/null
-    kill -KILL "$pid" 2>/dev/null
-    waited=0
-    while (( waited < 5 )) && still_running "$pid"; do
-        sleep 1
-        waited=$((waited + 1))
-    done
-    if still_running "$pid"; then
-        echo "[$DATE] TIMEOUT: $phase still alive after KILL (pid $pid)" >> "$LOG_FILE"
     else
+        kill -KILL -- "-$pid" 2>/dev/null
+        waited=0
+        while (( waited < 5 )) && still_running "$pid"; do
+            sleep 1
+            waited=$((waited + 1))
+        done
+        if still_running "$pid"; then
+            echo "[$DATE] TIMEOUT: $phase still alive after KILL (pid $pid)" >> "$LOG_FILE"
+            exit 0
+        fi
         echo "[$DATE] TIMEOUT: $phase killed with KILL after ignoring TERM for ${KILL_GRACE}s" >> "$LOG_FILE"
+    fi
+    # Descendants can outlive the model; sweep its process group.
+    if group_alive "$pid"; then
+        kill -KILL -- "-$pid" 2>/dev/null
+        sleep 1
+        if group_alive "$pid"; then
+            echo "[$DATE] TIMEOUT: $phase left processes alive in group $pid after KILL" >> "$LOG_FILE"
+        else
+            echo "[$DATE] TIMEOUT: $phase left processes behind; killed them with KILL" >> "$LOG_FILE"
+        fi
     fi
 }
 
 run_model() {
     local phase="$1"
     local prompt="$2"
+    # Job control gives the model and the watchdog each their own process group.
+    set -m
     # exec so the watchdog's TERM reaches claude rather than an intermediate subshell
     (cd "$WORKSPACE_ROOT" && exec "$HOME_BASE_PYTHON" "$CREDENTIAL_WRAPPER" -- \
         claude -p --permission-mode auto "$prompt" \
@@ -157,10 +173,13 @@ run_model() {
     local model_pid=$!
     timeout_watchdog "$phase" "$model_pid" &
     local watchdog_pid=$!
+    set +m
     wait "$model_pid" 2>/dev/null
     local model_status=$?
     kill "$watchdog_pid" 2>/dev/null
     wait "$watchdog_pid" 2>/dev/null
+    # Catches a sleeper orphaned when the cancel beat the watchdog's trap.
+    kill -TERM -- "-$watchdog_pid" 2>/dev/null
     if [[ $model_status -ne 0 ]]; then
         echo "[$DATE] ERROR: $phase exited with status $model_status" >> "$LOG_FILE"
         return "$model_status"

@@ -114,6 +114,8 @@ the private index refresh succeeds. A model, validation, or indexing failure exi
 `ERROR`; it must never be reported as a completed diary run.
 
 A run still going after 45 minutes gets TERM, then KILL 30 seconds later if it is still alive.
+Both go to the run's whole process group, so tool commands it started go with it, and anything
+left in the group after the run ends is killed and logged.
 The log says which happened: `exited after TERM`, `killed with KILL`, or `still alive after KILL`.
 `DIARY_TIMEOUT_SECONDS` and `DIARY_KILL_GRACE_SECONDS` override the two limits.
 

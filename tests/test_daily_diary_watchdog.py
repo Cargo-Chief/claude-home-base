@@ -18,7 +18,15 @@ CLAUDE_STUBS = {
     "ignores_term": "#!/bin/bash\ntrap '' TERM\nsleep 600\n",
     "exits_on_term": "#!/bin/bash\nexec sleep 600\n",
     "finishes": "#!/bin/bash\nexit 0\n",
+    # A grandchild that also ignores TERM: only a process-group KILL reaches it.
+    "grandchild_ignores_term": "#!/bin/bash\ntrap '' TERM\n/bin/bash -c 'sleep 611'\n",
+    # Exits on TERM but leaves a TERM-ignoring child behind.
+    "leaves_child_behind": "#!/bin/bash\n(trap '' TERM; exec sleep 612) &\nexec sleep 600\n",
 }
+
+
+def leftover(pattern: str) -> str:
+    return subprocess.run(["pgrep", "-f", pattern], capture_output=True, text=True).stdout.strip()
 
 
 def _write(path: Path, text: str, executable: bool = False) -> None:
@@ -98,8 +106,21 @@ class DiaryWatchdogTest(unittest.TestCase):
         self.assertNotIn("TIMEOUT", log)
         self.assertIn("Diary generation complete.", log)
         self.assertLess(elapsed, 10)
-        leftover = subprocess.run(["pgrep", "-f", "^sleep 987$"], capture_output=True, text=True)
-        self.assertEqual("", leftover.stdout.strip())
+        self.assertEqual("", leftover("^sleep 987$"))
+
+    def test_grandchildren_are_killed_with_the_run(self):
+        status, log, _ = self.run_diary("grandchild_ignores_term", timeout=1, grace=2)
+        self.assertEqual(1, status)
+        self.assertIn("TIMEOUT: diary author killed with KILL after ignoring TERM for 2s", log)
+        self.assertNotIn("left processes", log)
+        self.assertEqual("", leftover("^sleep 611$"))
+
+    def test_leftover_children_are_swept_and_logged(self):
+        status, log, _ = self.run_diary("leaves_child_behind", timeout=1, grace=3)
+        self.assertEqual(1, status)
+        self.assertIn("TIMEOUT: diary author exited after TERM", log)
+        self.assertIn("TIMEOUT: diary author left processes behind; killed them with KILL", log)
+        self.assertEqual("", leftover("^sleep 612$"))
 
     def test_rejects_non_numeric_timeouts(self):
         _write(self.home / ".local/bin/claude", CLAUDE_STUBS["finishes"], executable=True)
