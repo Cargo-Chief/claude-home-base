@@ -344,7 +344,22 @@ fallback a governed delegate retains its own bounded call timeout and generation
 its held launcher lock keeps the owner alive long enough for the launcher to meter the return, and
 the owner receives a fresh inactivity window when the delegate exits. A hard limit, `MAX_TURN_RUNTIME` (default three hours, 600–21600 seconds), still
 prevents a continuously noisy or repeatedly delegating turn from holding one of the two admission
-slots forever; the status line and progress notices show a long turn is moving. Gate A also writes metadata-only audit records, removes stale temporary files
+slots forever; the status line and progress notices show a long turn is moving. When a person's own
+work turn reaches the hard limit and its process stopped, home-base continues it once by itself
+(`continues_after_limit`, `_limit_resume_ready`, `_start_limit_resume`): the stop note says it is
+continuing, and after the turn releases its locks a continuation turn runs in the same thread with
+`TURN_LIMIT_RESUME_NOTE`. It is a `restart_resume` turn marked `turn_limit` (journaled, no route claim,
+relevance rule, quick lane, steering or handoff), and its envelope carries `turn_limit_resume_at` with
+the person's operator authority, never approval. A review, a turn home-base started (a restart or a
+continuation), a peer, notice, thread-message or forwarded turn, a process that may still be running,
+a thread someone stopped or whose bundle was handed off, a person or room that no longer qualifies,
+and a thread with neither a live process nor a saved session all stop and ask, as before
+(`TURN_LIMIT_RESUME` audit line). The Codex fallback's own hard limit does not continue.
+
+A resumed Claude process whose session ended with a background task still running emits a `result`
+with no model turn before it answers. The reader ignores such a result (`is_unanswered_result`: zero
+`num_turns`, no text, no error, no assistant event since the turn began, no interrupt pending), so the
+turn ends on its reply instead of finishing empty while the model is still working. Gate A also writes metadata-only audit records, removes stale temporary files
 at startup, and refuses file transfer or transcript search. Additional Slack threads wait behind
 the two active turns and start automatically when capacity is available; requests are not
 discarded at the session cap.

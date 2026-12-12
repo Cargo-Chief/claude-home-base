@@ -236,6 +236,29 @@ class BackgroundAgents:
             return any(now - started < self._max_age for started in self._running.values())
 
 
+def is_unanswered_result(data: Mapping[str, Any], *, output_seen: bool, interrupting: bool) -> bool:
+    """A `result` that answers no message: zero model turns, no text, nothing streamed, no interrupt sent.
+
+    A resumed CLI emits one at startup when its session ended with a background task still running.
+    """
+    return (
+        data.get("num_turns") == 0
+        and not data.get("is_error")
+        and not data.get("result")
+        and not output_seen
+        and not interrupting
+    )
+
+
+def continues_after_limit(*, limit: str, review: bool, home_base_turn: bool, stop_outcome: str) -> bool:
+    """Whether home-base starts one continuation turn itself after a turn's hard-limit stop.
+
+    Only a person's own work turn continues, once; a turn home-base started (a restart, a continuation)
+    or a process that may still be running stops and asks the person.
+    """
+    return limit == "hard" and not review and not home_base_turn and stop_outcome != "still running"
+
+
 def stop_timed_out_session(session: Any, interrupt) -> str:
     """Silence a timed-out turn before interrupting it.
 

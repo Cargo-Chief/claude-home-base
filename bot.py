@@ -233,7 +233,9 @@ from session_lifecycle import (
     REVIEW_SESSION_SLOTS,
     ReviewSlots,
     TurnAdmission,
+    continues_after_limit,
     hold_thread_turn,
+    is_unanswered_result,
     needs_eviction,
     oldest_evictable_session,
     owner_stream_event_is_activity,
@@ -880,6 +882,10 @@ RESTART_RESUME_NOTE = (
     "off. Pick the work back up from where it stopped."
 )
 RESTART_STATUS_LINE = ":warning: _interrupted by a home-base restart_"
+TURN_LIMIT_RESUME_NOTE = (
+    "Your last turn in this thread reached its {limit} hard limit and home-base stopped it at {at}. "
+    "Pick the work back up from where it stopped."
+)
 RESTART_RESUMING_NOTE = "Home-base restarted and cut off my turn here; picking the work back up."
 RESTART_PARK_NOTE = (
     "Home-base restarted again while I was picking this thread's work back up, so I won't pick it up a "
@@ -974,6 +980,10 @@ class LiveSession:
     waking: int = 0
     # Whom the running turn's saves record: its person, or None (a forwarded reply) to keep the recorded one
     record_person: str | None = None
+    # Set by the running turn's first assistant event; a result before it may answer no message
+    turn_output_seen: bool = False
+    # Set while an interrupt is pending, so the interrupted turn's result always ends it
+    interrupting: bool = False
 
 
 # thread_ts → LiveSession
@@ -1547,6 +1557,7 @@ def _reader_loop(session: LiveSession) -> None:
                     session.session_id = sid
 
             elif msg_type == "assistant":
+                session.turn_output_seen = True
                 content = data.get("message", {}).get("content", [])
                 # Subagent (Agent/Task) events stream through the same stdout
                 # with parent_tool_use_id set — their text is internal chatter,
@@ -1618,6 +1629,11 @@ def _reader_loop(session: LiveSession) -> None:
                             _deliver_text(session, text)
 
             elif msg_type == "result":
+                if is_unanswered_result(data, output_seen=session.turn_output_seen,
+                                        interrupting=session.interrupting):
+                    # Ending the turn here would drop the reply that follows.
+                    logger.warning(f"Ignored a result that answered no message in thread {session.thread_ts}")
+                    continue
                 session.pending_tools.clear()
                 for record in session.delegation_tracker.finish_turn():
                     audit_logger.info(format_delegation_audit(
@@ -3760,6 +3776,8 @@ def process_message_async(
     review = review_admission is not None
     # Home-base's own resume note, as against a person's message sent again after a restart.
     restart_note = bool((restart_resume or {}).get("note"))
+    # The one continuation home-base starts itself after a hard-limit stop; it never continues again.
+    limit_resume = bool((restart_resume or {}).get("turn_limit"))
     # A review notice and a thread message share the wake path: live session, recorded resume, or the idle note.
     notice = review_notice or thread_message
     # A turn the harness started (not a person's own message); none of them hands off or sends a thread message.
@@ -3985,7 +4003,8 @@ def process_message_async(
         handoff_from=handoff_from,
         review_notice=review_notice["pr"] if review_notice else None,
         peer_agent=bool(peer_turn),
-        restart_resume=(restart_resume or {}).get("at"),
+        restart_resume=None if limit_resume else (restart_resume or {}).get("at"),
+        turn_limit_resume=(restart_resume or {}).get("at") if limit_resume else None,
         thread_message_from=(thread_message or {}).get("message_from"),
     )
     text = f"{build_review_task(review_admission.pr, room_policy.root, review_admission.plan)}\n\n{envelope}" if review else prefix + envelope
@@ -4150,6 +4169,8 @@ def process_message_async(
         message_request = None
         # One provider works a thread at a time; a Claude work turn holds this lock while it runs.
         held_thread_lock = None
+        # Set by a hard-limit stop that home-base continues; started once the locks are released.
+        continuation = None
         reroute = False
         wait_for_slot = False
 
@@ -4318,6 +4339,8 @@ def process_message_async(
                     session.reporter.begin()
                     session.pending_tools.clear()
                     session._turn_done.clear()
+                    session.turn_output_seen = False
+                    session.interrupting = False
                     session.turn_senders = {user_id}
                     session.record_person = None if forward else process_user
                     session.limit_notices.clear()
@@ -4352,6 +4375,15 @@ def process_message_async(
                             session.reporter.finish(state="stopped")
                         stop_outcome = stop_timed_out_session(session, _stop_review if review else _interrupt_session)
                         minutes = CLAUDE_TIMEOUT // 60
+                        if continues_after_limit(
+                            limit=timeout_limit, review=review, stop_outcome=stop_outcome,
+                            home_base_turn=bool(restart_resume or review_notice or peer_turn or thread_message
+                                                or forward),
+                        ) and _limit_resume_ready(event, session):
+                            continuation = {
+                                "at": time.strftime("%Y-%m-%d %H:%M %Z"), "limit": format_elapsed(turn_limit),
+                                "replaces": getattr(_journal_turn, "entry", None),
+                            }
                         # A review that already posted its reply and completion line needs no timeout note.
                         if not (review and session.review_done):
                             slack_client.chat_postMessage(
@@ -4362,6 +4394,11 @@ def process_message_async(
                                      f"Turn reached its {format_elapsed(turn_limit)} hard limit; stopped. ")
                                     + ("The review never confirmed it finished; check the PR for its comments, "
                                        "or ask again to rerun it." if review else
+                                       "Working files and thread continuity were preserved; "
+                                       "continuing automatically in a new turn." if continuation else
+                                       "Working files and thread continuity were preserved; this turn already "
+                                       "continued once on its own, so tell me to resume when ready." if limit_resume
+                                       and timeout_limit == "hard" else
                                        "Working files and thread continuity were preserved; "
                                        "tell me to resume when ready.")
                                     + ("" if stop_outcome != "still running"
@@ -4376,6 +4413,9 @@ def process_message_async(
                             stop_outcome,
                             session.session_id or "none",
                         )
+                        if continuation:
+                            audit_logger.info("TURN_LIMIT_RESUME | CHANNEL:%s | THREAD:%s | LIMIT:%s",
+                                              channel, thread_ts, continuation["limit"])
                         return
 
                     audit_session_id = session.session_id
@@ -4543,6 +4583,8 @@ def process_message_async(
                 _turn_admission.release()
             if review_slot_held:
                 _review_slots.release()
+            if continuation:
+                _start_limit_resume(event, continuation, handoff_from=handoff_from)
 
         if wait_for_slot and notice:
             slot = {}
@@ -5149,6 +5191,7 @@ def _interrupt_session(session: LiveSession) -> str:
     Returns "interrupted" when the turn ended cleanly, "killed" when the process tree had to be
     killed and is gone, and "still running" when the kill could not be confirmed.
     """
+    session.interrupting = True
     try:
         payload = json.dumps({"type": "control_request",
                               "request_id": f"interrupt-{int(time.time() * 1000)}",
@@ -6128,6 +6171,33 @@ def _recovery_admitted(entry: dict) -> bool:
     except SafetyError:
         return False
     return not policy.review_only and _channel_allowed(channel, entry["event"].get("channel_type", ""))
+
+
+def _limit_resume_ready(event: dict, session: LiveSession) -> bool:
+    """The thread can take its continuation: nobody stopped it, its bundle stayed, the person and room
+    still qualify, and the work has a session to continue in."""
+    thread_ts = event.get("thread_ts") or event.get("ts") or ""
+    if _shutting_down.is_set() or session.bundle_moved:
+        return False
+    with _live_sessions_lock:
+        if thread_ts in _handoff_stops:
+            return False
+    if not _recovery_admitted({"event": event, "channel": event.get("channel", "")}):
+        return False
+    alive = session.proc.poll() is None and not session.stop_done
+    return alive or _has_saved_session(thread_ts, "claude")
+
+
+def _start_limit_resume(event: dict, continuation: dict, *, handoff_from: str | None) -> None:
+    """Start the one continuation turn after a hard-limit stop, as the person, never as an approver."""
+    resumed = {key: value for key, value in event.items() if key != "files"}
+    resumed["text"] = TURN_LIMIT_RESUME_NOTE.format(limit=continuation["limit"], at=continuation["at"])
+    restart = {"at": continuation["at"], "attempt": 0, "replaces": continuation["replaces"], "note": True,
+               "turn_limit": True}
+    threading.Thread(
+        target=process_message_async, args=(resumed,),
+        kwargs={"handoff_from": handoff_from, "restart_resume": restart}, daemon=True,
+    ).start()
 
 
 def _recover_interrupted_turns(entries: list[dict], restarted_at: str) -> None:

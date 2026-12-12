@@ -181,7 +181,8 @@ preflight. Keep broadly useful transport improvements separable so they can be p
   `restart_note` ones for the resume note alone (relevance prefix, quick lane, `from_handoff` at both
   `_take_handoff` sites, the no-steer reroute beside `peer_turn`) sit beside the `handoff_from` ones;
   `build_authority_envelope` treats both as operator-never-approver and `_build_harness_prompt` explains
-  `restart_resume_at`: change them together. `_journal_running` names the provider at every turn start, and
+  `restart_resume_at`: change them together. The one continuation after a hard-limit stop reuses the
+  resume note (`turn_limit` in `restart_resume`, `_start_limit_resume`, `turn_limit_resume_at`). `_journal_running` names the provider at every turn start, and
   `_shutting_down` freezes the journal on the exit signal. A new kind of harness turn must decide whether
   `_journaled` records it. See README
 - A listed peer bot is never a person (`_is_peer_bot` in `handle_mention`, `is_authorized` and the

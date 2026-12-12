@@ -399,7 +399,8 @@ class RestartWiringTest(unittest.TestCase):
 		self.assertIn("(not peer_turn) and (not restart_resume) and (not thread_message):\n        route_result = _reply_routes.claim(", self.process)
 		self.assertIn("(not restart_note) and (not thread_message) and needs_relevance_prefix(", self.process)
 		self.assertIn("harness_turn=bool(review or handoff_from or review_notice or peer_turn or forward or restart_note or thread_message)", self.process)
-		self.assertIn("restart_resume=(restart_resume or {}).get('at')", self.process)
+		self.assertIn("restart_resume=None if limit_resume else (restart_resume or {}).get('at')", self.process)
+		self.assertIn("turn_limit_resume=(restart_resume or {}).get('at') if limit_resume else None", self.process)
 
 	def test_a_resume_note_never_hands_off_or_steers_but_a_redelivered_message_is_a_persons(self):
 		self.assertIn("restart_note = bool((restart_resume or {}).get('note'))", self.process)
@@ -416,6 +417,94 @@ class RestartWiringTest(unittest.TestCase):
 		main = bot_source("main")
 		self.assertLess(main.index("interrupted = _journal('start') or []"), main.index("serve_http("))
 		self.assertIn("target=_recover_interrupted_turns, args=(interrupted, restarted_at)", main)
+
+
+class TurnLimitEnvelopeTest(unittest.TestCase):
+	def test_a_continuation_runs_as_the_person_but_never_as_an_approver(self):
+		authority = AuthorityPolicy(frozenset({"UKIRK"}), frozenset({"UKIRK"}))
+		text = build_authority_envelope(authority, sender_id="UKIRK", sender_name="Kirk", channel_id="C1",
+		                                permission_mode="auto", message="note", turn_limit_resume="2026-12-12 10:00 PST")
+		payload = json.loads(text.split("\n")[1])
+		self.assertEqual(("authorized_operator", False), (payload["current_sender"]["authority"], payload["current_sender"]["named_approver"]))
+		self.assertEqual("2026-12-12 10:00 PST", payload["turn_limit_resume_at"])
+		self.assertNotIn("restart_resume_at", payload, "a continuation is not a restart")
+
+	def test_an_unauthorized_person_gets_no_continuation(self):
+		with self.assertRaises(safety.SafetyError):
+			build_authority_envelope(AuthorityPolicy(frozenset({"UKIRK"}), frozenset()), sender_id="UGONE", sender_name="x",
+			                         channel_id="C1", permission_mode="auto", message="note", turn_limit_resume="now")
+
+	def test_the_harness_prompt_explains_the_continuation(self):
+		source = Path(safety.__file__).read_text(encoding="utf-8")
+		self.assertIn("A turn whose envelope has turn_limit_resume_at", source)
+
+
+class StartLimitResumeTest(unittest.TestCase):
+	def setUp(self):
+		self.turns = []
+		ns = load_functions({"_start_limit_resume"}, TURN_LIMIT_RESUME_NOTE="limit {limit} at {at}",
+		                    process_message_async=lambda event, **kwargs: self.turns.append((event, kwargs)))
+		ns["_start_limit_resume"](dict(event("100.2"), files=[{"id": "F1"}]),
+		                          {"at": "10:00", "limit": "3h00m", "replaces": "E1"}, handoff_from="99.1")
+		for _ in range(50):
+			if self.turns:
+				break
+			threading.Event().wait(0.02)
+
+	def test_the_continuation_is_the_persons_turn_with_the_note_and_the_original_authority(self):
+		[(sent, kwargs)] = self.turns
+		self.assertEqual("limit 3h00m at 10:00", sent["text"])
+		self.assertEqual("UKIRK", sent["user"], "it runs as the person who started the stopped turn")
+		self.assertNotIn("files", sent)
+		self.assertEqual("99.1", kwargs["handoff_from"], "a handoff turn keeps its handoff origin")
+		self.assertEqual({"at": "10:00", "attempt": 0, "replaces": "E1", "note": True, "turn_limit": True},
+		                 kwargs["restart_resume"])
+
+
+class LimitResumeReadyTest(unittest.TestCase):
+	def check(self, admitted=True, saved=False, alive=True, stopped=False, moved=False, shutting=False):
+		shutdown = threading.Event()
+		if shutting:
+			shutdown.set()
+		ns = load_functions(
+			{"_limit_resume_ready"}, _shutting_down=shutdown, _live_sessions_lock=threading.Lock(),
+			_handoff_stops={"100.1"} if stopped else set(), _recovery_admitted=lambda entry: admitted,
+			_has_saved_session=lambda thread, provider: saved and provider == "claude",
+		)
+		session = mock.MagicMock(bundle_moved=moved, stop_done=None if alive else threading.Event())
+		session.proc.poll.return_value = None if alive else 0
+		return ns["_limit_resume_ready"](event("100.2"), session)
+
+	def test_a_live_or_saved_session_can_be_continued(self):
+		self.assertTrue(self.check())
+		self.assertTrue(self.check(alive=False, saved=True), "a killed process resumes its saved session")
+		self.assertFalse(self.check(alive=False, saved=False), "nothing to continue in")
+
+	def test_a_stop_a_handed_off_bundle_a_shutdown_or_a_person_no_longer_served_blocks_it(self):
+		self.assertFalse(self.check(stopped=True))
+		self.assertFalse(self.check(moved=True))
+		self.assertFalse(self.check(shutting=True))
+		self.assertFalse(self.check(admitted=False))
+
+
+class TurnLimitWiringTest(unittest.TestCase):
+	def setUp(self):
+		self.process = bot_source("process_message_async")
+
+	def test_only_a_persons_own_turn_continues_and_only_after_the_locks_are_released(self):
+		self.assertIn("home_base_turn=bool(restart_resume or review_notice or peer_turn or thread_message or forward)", self.process)
+		self.assertIn("and _limit_resume_ready(event, session):", self.process)
+		release = self.process.index("_turn_admission.release()")
+		self.assertLess(release, self.process.index("_start_limit_resume(event, continuation, handoff_from=handoff_from)"))
+
+	def test_a_continuation_is_a_resume_note_that_cannot_continue_again(self):
+		self.assertIn("limit_resume = bool((restart_resume or {}).get('turn_limit'))", self.process)
+		self.assertIn("continuing automatically in a new turn.", self.process)
+		self.assertIn("continued once on its own, so tell me to resume when ready.", self.process)
+
+	def test_each_turn_starts_with_no_output_seen_and_no_interrupt_pending(self):
+		self.assertIn("session._turn_done.clear()\n                    session.turn_output_seen = False\n                    session.interrupting = False", self.process)
+		self.assertIn("session.interrupting = True", bot_source("_interrupt_session"))
 
 
 if __name__ == "__main__":

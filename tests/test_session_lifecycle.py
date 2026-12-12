@@ -8,7 +8,9 @@ from session_lifecycle import (
     PendingTools,
     ReviewSlots,
     TurnAdmission,
+    continues_after_limit,
     hold_thread_turn,
+    is_unanswered_result,
     needs_eviction,
     oldest_evictable_session,
     owner_stream_event_is_activity,
@@ -451,6 +453,44 @@ class BackgroundAgentsAgeTest(unittest.TestCase):
         self.assertTrue(agents.running())
         clock.now = 70
         self.assertFalse(agents.running())
+
+class UnansweredResultTest(unittest.TestCase):
+    # The shape a resumed CLI emits before its first reply when its session ended with a background task running.
+    STARTUP = {"type": "result", "subtype": "success", "is_error": False, "num_turns": 0, "result": ""}
+
+    def test_a_result_with_no_model_turn_and_nothing_streamed_answers_no_message(self):
+        self.assertTrue(is_unanswered_result(self.STARTUP, output_seen=False, interrupting=False))
+
+    def test_any_sign_of_a_real_turn_keeps_the_result(self):
+        self.assertFalse(is_unanswered_result({**self.STARTUP, "num_turns": 1}, output_seen=False, interrupting=False))
+        self.assertFalse(is_unanswered_result({**self.STARTUP, "result": "4"}, output_seen=False, interrupting=False))
+        self.assertFalse(is_unanswered_result({**self.STARTUP, "is_error": True}, output_seen=False, interrupting=False))
+        self.assertFalse(is_unanswered_result(self.STARTUP, output_seen=True, interrupting=False))
+
+    def test_an_interrupted_turn_always_ends_on_its_result(self):
+        self.assertFalse(is_unanswered_result(self.STARTUP, output_seen=False, interrupting=True))
+
+    def test_a_cli_that_reports_no_turn_count_keeps_every_result(self):
+        legacy = {key: value for key, value in self.STARTUP.items() if key != "num_turns"}
+        self.assertFalse(is_unanswered_result(legacy, output_seen=False, interrupting=False))
+
+
+class ContinuesAfterLimitTest(unittest.TestCase):
+    def check(self, **overrides):
+        args = {"limit": "hard", "review": False, "home_base_turn": False, "stop_outcome": "interrupted"}
+        args.update(overrides)
+        return continues_after_limit(**args)
+
+    def test_a_persons_turn_stopped_at_the_hard_limit_continues(self):
+        self.assertTrue(self.check())
+        self.assertTrue(self.check(stop_outcome="killed"))
+
+    def test_reviews_home_base_turns_live_processes_and_inactivity_stops_do_not(self):
+        self.assertFalse(self.check(review=True))
+        self.assertFalse(self.check(home_base_turn=True), "a continuation that hits the limit again asks the person")
+        self.assertFalse(self.check(stop_outcome="still running"))
+        self.assertFalse(self.check(limit="inactivity"))
+
 
 if __name__ == "__main__":
     unittest.main()
