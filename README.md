@@ -12,6 +12,16 @@ generated `AGENTS.md`, and a `CLAUDE.md` symlink to it. Room entries must explic
 root, permission mode, overlay, private escalation channel, primary model/effort, explicit OpenAI
 fallback, and role.
 
+The `docs` clone keeps itself current. Every 15 minutes (`DOCS_FETCH_INTERVAL`) the bot fetches
+`origin master` for each configured room root through the GitHub App wrapper
+(`with_github_app_token.py`, read-only token request), and both after that fetch and at each
+preflight it fast-forwards local `master` to the local `origin/master` (`fast_forward_shared_clone`).
+A fast-forward runs only on a clean `master` whose HEAD is an ancestor of `origin/master`, holds
+`docs-ff.lock` in the clone's git dir for a few seconds at most, and never resets, rebases, stashes
+or fetches. A failed fetch or fast-forward logs a warning and the session starts anyway. `agent-kit`
+is never fast-forwarded: installed skills symlink into it, so updating it stays an operator step, and
+preflight only warns when it is behind.
+
 A top-level `default_channel` entry, with the same required keys, serves every channel the app is
 invited to that has no `channels` entry of its own. It never applies to DMs, which use `dm_users`,
 and a default marked `review_only` is ignored. In a default-served channel the agent acts only on

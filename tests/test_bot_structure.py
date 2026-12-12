@@ -354,6 +354,12 @@ class BotTurnStructureTest(unittest.TestCase):
         self.assertIn("tick_all(", heartbeat)
         self.assertIn("except Exception", heartbeat)
 
+    def test_docs_fetch_loop_is_guarded_and_started(self):
+        loop = ast.unparse(self._function("_docs_fetch_loop"))
+        self.assertIn("refresh_docs_clone(root, os.environ, python=sys.executable)", loop)
+        self.assertIn("except Exception", loop)
+        self.assertIn("threading.Thread(target=_docs_fetch_loop, daemon=True).start()", ast.unparse(self._function("main")))
+
     def test_review_only_rooms_divert_mentions_before_authorization(self):
         mention = ast.unparse(self._function("handle_mention"))
         self.assertLess(mention.index("is_review_only_room("), mention.index("_channel_allowed("))

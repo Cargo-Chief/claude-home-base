@@ -60,6 +60,9 @@ from cargo_chief_safety import (
     channel_message_action,
     claude_owner_env,
     cleanup_thread_workspaces,
+    configured_roots,
+    DOCS_FETCH_INTERVAL,
+    refresh_docs_clone,
     check_bundle_handoff,
     consume_bundle_claim,
     consume_bundle_release,
@@ -5207,6 +5210,17 @@ def _reporter_heartbeat() -> None:
             logger.warning(f"Reporter heartbeat pass failed: {exc}")
 
 
+def _docs_fetch_loop() -> None:
+    """Keep each room root's docs origin/master current, and fast-forward the clone after each fetch."""
+    while True:
+        time.sleep(DOCS_FETCH_INTERVAL)
+        try:
+            for root in configured_roots(_load_model_config()):
+                refresh_docs_clone(root, os.environ, python=sys.executable)
+        except Exception as exc:
+            logger.warning(f"Docs fetch pass failed: {type(exc).__name__}")
+
+
 def _maybe_stop_from_message(event: dict) -> bool:
     """In-thread Esc: Slack blocks slash commands in thread reply boxes, so a
     bare 'stop' (or 'esc') in a thread with a running turn interrupts it
@@ -6444,6 +6458,7 @@ def main():
     threading.Thread(target=_cleanup_idle_sessions, daemon=True).start()
     threading.Thread(target=_deferred_review_loop, daemon=True).start()
     threading.Thread(target=_reporter_heartbeat, daemon=True).start()
+    threading.Thread(target=_docs_fetch_loop, daemon=True).start()
 
     runtime_ready = False
 
