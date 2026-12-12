@@ -344,10 +344,64 @@ fallback a governed delegate retains its own bounded call timeout and generation
 its held launcher lock keeps the owner alive long enough for the launcher to meter the return, and
 the owner receives a fresh inactivity window when the delegate exits. A hard limit, `MAX_TURN_RUNTIME` (default three hours, 600–21600 seconds), still
 prevents a continuously noisy or repeatedly delegating turn from holding one of the two admission
-slots forever; the status line and progress notices show a long turn is moving. Gate A also writes metadata-only audit records, removes stale temporary files
-at startup, and refuses file transfer or transcript search. Additional Slack threads wait behind
-the two active turns and start automatically when capacity is available; requests are not
-discarded at the session cap.
+slots forever; the status line and progress notices show a long turn is moving. Gate A also writes
+metadata-only audit records, removes stale temporary files at startup, and refuses file transfer or
+transcript search. Additional Slack threads wait behind the two active turns and start automatically
+when capacity is available; requests are not discarded at the session cap.
+
+When a person's work turn reaches the hard limit and its process stopped, home-base continues it by
+itself (`continues_after_limit`, `_limit_resume_ready`, `_start_limit_resume`) up to `MAX_LIMIT_RESUMES`
+(three) times in a row, and each time only if the stopped turn made visible progress: a worktree of the
+thread's bound or pending-claimed bundle changed (`_progress_bundles`, `bundle_fingerprint`,
+`bundle_progressed`), or the turn posted agent text in the thread (`texts_posted`, counted in `on_text`
+only and read before the reporter's stop flush, so the stop note, the flushed narration, the status line
+and progress notices never count). The check runs no git: the agent controls a worktree's config and
+attributes (fsmonitor, filters, diff drivers), which git would run inside home-base. It reads the
+worktree's `HEAD`, its branch ref and reflog, and a stat walk (path, size, mtime) of its files that skips
+`.git`, dependency and build directories (`PROGRESS_SKIP_DIRS`), only for a real child of the bundle whose
+`.git` file names a worktree of a canonical clone in the root or `repos/`. Every read opens without
+following a symlink or blocking on a FIFO (`_read_head`), a branch ref must resolve inside the clone's
+`.git`, and each walked directory must be the inode it was listed as. Listing is bounded by
+`PROGRESS_MAX_REPOS` and `PROGRESS_MAX_ENTRIES` (cut short: no progress, logged); a walk past
+`PROGRESS_DEADLINE` or the entry cap, or one that hits an unreadable directory, is no file evidence, while
+a moved HEAD, branch or reflog still counts. A worktree absent from the baseline counts only if it was
+created or committed to after the turn began, so merely claiming an existing bundle is not progress. Both
+passes run on their own threads (`BackgroundFingerprint`): a turn never waits for its baseline, and the
+stop waits at most `PROGRESS_DEADLINE` for both together. An edit made before the baseline finishes is
+missed, which only ever reads as less progress. With no progress, or once the third continuation also reaches the limit, the stop note
+says the work needs a person and `TURN_LIMIT_RESUME` audits `needs_person_no_progress` or
+`needs_person_exhausted`. The count is how many continuations led to the turn (`limit_resumes` on the
+continuation, its `restart_resume` and its journal entry, so a restart neither resets nor spends it); a
+person's message that becomes work in the thread starts it again (`_note_thread_work`, read through
+`_thread_work_at` against the turn's start, or for a continuation against the limit that led to it, since
+earlier work would have cancelled it); once a continuation's last check passes it is marked `running`, and
+newer work then joins it rather than cancelling it or removing its journal entry, and resets the count in
+that entry (`TurnJournal.reset_limit_resumes`) so a restart keeps the reset, while home-base's own turns, review notices, peer and
+thread-message turns and the continuation itself never note work. A turn recovered after a restart can
+continue too, with the count its entry carried.
+
+A continuation runs in the same thread with `TURN_LIMIT_RESUME_NOTE` once the stopped turn releases
+its locks. It is a `restart_resume` turn marked `turn_limit` (journaled, no route claim, relevance rule,
+quick lane, steering or handoff), and its envelope carries `turn_limit_resume_at` with the person's
+operator authority, never approval. A review, a notice, peer, thread-message or forwarded turn
+(`home_base_turn`), an inactivity stop, a process that may still be running, a thread someone stopped,
+whose bundle was handed off or that now routes to the Codex fallback, a person or room that no longer
+qualifies, and a thread with neither a live process nor a saved session all stop and ask, as before.
+Until it runs, a `stop` in the thread cancels it (`_register_quick_cancel`), and so does any newer
+message in the thread that becomes work rather than a quick answer, including one steered into the turn
+while it was being stopped (`_note_thread_work`, `_thread_work_at`, `_limit_resumes`); that also removes
+its journal entry. It checks again before admission, before a process is spawned or resumed, and as its
+turn begins (`_limit_resume_dropped`: the cancel, newer work, the stop mark, shutdown, the person and
+room). With every session busy it queues like a handed-off message, and the queue wait ends on the same
+cancel. If it would route to Codex or its thread cannot start, it is dropped with
+`TURN_LIMIT_NOT_CONTINUED_NOTE`. Its journal entry replaces the stopped turn's, which stays recorded
+until then. `TURN_LIMIT_RESUME` audit lines record it as scheduled with its count, and a drop at any of
+those checks or in the queue with its reason. The Codex fallback's own hard limit does not continue.
+
+A resumed Claude process whose session ended with a background task still running emits a `result`
+with no model turn before it answers. The reader ignores such a result (`is_unanswered_result`: zero
+`num_turns`, no text, no error, no main-loop assistant event since the turn began, no interrupt pending), so the
+turn ends on its reply instead of finishing empty while the model is still working.
 
 **Quick-answer lane.** With a `quick_lane` block in `model-config.json` (`model`, a Claude model;
 `effort`; optional `timeout`, 30–900 s, default 240), a person's message is first answered by a short

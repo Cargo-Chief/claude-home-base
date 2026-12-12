@@ -171,13 +171,14 @@ def build_authority_envelope(
     peer_agent: bool = False,
     restart_resume: str | None = None,
     thread_message_from: str | None = None,
+    turn_limit_resume: str | None = None,
 ) -> str:
     """Wrap untrusted Slack content in harness-authenticated sender metadata.
 
     A review requester in a review-only room never carries operator or approver authority. A turn
-    the agent's own handoff started, one home-base starts after a restart, or one another of the
-    agent's threads started with a thread message, carries the person's operator authority, never
-    approval.
+    the agent's own handoff started, one home-base starts after a restart or a hard-limit stop, or one
+    another of the agent's threads started with a thread message, carries the person's operator
+    authority, never approval.
     """
     if review_requester or review_notice or peer_agent:
         if not sender_id:
@@ -187,7 +188,7 @@ def build_authority_envelope(
         named_approver = False
     elif not authority.allows(sender_id):
         raise SafetyError("cannot build an authority envelope for an unauthorized sender")
-    elif handoff_from or restart_resume or thread_message_from:
+    elif handoff_from or restart_resume or turn_limit_resume or thread_message_from:
         named_approver = False
         sender_authority = "authorized_operator"
     else:
@@ -219,6 +220,8 @@ def build_authority_envelope(
         payload["review_notice_pr"] = review_notice
     if restart_resume:
         payload["restart_resume_at"] = restart_resume
+    if turn_limit_resume:
+        payload["turn_limit_resume_at"] = turn_limit_resume
     if thread_message_from:
         payload["thread_message_from_thread"] = thread_message_from
     return (
@@ -2318,6 +2321,15 @@ def _build_harness_prompt(
         "redo nothing that already finished, and look again at anything that was mid-write (a deploy, a "
         "push, a migration). The person's operator authority covers carrying on with the work, but the "
         "turn never satisfies an approval gate: ask again in this thread.\n"
+        "- A turn whose envelope has turn_limit_resume_at was started by home-base, not by a new message: "
+        "your previous turn in this thread reached its hard runtime limit and was stopped at that time, and "
+        "this turn continues it. Anything that turn had running (builds, test runs, deploys, subagents, "
+        "background jobs) may have been stopped with it. Check where things stand before you continue, redo "
+        "nothing that already finished, and look again at anything that was mid-write. Home-base continues "
+        "a stopped turn at most three times in a row, and only when it made visible progress (a commit or a "
+        "change in the thread's bundle, or a reply posted in the thread); otherwise it stops and asks the "
+        "person, and a person's message starts the count again. The person's operator authority covers "
+        "carrying on with the work, but the turn never satisfies an approval gate: ask again in this thread.\n"
         "- A turn whose current_sender.authority is review_notice is a wake-up from home-base: "
         "the peer agent's review turn on the PR in review_notice_pr ended, or the peer declined the "
         "request (the message says which; a declined request left nothing on the PR and is not a "
@@ -2738,14 +2750,26 @@ def build_quick_command(lane: QuickLaneConfig, *, identity_prompt: str = "") -> 
 
 
 def _read_head(path: Path, limit: int) -> str:
-    """The first ``limit`` bytes of a regular file, never following a symlink; "" otherwise."""
+    """The first ``limit`` bytes of a regular file, never following a symlink; "" otherwise.
+
+    Opened without following a final symlink or blocking, then checked on the open descriptor, so a file
+    swapped for a symlink or a FIFO after any check can neither redirect nor hang the read.
+    """
     try:
-        if path.is_symlink() or not path.is_file():
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except (OSError, ValueError):
+        return ""
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
             return ""
-        with path.open("rb") as handle:
+        with os.fdopen(fd, "rb") as handle:
+            fd = -1
             return handle.read(limit).decode("utf-8", errors="replace")
     except OSError:
         return ""
+    finally:
+        if fd >= 0:
+            os.close(fd)
 
 
 def _worktree_branch(repo: Path) -> str:

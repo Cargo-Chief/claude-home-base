@@ -12,7 +12,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parents[1]))
 
-from session_lifecycle import BackgroundAgents, PendingTools, owner_stream_event_is_activity
+from session_lifecycle import BackgroundAgents, PendingTools, is_unanswered_result, owner_stream_event_is_activity
 
 BOT = Path(__file__).parents[1] / "bot.py"
 FUNCTIONS = (
@@ -76,6 +76,7 @@ def load_functions(**overrides):
         "logger": logging.getLogger("test-reader"),
         "audit_logger": logging.getLogger("test-reader-audit"),
         "owner_stream_event_is_activity": owner_stream_event_is_activity,
+        "is_unanswered_result": is_unanswered_result,
         "contains_private_escalation_action": lambda *args: False,
         "private_escalation_status": lambda **kwargs: "escalated",
         "consume_bundle_claim": lambda *args, **kwargs: None,
@@ -195,6 +196,8 @@ class FakeSession:
         self.turn_activity = 0
         self.ctx_notified_level = 0
         self.ctx_warned = False
+        self.turn_output_seen = False
+        self.interrupting = False
 
 
 def assistant_text(*texts):
@@ -438,6 +441,48 @@ class ReaderResilienceTest(unittest.TestCase):
         session = FakeSession([result()], alive=True)
         load_functions()["_reader_loop"](session)
         self.assertEqual([], session.proc.calls)
+
+
+class ResumedStartupResultTest(unittest.TestCase):
+    """A resumed process whose session ended with a background task running emits an empty result first."""
+
+    def run_reader(self, events, interrupting=False):
+        posted = []
+        session = FakeSession(events, on_text=posted.append, reporter=FakeReporter(active=True))
+        session.interrupting = interrupting
+        load_functions()["_reader_loop"](session)
+        ends = [call for call in session.reporter.finished if call != {"state": "stopped"}]
+        return posted, ends
+
+    def startup_result(self):
+        return {"type": "result", "subtype": "success", "is_error": False, "num_turns": 0, "result": "",
+                "session_id": "s-1"}
+
+    def test_the_startup_result_does_not_end_the_turn_before_its_reply(self):
+        reply = {"type": "result", "subtype": "success", "is_error": False, "num_turns": 1, "result": "4",
+                 "session_id": "s-1"}
+        posted, ends = self.run_reader([
+            {"type": "system", "subtype": "task_notification", "task_id": "b1", "status": "killed"},
+            {"type": "system", "subtype": "init", "session_id": "s-1"},
+            self.startup_result(),
+            {"type": "system", "subtype": "init", "session_id": "s-1"},
+            assistant_text("4"),
+            reply,
+        ])
+        self.assertEqual(1, len(ends), "only the reply's result ends the turn")
+        self.assertEqual(["4"], posted)
+
+    def test_a_subagent_event_does_not_count_as_the_turns_output(self):
+        subagent = dict(assistant_text("internal"), parent_tool_use_id="toolu_1")
+        reply = {"type": "result", "subtype": "success", "is_error": False, "num_turns": 1, "result": "4",
+                 "session_id": "s-1"}
+        posted, ends = self.run_reader([subagent, self.startup_result(), assistant_text("4"), reply])
+        self.assertEqual(1, len(ends), "subagent chatter does not make the startup result an answer")
+        self.assertEqual(["4"], posted)
+
+    def test_an_interrupted_turn_still_ends_on_its_empty_result(self):
+        _, ends = self.run_reader([self.startup_result()], interrupting=True)
+        self.assertEqual(1, len(ends))
 
 
 class OwnerTurnBusyTest(unittest.TestCase):
