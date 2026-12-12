@@ -181,11 +181,16 @@ preflight. Keep broadly useful transport improvements separable so they can be p
   `restart_note` ones for the resume note alone (relevance prefix, quick lane, `from_handoff` at both
   `_take_handoff` sites, the no-steer reroute beside `peer_turn`) sit beside the `handoff_from` ones;
   `build_authority_envelope` treats both as operator-never-approver and `_build_harness_prompt` explains
-  `restart_resume_at`: change them together. The one continuation after a hard-limit stop reuses the
-  resume note (`turn_limit` in `restart_resume`, `_start_limit_resume`, `turn_limit_resume_at`); only a
-  person's own turn continues. Two lists must name every harness turn kind, so a new kind joins both: the
-  `home_base_turn` list passed to `continues_after_limit`, and the condition before `_note_thread_work`
-  (newer work cancels a pending continuation). `stop` reaches a pending one through `_quick_cancels`. `_journal_running` names the provider at every turn start, and
+  `restart_resume_at`: change them together. A continuation after a hard-limit stop reuses the resume
+  note (`turn_limit` in `restart_resume`, `_start_limit_resume`, `turn_limit_resume_at`): up to
+  `MAX_LIMIT_RESUMES` in a row, each only after visible progress (`bundle_fingerprint` and
+  `bundle_progressed` over `_progress_bundles`, or `texts_posted` from `on_text`, read before the stop
+  note). The count is `limit_resumes`, carried by the continuation, its `restart_resume`, the journal entry
+  (`TurnJournal.add`, `_journaled`) and `_recover_thread`; change them together. A person's work resets
+  it through `_thread_work_at`. Two lists must name every harness turn kind, so a new kind joins both: the
+  `home_base_turn` list set at turn start, and the condition before `_note_thread_work` (newer work
+  cancels a pending continuation and resets the count). The `_build_harness_prompt` line for
+  `turn_limit_resume_at` states the rule. `stop` reaches a pending one through `_quick_cancels`. `_journal_running` names the provider at every turn start, and
   `_shutting_down` freezes the journal on the exit signal. A new kind of harness turn must decide whether
   `_journaled` records it. See README
 - A listed peer bot is never a person (`_is_peer_bot` in `handle_mention`, `is_authorized` and the

@@ -88,6 +88,7 @@ from cargo_chief_safety import (
     transfer_bundle,
     private_escalation_status,
     resolve_thread_bundle,
+    _validated_bundle_path,
     ThreadWorkspace,
     validate_secret_env_path,
     validate_existing_thread_workspace,
@@ -232,7 +233,10 @@ from session_lifecycle import (
     PendingTools,
     REVIEW_SESSION_SLOTS,
     ReviewSlots,
+    MAX_LIMIT_RESUMES,
     TurnAdmission,
+    bundle_fingerprint,
+    bundle_progressed,
     continues_after_limit,
     hold_thread_turn,
     is_unanswered_result,
@@ -3716,6 +3720,7 @@ def _journaled(func):
                 attempt=(restart_resume or {}).get("attempt", 0),
                 replaces=(restart_resume or {}).get("replaces"),
                 note=bool((restart_resume or {}).get("note")),
+                limit_resumes=(restart_resume or {}).get("limit_resumes", 0),
             )
         previous = getattr(_journal_turn, "entry", None)
         _journal_turn.entry = entry
@@ -3783,7 +3788,7 @@ def process_message_async(
     review = review_admission is not None
     # Home-base's own resume note, as against a person's message sent again after a restart.
     restart_note = bool((restart_resume or {}).get("note"))
-    # The one continuation home-base starts itself after a hard-limit stop; it never continues again.
+    # A continuation home-base starts itself after a hard-limit stop; it may continue again, up to the cap.
     limit_resume = bool((restart_resume or {}).get("turn_limit"))
     if limit_resume:
         # Newer work in the thread removes this entry too, so a restart does not bring the continuation back.
@@ -4077,9 +4082,12 @@ def process_message_async(
     skip_detected = False
     fallback_requested = False
 
+    # Agent text this call posted to the thread; a hard-limit stop reads it as visible progress.
+    texts_posted = 0
+
     def on_text(text_block: str):
         """Called for each text block Claude produces — post it to Slack immediately."""
-        nonlocal first_text_sent, skip_detected, fallback_requested
+        nonlocal first_text_sent, skip_detected, fallback_requested, texts_posted
 
         # Usage-limit notices are synthesized by the CLI, not the model; the reader records only those.
         # Suppress them and replay the same authenticated turn through the
@@ -4103,6 +4111,7 @@ def process_message_async(
 
         # Post to Slack
         post_response(channel, text_block, thread_ts=thread_ts)
+        texts_posted += 1
         first_text_sent = True
 
     start = time.time()
@@ -4354,6 +4363,13 @@ def process_message_async(
                         return
                     turn_limit = min(MAX_TURN_RUNTIME, REVIEW_MAX_RUNTIME) if review else MAX_TURN_RUNTIME
                     turn_deadline = time.monotonic() + turn_limit
+                    turn_began = time.monotonic()
+                    # Turn kinds that never continue after a hard-limit stop; every other harness turn kind joins.
+                    home_base_turn = bool(review or review_notice or peer_turn or thread_message or forward)
+                    # The baseline a hard-limit stop compares against: the bundle state and the posts so far.
+                    posted_before = texts_posted
+                    progress_bundles = [] if home_base_turn else _progress_bundles(session.workspace)
+                    progress_before = bundle_fingerprint(progress_bundles)
                     session._on_text = on_text
                     if session.reporter and session.reporter.active:
                         session.reporter.finish(state="stopped")
@@ -4404,11 +4420,42 @@ def process_message_async(
                             session.reporter.finish(state="stopped")
                         stop_outcome = stop_timed_out_session(session, _stop_review if review else _interrupt_session)
                         minutes = CLAUDE_TIMEOUT // 60
-                        continues = continues_after_limit(
+                        resumes = 0
+                        if not home_base_turn:
+                            with _live_sessions_lock:
+                                # A person's message that joined this turn starts the count again.
+                                person_joined = _thread_work_at.get(thread_ts, 0.0) > turn_began
+                            resumes = 0 if person_joined else (restart_resume or {}).get("limit_resumes", 0)
+                        # Read before the stop note is posted, so the note itself is never progress.
+                        limit_outcome = continues_after_limit(
                             limit=timeout_limit, review=review, stop_outcome=stop_outcome,
-                            home_base_turn=bool(restart_resume or review_notice or peer_turn or thread_message
-                                                or forward),
-                        ) and _limit_resume_ready(event, session)
+                            home_base_turn=home_base_turn, resumes=resumes,
+                            progressed=lambda: texts_posted > posted_before or bundle_progressed(
+                                progress_before,
+                                bundle_fingerprint(dict.fromkeys(
+                                    [*progress_bundles, *_progress_bundles(session.workspace)])),
+                            ),
+                        )
+                        continues = limit_outcome == "continue" and _limit_resume_ready(event, session)
+                        if review:
+                            stop_tail = ("The review never confirmed it finished; check the PR for its comments, "
+                                         "or ask again to rerun it.")
+                        elif continues:
+                            stop_tail = ("Working files and thread continuity were preserved; it made progress, so "
+                                         "I'm continuing automatically in a new turn "
+                                         f"({resumes + 1} of {MAX_LIMIT_RESUMES}).")
+                        elif limit_outcome == "exhausted":
+                            stop_tail = (f"Working files and thread continuity were preserved; I already continued "
+                                         f"this work {MAX_LIMIT_RESUMES} times in a row on my own, so it needs a "
+                                         "person now: tell me to resume when ready.")
+                        elif limit_outcome == "no_progress":
+                            stop_tail = ("Working files and thread continuity were preserved; this turn made no "
+                                         "visible progress (no commit or change in its bundle, no reply here), so "
+                                         "I'm not continuing on my own and it needs a person: tell me to resume "
+                                         "when ready.")
+                        else:
+                            stop_tail = ("Working files and thread continuity were preserved; "
+                                         "tell me to resume when ready.")
                         # A review that already posted its reply and completion line needs no timeout note.
                         if not (review and session.review_done):
                             slack_client.chat_postMessage(
@@ -4417,15 +4464,7 @@ def process_message_async(
                                     (f"Turn went {minutes} minutes with no output and no tool running; stopped. "
                                      if timeout_limit == "inactivity" else
                                      f"Turn reached its {format_elapsed(turn_limit)} hard limit; stopped. ")
-                                    + ("The review never confirmed it finished; check the PR for its comments, "
-                                       "or ask again to rerun it." if review else
-                                       "Working files and thread continuity were preserved; "
-                                       "continuing automatically in a new turn." if continues else
-                                       "Working files and thread continuity were preserved; this turn already "
-                                       "continued once on its own, so tell me to resume when ready." if limit_resume
-                                       and timeout_limit == "hard" else
-                                       "Working files and thread continuity were preserved; "
-                                       "tell me to resume when ready.")
+                                    + stop_tail
                                     + ("" if stop_outcome != "still running"
                                        else f" But I {_STILL_RUNNING_NOTE.format(pid=session.proc.pid)}.")
                                 ),
@@ -4443,7 +4482,7 @@ def process_message_async(
                             continuation = {
                                 "at": time.strftime("%Y-%m-%d %H:%M %Z"), "limit": format_elapsed(turn_limit),
                                 "replaces": getattr(_journal_turn, "entry", None), "cancel": threading.Event(),
-                                "since": limit_hit_at, "entry": None,
+                                "since": limit_hit_at, "entry": None, "count": resumes + 1,
                             }
                             _register_quick_cancel(thread_ts, continuation["cancel"], add=True)
                             with _live_sessions_lock:
@@ -4451,7 +4490,12 @@ def process_message_async(
                             # The continuation's journal entry replaces this one, so a crash in between loses neither.
                             _journal_turn.entry = None
                             audit_logger.info("TURN_LIMIT_RESUME | USER:%s | CHANNEL:%s | THREAD:%s | LIMIT:%s | "
-                                              "OUTCOME:scheduled", user_id, channel, thread_ts, continuation["limit"])
+                                              "COUNT:%d | OUTCOME:scheduled", user_id, channel, thread_ts,
+                                              continuation["limit"], continuation["count"])
+                        elif limit_outcome in ("no_progress", "exhausted"):
+                            audit_logger.info("TURN_LIMIT_RESUME | USER:%s | CHANNEL:%s | THREAD:%s | COUNT:%d | "
+                                              "OUTCOME:needs_person_%s", user_id, channel, thread_ts, resumes,
+                                              limit_outcome)
                         return
 
                     audit_session_id = session.session_id
@@ -6232,6 +6276,20 @@ def _limit_resume_ready(event: dict, session: LiveSession) -> bool:
     return alive or _has_saved_session(thread_ts, "claude")
 
 
+def _progress_bundles(workspace: ThreadWorkspace | None) -> list[Path]:
+    """Where a turn's commits and edits land: the thread's bound bundle and any its pending claim names."""
+    if workspace is None:
+        return []
+    bundles = [resolve_thread_bundle(workspace)]
+    claim = workspace.bundle_claim_file
+    try:
+        if claim.is_file() and not claim.is_symlink() and claim.stat().st_size <= 256:
+            bundles.append(_validated_bundle_path(workspace.root, claim.read_text(encoding="utf-8").strip()))
+    except (OSError, ValueError, SafetyError):
+        pass
+    return list(dict.fromkeys(bundle for bundle in bundles if bundle))
+
+
 def _note_thread_work(thread_ts: str) -> None:
     """Newer work starts in the thread: it supersedes a hard-limit continuation that has not started."""
     with _live_sessions_lock:
@@ -6281,12 +6339,12 @@ def _drop_limit_resume(restart_resume: dict, event: dict, reason: str) -> None:
 
 
 def _start_limit_resume(event: dict, continuation: dict, *, handoff_from: str | None) -> None:
-    """Start the one continuation turn after a hard-limit stop, as the person, never as an approver."""
+    """Start a continuation turn after a hard-limit stop, as the person, never as an approver."""
     thread_ts = event.get("thread_ts") or event.get("ts") or ""
     resumed = {key: value for key, value in event.items() if key != "files"}
     resumed["text"] = TURN_LIMIT_RESUME_NOTE.format(limit=continuation["limit"], at=continuation["at"])
     restart = {"at": continuation["at"], "attempt": 0, "replaces": continuation["replaces"], "note": True,
-               "turn_limit": True, "pending": continuation}
+               "turn_limit": True, "pending": continuation, "limit_resumes": continuation["count"]}
 
     def release():
         _register_quick_cancel(thread_ts, continuation["cancel"], add=False)
@@ -6354,6 +6412,9 @@ def _recover_thread(plan: dict, restarted_at: str) -> None:
         restart = {"at": restarted_at, "attempt": entry["attempt"] + 1, "replaces": entry["id"]}
         if note:
             restart["note"] = True
+        if entry.get("limit_resumes"):
+            # A restart neither resets nor spends the thread's run of hard-limit continuations.
+            restart["limit_resumes"] = entry["limit_resumes"]
         process_message_async(event, handoff_from=entry.get("handoff_from"), restart_resume=restart)
 
 

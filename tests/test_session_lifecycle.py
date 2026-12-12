@@ -1,3 +1,7 @@
+import os
+from pathlib import Path
+import subprocess
+import tempfile
 import threading
 import time
 import unittest
@@ -5,9 +9,12 @@ from unittest import mock
 
 from session_lifecycle import (
     BackgroundAgents,
+    MAX_LIMIT_RESUMES,
     PendingTools,
     ReviewSlots,
     TurnAdmission,
+    bundle_fingerprint,
+    bundle_progressed,
     continues_after_limit,
     hold_thread_turn,
     is_unanswered_result,
@@ -476,20 +483,96 @@ class UnansweredResultTest(unittest.TestCase):
 
 
 class ContinuesAfterLimitTest(unittest.TestCase):
-    def check(self, **overrides):
-        args = {"limit": "hard", "review": False, "home_base_turn": False, "stop_outcome": "interrupted"}
+    def check(self, progressed=True, **overrides):
+        reads = []
+
+        def progress():
+            reads.append(1)
+            return progressed
+
+        args = {"limit": "hard", "review": False, "home_base_turn": False, "stop_outcome": "interrupted",
+                "resumes": 0, "progressed": progress}
         args.update(overrides)
-        return continues_after_limit(**args)
+        return continues_after_limit(**args), len(reads)
 
-    def test_a_persons_turn_stopped_at_the_hard_limit_continues(self):
-        self.assertTrue(self.check())
-        self.assertTrue(self.check(stop_outcome="killed"))
+    def test_a_turn_that_made_progress_continues_up_to_three_times_in_a_row(self):
+        for resumes in range(MAX_LIMIT_RESUMES):
+            self.assertEqual(("continue", 1), self.check(resumes=resumes))
+        self.assertEqual(3, MAX_LIMIT_RESUMES)
+        self.assertEqual("continue", self.check(stop_outcome="killed")[0])
 
-    def test_reviews_home_base_turns_live_processes_and_inactivity_stops_do_not(self):
-        self.assertFalse(self.check(review=True))
-        self.assertFalse(self.check(home_base_turn=True), "a continuation that hits the limit again asks the person")
-        self.assertFalse(self.check(stop_outcome="still running"))
-        self.assertFalse(self.check(limit="inactivity"))
+    def test_a_turn_with_no_progress_needs_a_person(self):
+        self.assertEqual(("no_progress", 1), self.check(progressed=False))
+        self.assertEqual("no_progress", self.check(progressed=False, resumes=2)[0])
+
+    def test_after_the_third_continuation_hits_the_limit_a_person_is_needed_without_reading_progress(self):
+        self.assertEqual(("exhausted", 0), self.check(resumes=MAX_LIMIT_RESUMES))
+
+    def test_reviews_home_base_turns_live_processes_and_inactivity_stops_never_continue(self):
+        self.assertEqual((None, 0), self.check(review=True))
+        self.assertEqual((None, 0), self.check(home_base_turn=True))
+        self.assertEqual((None, 0), self.check(stop_outcome="still running"))
+        self.assertEqual((None, 0), self.check(limit="inactivity"))
+
+
+class BundleProgressTest(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.bundle = Path(self.dir.name) / "CN-1-x"
+        self.repo = self.bundle / "svc"
+        self.repo.mkdir(parents=True)
+        (self.bundle / "TASK.md").write_text("task\n")
+        self.git("init", "-q")
+        (self.repo / "a.txt").write_text("one\n")
+        self.git("add", "a.txt")
+        self.commit("first")
+
+    def tearDown(self):
+        self.dir.cleanup()
+
+    def git(self, *args):
+        subprocess.run(["git", "-C", str(self.repo), *args], check=True, capture_output=True,
+                       env={**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_SYSTEM": os.devnull})
+
+    def commit(self, message):
+        self.git("-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "--allow-empty", "-m", message)
+
+    def progressed(self, change):
+        before = bundle_fingerprint([self.bundle])
+        change()
+        return bundle_progressed(before, bundle_fingerprint([self.bundle]))
+
+    def test_nothing_changed_is_no_progress(self):
+        self.assertEqual([str(self.repo)], list(bundle_fingerprint([self.bundle])))
+        self.assertFalse(self.progressed(lambda: None))
+
+    def test_a_commit_moves_head(self):
+        self.assertTrue(self.progressed(lambda: self.commit("second")))
+
+    def test_an_edit_to_a_tracked_file_changes_the_diff(self):
+        self.assertTrue(self.progressed(lambda: (self.repo / "a.txt").write_text("two\n")))
+
+    def test_a_further_edit_to_an_already_changed_file_still_counts(self):
+        (self.repo / "a.txt").write_text("two\n")
+        self.assertTrue(self.progressed(lambda: (self.repo / "a.txt").write_text("three\n")))
+
+    def test_a_new_untracked_file_counts(self):
+        self.assertTrue(self.progressed(lambda: (self.repo / "b.txt").write_text("new\n")))
+
+    def test_a_bundle_the_turn_created_or_claimed_counts(self):
+        self.assertTrue(bundle_progressed({}, bundle_fingerprint([self.bundle])))
+
+    def test_an_unreadable_repository_is_never_progress(self):
+        failing = mock.MagicMock(side_effect=subprocess.TimeoutExpired("git", 20))
+        broken = bundle_fingerprint([self.bundle], run=failing)
+        self.assertEqual({str(self.repo): ("unreadable",)}, broken)
+        self.assertFalse(bundle_progressed(broken, bundle_fingerprint([self.bundle])))
+        self.assertFalse(bundle_progressed(bundle_fingerprint([self.bundle]), broken))
+        self.assertFalse(bundle_progressed({}, broken))
+
+    def test_no_bundle_reads_nothing(self):
+        self.assertEqual({}, bundle_fingerprint([]))
+        self.assertEqual({}, bundle_fingerprint([Path(self.dir.name) / "missing"]))
 
 
 if __name__ == "__main__":

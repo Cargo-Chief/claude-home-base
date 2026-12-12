@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import hashlib
+import os
+import subprocess
 import threading
 import time
-from collections.abc import Collection, Iterator, Mapping
+from collections.abc import Collection, Iterable, Iterator, Mapping
 from contextlib import contextmanager
+from pathlib import Path
 from typing import Any, Callable
 
 
@@ -250,13 +254,81 @@ def is_unanswered_result(data: Mapping[str, Any], *, output_seen: bool, interrup
     )
 
 
-def continues_after_limit(*, limit: str, review: bool, home_base_turn: bool, stop_outcome: str) -> bool:
-    """Whether home-base starts one continuation turn itself after a turn's hard-limit stop.
+# Continuations home-base starts in a row after hard-limit stops before it asks a person.
+MAX_LIMIT_RESUMES = 3
+# Each git read of a bundle repository gives up after this many seconds; a failed read shows no progress.
+PROGRESS_GIT_TIMEOUT = 20
 
-    Only a person's own work turn continues, once; a turn home-base started (a restart, a continuation)
-    or a process that may still be running stops and asks the person.
+
+def continues_after_limit(
+    *, limit: str, review: bool, home_base_turn: bool, stop_outcome: str, resumes: int,
+    progressed: Callable[[], bool],
+) -> str | None:
+    """What home-base does itself after a turn's stop: "continue", "no_progress", "exhausted", or None.
+
+    A person's work turn stopped at the hard limit continues while it made visible progress, up to
+    MAX_LIMIT_RESUMES continuations in a row (``resumes`` already ran); otherwise a person is needed.
+    None means the turn never continues on its own (a review, a notice, peer, thread-message or forwarded
+    turn, an inactivity stop, a process that may still be running).
     """
-    return limit == "hard" and not review and not home_base_turn and stop_outcome != "still running"
+    if limit != "hard" or review or home_base_turn or stop_outcome == "still running":
+        return None
+    if resumes >= MAX_LIMIT_RESUMES:
+        return "exhausted"
+    return "continue" if progressed() else "no_progress"
+
+
+def bundle_fingerprint(bundles: Iterable[Path], *, run=subprocess.run) -> dict[str, tuple]:
+    """Each bundle repository's HEAD and a digest of its uncommitted changes, keyed by its path.
+
+    A repository is the bundle itself or a direct child holding a ``.git``; one that git cannot read is
+    recorded as unreadable, which never counts as progress.
+    """
+    found: dict[str, tuple] = {}
+    for bundle in bundles:
+        try:
+            children = sorted(child for child in Path(bundle).iterdir() if child.is_dir())
+        except OSError:
+            continue
+        for repo in [Path(bundle), *children]:
+            if (repo / ".git").exists():
+                found[str(repo)] = _repo_state(repo, run)
+    return found
+
+
+def _repo_state(repo: Path, run) -> tuple:
+    def git(*args: str) -> bytes:
+        return run(["git", "-C", str(repo), *args], capture_output=True, check=True,
+                   timeout=PROGRESS_GIT_TIMEOUT).stdout
+
+    try:
+        head = git("rev-parse", "HEAD").strip()
+        digest = hashlib.sha256(git("diff", "HEAD", "--no-ext-diff", "--no-textconv", "--binary"))
+        for name in sorted(filter(None, git("ls-files", "--others", "--exclude-standard", "-z").split(b"\0"))):
+            try:
+                stat = os.stat(repo / os.fsdecode(name))
+                digest.update(b"\0" + name + f":{stat.st_size}:{stat.st_mtime_ns}".encode())
+            except OSError:
+                digest.update(b"\0" + name)
+    except (OSError, subprocess.SubprocessError):
+        return ("unreadable",)
+    return (head, digest.hexdigest())
+
+
+def bundle_progressed(before: Mapping[str, tuple], after: Mapping[str, tuple]) -> bool:
+    """HEAD moved or the uncommitted changes changed in a repository read both times, or one appeared.
+
+    A repository that appeared is a bundle the turn created or claimed; one unreadable either time is no
+    evidence either way.
+    """
+    for repo, state in after.items():
+        if state == ("unreadable",):
+            continue
+        if repo not in before:
+            return True
+        if before[repo] != ("unreadable",) and before[repo] != state:
+            return True
+    return False
 
 
 def stop_timed_out_session(session: Any, interrupt) -> str:
