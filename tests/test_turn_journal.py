@@ -444,16 +444,15 @@ class StartLimitResumeTest(unittest.TestCase):
 		self.turns = []
 		self.cancel = threading.Event()
 		self.unregistered = []
-		self.pending = {"100.1": self.cancel}
+		self.continuation = {"at": "10:00", "limit": "3h00m", "replaces": "E1", "cancel": self.cancel}
+		self.pending = {"100.1": self.continuation}
 		self.ns = load_functions({"_start_limit_resume"}, TURN_LIMIT_RESUME_NOTE="limit {limit} at {at}",
 		                         process_message_async=lambda event, **kwargs: self.turns.append((event, kwargs)),
 		                         _register_quick_cancel=lambda thread, cancel, add: self.unregistered.append((thread, cancel, add)),
 		                         _live_sessions_lock=threading.Lock(), _limit_resumes=self.pending)
-		self.ns["_start_limit_resume"](dict(event("100.2"), files=[{"id": "F1"}]),
-		                               {"at": "10:00", "limit": "3h00m", "replaces": "E1", "cancel": self.cancel},
-		                               handoff_from="99.1")
+		self.ns["_start_limit_resume"](dict(event("100.2"), files=[{"id": "F1"}]), self.continuation, handoff_from="99.1")
 		for _ in range(50):
-			if self.unregistered:
+			if self.unregistered and not self.pending:
 				break
 			threading.Event().wait(0.02)
 
@@ -464,15 +463,44 @@ class StartLimitResumeTest(unittest.TestCase):
 		self.assertNotIn("files", sent)
 		self.assertEqual("99.1", kwargs["handoff_from"], "a handoff turn keeps its handoff origin")
 		self.assertEqual({"at": "10:00", "attempt": 0, "replaces": "E1", "note": True, "turn_limit": True,
-		                  "cancel": self.cancel}, kwargs["restart_resume"])
+		                  "pending": self.continuation}, kwargs["restart_resume"])
 
 	def test_once_the_turn_ends_a_stop_or_a_message_no_longer_reaches_it(self):
 		self.assertEqual([("100.1", self.cancel, False)], self.unregistered)
 		self.assertEqual({}, self.pending)
 
 
+class StartLimitResumeFailureTest(unittest.TestCase):
+	def test_a_continuation_that_cannot_start_is_released_and_told(self):
+		cancel, unregistered, removed, dropped = threading.Event(), [], [], []
+		continuation = {"at": "10:00", "limit": "3h00m", "replaces": "E1", "cancel": cancel}
+		pending = {"100.1": continuation}
+		broken = mock.MagicMock()
+		broken.Thread.return_value.start.side_effect = RuntimeError("can't start new thread")
+		ns = load_functions({"_start_limit_resume"}, TURN_LIMIT_RESUME_NOTE="n {limit} {at}", threading=broken,
+		                    _register_quick_cancel=lambda thread, c, add: unregistered.append(add),
+		                    _live_sessions_lock=threading.Lock(), _limit_resumes=pending,
+		                    _journal=lambda method, entry: removed.append((method, entry)),
+		                    _drop_limit_resume=lambda restart, sent, reason: dropped.append(reason))
+		ns["_start_limit_resume"](event("100.2"), continuation, handoff_from=None)
+		self.assertEqual(([False], {}, [("remove", "E1")], ["start_failed"]), (unregistered, pending, removed, dropped))
+
+
+class NoteThreadWorkTest(unittest.TestCase):
+	def test_newer_work_cancels_a_pending_continuation_and_its_journal_entry(self):
+		cancel, removed, work_at = threading.Event(), [], {}
+		pending = {"100.1": {"cancel": cancel, "entry": "E2"}}
+		ns = load_functions({"_note_thread_work"}, time=__import__("time"), _live_sessions_lock=threading.Lock(),
+		                    _limit_resumes=pending, _thread_work_at=work_at,
+		                    _journal=lambda method, entry: removed.append((method, entry)))
+		ns["_note_thread_work"]("100.1")
+		self.assertTrue(cancel.is_set())
+		self.assertEqual(({}, [("remove", "E2")]), (pending, removed))
+		self.assertIn("100.1", work_at)
+
+
 class LimitResumeDroppedTest(unittest.TestCase):
-	def check(self, cancelled=False, stopped=False, shutting=False, admitted=True):
+	def check(self, cancelled=False, stopped=False, shutting=False, admitted=True, work_at=None):
 		cancel, shutdown = threading.Event(), threading.Event()
 		if cancelled:
 			cancel.set()
@@ -481,8 +509,9 @@ class LimitResumeDroppedTest(unittest.TestCase):
 		ns = load_functions(
 			{"_limit_resume_dropped"}, _shutting_down=shutdown, _live_sessions_lock=threading.Lock(),
 			_handoff_stops={"100.1"} if stopped else set(), _recovery_admitted=lambda entry: admitted,
+			_thread_work_at={} if work_at is None else {"100.1": work_at},
 		)
-		return ns["_limit_resume_dropped"]({"cancel": cancel}, event("100.2"))
+		return ns["_limit_resume_dropped"]({"pending": {"cancel": cancel, "since": 10.0}}, event("100.2"))
 
 	def test_it_runs_when_nothing_changed_since_the_stop(self):
 		self.assertIsNone(self.check())
@@ -493,13 +522,17 @@ class LimitResumeDroppedTest(unittest.TestCase):
 		self.assertEqual("shutdown", self.check(shutting=True))
 		self.assertEqual("not_admitted", self.check(admitted=False))
 
+	def test_work_started_after_the_limit_supersedes_it_but_earlier_work_does_not(self):
+		self.assertEqual("superseded", self.check(work_at=11.0), "a message steered in during the stop")
+		self.assertIsNone(self.check(work_at=9.0), "the stopped turn's own messages came before the limit")
+
 
 class DropLimitResumeTest(unittest.TestCase):
 	def drop(self, reason):
 		slack = mock.MagicMock()
 		audit = mock.MagicMock()
-		ns = load_functions({"_drop_limit_resume"}, slack_client=slack, audit_logger=audit,
-		                    _clear_eyes=lambda channel, ts: None, TURN_LIMIT_CODEX_NOTE="codex note")
+		ns = load_functions({"_drop_limit_resume", "_audit_limit_resume_drop"}, slack_client=slack, audit_logger=audit,
+		                    _clear_eyes=lambda channel, ts: None, TURN_LIMIT_NOT_CONTINUED_NOTE="codex note")
 		ns["_drop_limit_resume"]({}, event("100.2"), reason)
 		return slack, audit
 
@@ -510,13 +543,14 @@ class DropLimitResumeTest(unittest.TestCase):
 		self.assertEqual("cancelled", audit.info.call_args.args[-1])
 		slack.chat_postMessage.assert_not_called()
 
-	def test_a_codex_routed_continuation_tells_the_person(self):
-		slack, _ = self.drop("codex")
-		self.assertEqual("codex note", slack.chat_postMessage.call_args.kwargs["text"])
+	def test_a_codex_routed_or_unstartable_continuation_tells_the_person(self):
+		for reason in ("codex", "start_failed"):
+			slack, _ = self.drop(reason)
+			self.assertEqual("codex note", slack.chat_postMessage.call_args.kwargs["text"])
 
 
 class LimitResumeReadyTest(unittest.TestCase):
-	def check(self, admitted=True, saved=False, alive=True, stopped=False, moved=False, shutting=False):
+	def check(self, admitted=True, saved=False, alive=True, stopped=False, moved=False, shutting=False, codex=False):
 		shutdown = threading.Event()
 		if shutting:
 			shutdown.set()
@@ -524,6 +558,7 @@ class LimitResumeReadyTest(unittest.TestCase):
 			{"_limit_resume_ready"}, _shutting_down=shutdown, _live_sessions_lock=threading.Lock(),
 			_handoff_stops={"100.1"} if stopped else set(), _recovery_admitted=lambda entry: admitted,
 			_has_saved_session=lambda thread, provider: saved and provider == "claude",
+			_thread_uses_openai=lambda thread: codex,
 		)
 		session = mock.MagicMock(bundle_moved=moved, stop_done=None if alive else threading.Event())
 		session.proc.poll.return_value = None if alive else 0
@@ -539,6 +574,7 @@ class LimitResumeReadyTest(unittest.TestCase):
 		self.assertFalse(self.check(moved=True))
 		self.assertFalse(self.check(shutting=True))
 		self.assertFalse(self.check(admitted=False))
+		self.assertFalse(self.check(codex=True), "a Codex session never saw the stopped turn")
 
 
 class TurnLimitWiringTest(unittest.TestCase):
@@ -556,14 +592,20 @@ class TurnLimitWiringTest(unittest.TestCase):
 		armed = self.process.index("continuation = {")
 		self.assertLess(post, armed, "a failed notice post leaves nothing armed")
 		self.assertIn("_register_quick_cancel(thread_ts, continuation['cancel'], add=True)", self.process)
-		self.assertIn("_limit_resumes[thread_ts] = continuation['cancel']", self.process)
+		self.assertIn("_limit_resumes[thread_ts] = continuation", self.process)
+		self.assertIn("'since': limit_hit_at", self.process)
 		self.assertIn("_journal_turn.entry = None", self.process[armed:])
 
 	def test_a_newer_person_message_cancels_and_every_wait_is_rechecked(self):
-		self.assertIn("pending_resume = _limit_resumes.pop(thread_ts, None)", self.process)
-		self.assertIn("dropped = _limit_resume_dropped(restart_resume, event) if limit_resume else None", self.process)
-		self.assertIn("if limit_resume and use_openai:\n                _drop_limit_resume(restart_resume, event, 'codex')", self.process)
+		quick_end = self.process.index("quick_handed_off = True")
+		self.assertLess(quick_end, self.process.index("_note_thread_work(thread_ts)"), "only a message that becomes work")
+		self.assertLess(self.process.index("thread_ts = forward['thread']"), self.process.index("_note_thread_work(thread_ts)"))
+		self.assertEqual(3, self.process.count("dropped = _limit_resume_dropped(restart_resume, event) if limit_resume else None"))
+		self.assertLess(self.process.index("dropped = _limit_resume_dropped("), self.process.index("_drop_limit_resume(restart_resume, event, dropped or 'codex')"))
+		spawn = self.process.index("session = _get_or_create_live_session(")
+		self.assertLess(self.process.index("held_thread_lock = _take_thread_turn(thread_ts)\n                    dropped ="), spawn)
 		self.assertIn("elif quick_handed_off or limit_resume:", self.process)
+		self.assertIn("queue_cancel = restart_resume['pending']['cancel'] if limit_resume else quick_cancel", self.process)
 
 	def test_a_continuation_is_a_resume_note_that_cannot_continue_again(self):
 		self.assertIn("limit_resume = bool((restart_resume or {}).get('turn_limit'))", self.process)

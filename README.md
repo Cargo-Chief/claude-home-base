@@ -344,26 +344,31 @@ fallback a governed delegate retains its own bounded call timeout and generation
 its held launcher lock keeps the owner alive long enough for the launcher to meter the return, and
 the owner receives a fresh inactivity window when the delegate exits. A hard limit, `MAX_TURN_RUNTIME` (default three hours, 600–21600 seconds), still
 prevents a continuously noisy or repeatedly delegating turn from holding one of the two admission
-slots forever; the status line and progress notices show a long turn is moving. When a person's own
-work turn reaches the hard limit and its process stopped, home-base continues it once by itself
-(`continues_after_limit`, `_limit_resume_ready`, `_start_limit_resume`): the stop note says it is
-continuing, and after the turn releases its locks a continuation turn runs in the same thread with
-`TURN_LIMIT_RESUME_NOTE`. It is a `restart_resume` turn marked `turn_limit` (journaled, no route claim,
-relevance rule, quick lane, steering or handoff), and its envelope carries `turn_limit_resume_at` with
-the person's operator authority, never approval. A review, a turn home-base started (a restart or a
-continuation), a peer, notice, thread-message or forwarded turn, a process that may still be running,
-a thread someone stopped or whose bundle was handed off, a person or room that no longer qualifies,
-and a thread with neither a live process nor a saved session all stop and ask, as before. Until the
-continuation's turn begins, a `stop` in the thread or the person's next message cancels it
-(`_limit_resumes`, `_register_quick_cancel`), and as it begins it checks the stop mark, the shutdown,
-and the person and room again (`_limit_resume_dropped`). With every session busy it queues like a
-handed-off message; while Claude is paused at its usage limit it is dropped with a note, since a Codex
-session never saw the stopped turn. Its journal entry replaces the stopped turn's, which stays recorded
-until then. `TURN_LIMIT_RESUME` audit lines record it as scheduled and any drop with its reason. The
-Codex fallback's own hard limit does not continue. Gate A also writes metadata-only audit records, removes stale temporary files
-at startup, and refuses file transfer or transcript search. Additional Slack threads wait behind
-the two active turns and start automatically when capacity is available; requests are not
-discarded at the session cap.
+slots forever; the status line and progress notices show a long turn is moving. Gate A also writes
+metadata-only audit records, removes stale temporary files at startup, and refuses file transfer or
+transcript search. Additional Slack threads wait behind the two active turns and start automatically
+when capacity is available; requests are not discarded at the session cap.
+
+When a person's own work turn reaches the hard limit and its process stopped, home-base continues it
+once by itself (`continues_after_limit`, `_limit_resume_ready`, `_start_limit_resume`): the stop note
+says it is continuing, and after the turn releases its locks a continuation turn runs in the same
+thread with `TURN_LIMIT_RESUME_NOTE`. It is a `restart_resume` turn marked `turn_limit` (journaled, no
+route claim, relevance rule, quick lane, steering or handoff), and its envelope carries
+`turn_limit_resume_at` with the person's operator authority, never approval. A review, a turn
+home-base started (a restart or a continuation), a peer, notice, thread-message or forwarded turn, a
+process that may still be running, a thread someone stopped, whose bundle was handed off or that now
+routes to the Codex fallback, a person or room that no longer qualifies, and a thread with neither a
+live process nor a saved session all stop and ask, as before. Until it runs, a `stop` in the thread
+cancels it (`_register_quick_cancel`), and so does any newer message in the thread that becomes work
+rather than a quick answer, including one steered into the turn while it was being stopped
+(`_note_thread_work`, `_thread_work_at`, `_limit_resumes`); that also removes its journal entry. It
+checks again before admission, before a process is spawned or resumed, and as its turn begins
+(`_limit_resume_dropped`: the cancel, newer work, the stop mark, shutdown, the person and room). With
+every session busy it queues like a handed-off message, and the queue wait ends on the same cancel. If
+it would route to Codex or its thread cannot start, it is dropped with `TURN_LIMIT_NOT_CONTINUED_NOTE`.
+Its journal entry replaces the stopped turn's, which stays recorded until then. `TURN_LIMIT_RESUME`
+audit lines record it as scheduled, and a drop at any of those checks or in the queue with its reason.
+The Codex fallback's own hard limit does not continue.
 
 A resumed Claude process whose session ended with a background task still running emits a `result`
 with no model turn before it answers. The reader ignores such a result (`is_unanswered_result`: zero

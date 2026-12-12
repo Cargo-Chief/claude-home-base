@@ -886,9 +886,9 @@ TURN_LIMIT_RESUME_NOTE = (
     "Your last turn in this thread reached its {limit} hard limit and home-base stopped it at {at}. "
     "Pick the work back up from where it stopped."
 )
-TURN_LIMIT_CODEX_NOTE = (
-    "Claude is paused at its usage limit, so I didn't continue the stopped turn on my own; "
-    "tell me to resume when ready."
+TURN_LIMIT_NOT_CONTINUED_NOTE = (
+    "I couldn't continue the stopped turn on my own after all (this thread now runs on the Codex fallback, "
+    "or the continuation could not start); tell me to resume when ready."
 )
 RESTART_RESUMING_NOTE = "Home-base restarted and cut off my turn here; picking the work back up."
 RESTART_PARK_NOTE = (
@@ -998,8 +998,9 @@ _openai_processes: dict[str, subprocess.Popen] = {}
 _openai_stopped: set[str] = set()
 # Threads whose running Claude turn was stopped; its handoff claim is refused. Guarded by _live_sessions_lock.
 _handoff_stops: set[str] = set()
-# Threads with a hard-limit continuation not yet started; a person's newer message cancels it. Same lock.
-_limit_resumes: dict[str, threading.Event] = {}
+# Threads with a hard-limit continuation not yet started, and when work last started in each thread. Same lock.
+_limit_resumes: dict[str, dict] = {}
+_thread_work_at: dict[str, float] = {}
 _openai_models_notified: dict[str, str] = {}
 
 
@@ -3784,6 +3785,9 @@ def process_message_async(
     restart_note = bool((restart_resume or {}).get("note"))
     # The one continuation home-base starts itself after a hard-limit stop; it never continues again.
     limit_resume = bool((restart_resume or {}).get("turn_limit"))
+    if limit_resume:
+        # Newer work in the thread removes this entry too, so a restart does not bring the continuation back.
+        restart_resume["pending"]["entry"] = getattr(_journal_turn, "entry", None)
     # A review notice and a thread message share the wake path: live session, recorded resume, or the idle note.
     notice = review_notice or thread_message
     # A turn the harness started (not a person's own message); none of them hands off or sends a thread message.
@@ -3816,12 +3820,6 @@ def process_message_async(
     elif not authority.allows(user_id) or _is_peer_bot(user_id):
         log_unauthorized(event)
         return
-    if not (review or handoff_from or review_notice or peer_turn or restart_resume or thread_message):
-        # A person's newer message in the thread replaces a hard-limit continuation still waiting to start.
-        with _live_sessions_lock:
-            pending_resume = _limit_resumes.pop(thread_ts, None)
-        if pending_resume is not None:
-            pending_resume.set()
 
     # Resolve forwarding before room policy. Authorization belongs to the
     # current sender; execution policy belongs to the destination room.
@@ -4069,6 +4067,9 @@ def process_message_async(
             _clear_eyes(reaction_channel, reaction_msg_ts)
             return
         quick_handed_off = True
+    if not (review or handoff_from or review_notice or peer_turn or restart_resume or thread_message):
+        # A message that becomes work in the thread replaces a hard-limit continuation not yet started.
+        _note_thread_work(thread_ts)
 
     # Get or create a live Claude process for this thread
     all_texts = []
@@ -4187,9 +4188,10 @@ def process_message_async(
         wait_for_slot = False
 
         try:
-            if limit_resume and use_openai:
+            dropped = _limit_resume_dropped(restart_resume, event) if limit_resume else None
+            if dropped or (limit_resume and use_openai):
                 # A fresh Codex session never saw the stopped Claude turn, so it cannot pick it up.
-                _drop_limit_resume(restart_resume, event, "codex")
+                _drop_limit_resume(restart_resume, event, dropped or "codex")
                 return
             if use_openai:
                 with hold_thread_turn(_openai_turn_lock(thread_ts), queue_notice):
@@ -4279,6 +4281,11 @@ def process_message_async(
                         turn_admitted = True
                     if not review:
                         held_thread_lock = _take_thread_turn(thread_ts)
+                    dropped = _limit_resume_dropped(restart_resume, event) if limit_resume else None
+                    if dropped:
+                        # Rechecked after the admission wait, before a process is spawned or resumed.
+                        _drop_limit_resume(restart_resume, event, dropped)
+                        return
                     if review_on_codex:
                         if not review_admission.start():
                             _clear_eyes(reaction_channel, reaction_msg_ts)
@@ -4384,6 +4391,7 @@ def process_message_async(
                         max_duration=max(0.001, turn_deadline - time.monotonic()),
                     ):
                         timeout_limit = "hard" if time.monotonic() >= turn_deadline else "inactivity"
+                        limit_hit_at = time.monotonic()
                         try: slack_client.reactions_remove(channel=reaction_channel, name="eyes", timestamp=reaction_msg_ts)
                         except Exception: pass
                         while session.pending_reactions:
@@ -4435,10 +4443,11 @@ def process_message_async(
                             continuation = {
                                 "at": time.strftime("%Y-%m-%d %H:%M %Z"), "limit": format_elapsed(turn_limit),
                                 "replaces": getattr(_journal_turn, "entry", None), "cancel": threading.Event(),
+                                "since": limit_hit_at, "entry": None,
                             }
                             _register_quick_cancel(thread_ts, continuation["cancel"], add=True)
                             with _live_sessions_lock:
-                                _limit_resumes[thread_ts] = continuation["cancel"]
+                                _limit_resumes[thread_ts] = continuation
                             # The continuation's journal entry replaces this one, so a crash in between loses neither.
                             _journal_turn.entry = None
                             audit_logger.info("TURN_LIMIT_RESUME | USER:%s | CHANNEL:%s | THREAD:%s | LIMIT:%s | "
@@ -4626,12 +4635,17 @@ def process_message_async(
             first_route = False
             continue
         if wait_for_slot:
-            _register_quick_cancel(thread_ts, quick_cancel, add=True)
+            # A continuation waits on its own cancel, which a `stop` and newer work in the thread both set.
+            queue_cancel = restart_resume["pending"]["cancel"] if limit_resume else quick_cancel
+            _register_quick_cancel(thread_ts, queue_cancel, add=True)
             try:
-                state = _wait_in_work_queue(thread_ts, notice_slot_deadline, quick_cancel, front=queue_waited)
+                state = _wait_in_work_queue(thread_ts, notice_slot_deadline, queue_cancel, front=queue_waited)
             finally:
-                _register_quick_cancel(thread_ts, quick_cancel, add=False)
+                if not limit_resume:
+                    _register_quick_cancel(thread_ts, queue_cancel, add=False)
             queue_waited = True
+            if state != "ready" and limit_resume:
+                _audit_limit_resume_drop(event, f"queue_{state}")
             if state != "ready":
                 note = {"expired": QUEUED_WORK_EXPIRED, "full": SESSIONS_FULL_REPLY}.get(state)
                 if note:
@@ -6211,18 +6225,36 @@ def _limit_resume_ready(event: dict, session: LiveSession) -> bool:
             return False
     if not _recovery_admitted({"event": event, "channel": event.get("channel", "")}):
         return False
+    if _thread_uses_openai(thread_ts):
+        # A Codex session never saw the stopped Claude turn.
+        return False
     alive = session.proc.poll() is None and not session.stop_done
     return alive or _has_saved_session(thread_ts, "claude")
 
 
+def _note_thread_work(thread_ts: str) -> None:
+    """Newer work starts in the thread: it supersedes a hard-limit continuation that has not started."""
+    with _live_sessions_lock:
+        _thread_work_at[thread_ts] = time.monotonic()
+        pending = _limit_resumes.pop(thread_ts, None)
+    if pending is not None:
+        pending["cancel"].set()
+        # A restart must not bring back what newer work replaced.
+        _journal("remove", pending.get("entry"))
+
+
 def _limit_resume_dropped(restart_resume: dict, event: dict) -> str | None:
-    """Why a hard-limit continuation must not start now, or None; checked as its turn begins."""
+    """Why a hard-limit continuation must not start now, or None; checked at each step before it runs."""
     thread_ts = event.get("thread_ts") or event.get("ts") or ""
-    if restart_resume["cancel"].is_set():
+    pending = restart_resume["pending"]
+    if pending["cancel"].is_set():
         return "cancelled"
     with _live_sessions_lock:
         if thread_ts in _handoff_stops:
             return "stopped"
+        if _thread_work_at.get(thread_ts, 0.0) > pending["since"]:
+            # A message in the stop window was steered into the stopping turn; it still supersedes this.
+            return "superseded"
     if _shutting_down.is_set():
         return "shutdown"
     if not _recovery_admitted({"event": event, "channel": event.get("channel", "")}):
@@ -6230,15 +6262,20 @@ def _limit_resume_dropped(restart_resume: dict, event: dict) -> str | None:
     return None
 
 
+def _audit_limit_resume_drop(event: dict, reason: str) -> None:
+    audit_logger.info("TURN_LIMIT_RESUME | USER:%s | CHANNEL:%s | THREAD:%s | OUTCOME:dropped_%s",
+                      event.get("user", ""), event.get("channel", ""), event.get("thread_ts") or event.get("ts") or "",
+                      reason)
+
+
 def _drop_limit_resume(restart_resume: dict, event: dict, reason: str) -> None:
-    """End a continuation that will not run; a Codex-routed one tells the person to resume themselves."""
+    """End a continuation that will not run; one nobody cancelled tells the person to resume themselves."""
     channel, thread_ts = event.get("channel", ""), event.get("thread_ts") or event.get("ts") or ""
     _clear_eyes(channel, event.get("ts", ""))
-    audit_logger.info("TURN_LIMIT_RESUME | USER:%s | CHANNEL:%s | THREAD:%s | OUTCOME:dropped_%s",
-                      event.get("user", ""), channel, thread_ts, reason)
-    if reason == "codex":
+    _audit_limit_resume_drop(event, reason)
+    if reason in ("codex", "start_failed"):
         try:
-            slack_client.chat_postMessage(channel=channel, thread_ts=thread_ts, text=TURN_LIMIT_CODEX_NOTE)
+            slack_client.chat_postMessage(channel=channel, thread_ts=thread_ts, text=TURN_LIMIT_NOT_CONTINUED_NOTE)
         except Exception as exc:
             logger.warning(f"Could not post the continuation note in {thread_ts}: {type(exc).__name__}")
 
@@ -6249,22 +6286,27 @@ def _start_limit_resume(event: dict, continuation: dict, *, handoff_from: str | 
     resumed = {key: value for key, value in event.items() if key != "files"}
     resumed["text"] = TURN_LIMIT_RESUME_NOTE.format(limit=continuation["limit"], at=continuation["at"])
     restart = {"at": continuation["at"], "attempt": 0, "replaces": continuation["replaces"], "note": True,
-               "turn_limit": True, "cancel": continuation["cancel"]}
+               "turn_limit": True, "pending": continuation}
+
+    def release():
+        _register_quick_cancel(thread_ts, continuation["cancel"], add=False)
+        with _live_sessions_lock:
+            if _limit_resumes.get(thread_ts) is continuation:
+                del _limit_resumes[thread_ts]
 
     def run():
         try:
             process_message_async(resumed, handoff_from=handoff_from, restart_resume=restart)
         finally:
-            _register_quick_cancel(thread_ts, continuation["cancel"], add=False)
-            with _live_sessions_lock:
-                if _limit_resumes.get(thread_ts) is continuation["cancel"]:
-                    del _limit_resumes[thread_ts]
+            release()
 
     try:
         threading.Thread(target=run, daemon=True).start()
-    except Exception:
+    except Exception as exc:
+        logger.warning(f"Could not start the continuation in {thread_ts}: {type(exc).__name__}")
+        release()
         _journal("remove", continuation["replaces"])
-        raise
+        _drop_limit_resume(restart, resumed, "start_failed")
 
 
 def _recover_interrupted_turns(entries: list[dict], restarted_at: str) -> None:

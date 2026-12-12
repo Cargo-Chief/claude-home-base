@@ -183,8 +183,9 @@ preflight. Keep broadly useful transport improvements separable so they can be p
   `build_authority_envelope` treats both as operator-never-approver and `_build_harness_prompt` explains
   `restart_resume_at`: change them together. The one continuation after a hard-limit stop reuses the
   resume note (`turn_limit` in `restart_resume`, `_start_limit_resume`, `turn_limit_resume_at`); only a
-  person's own turn continues, and the `home_base_turn` list passed to `continues_after_limit` must name
-  every harness turn kind, so a new kind is added there too. `_journal_running` names the provider at every turn start, and
+  person's own turn continues. Two lists must name every harness turn kind, so a new kind joins both: the
+  `home_base_turn` list passed to `continues_after_limit`, and the condition before `_note_thread_work`
+  (newer work cancels a pending continuation). `stop` reaches a pending one through `_quick_cancels`. `_journal_running` names the provider at every turn start, and
   `_shutting_down` freezes the journal on the exit signal. A new kind of harness turn must decide whether
   `_journaled` records it. See README
 - A listed peer bot is never a person (`_is_peer_bot` in `handle_mention`, `is_authorized` and the
