@@ -383,7 +383,10 @@ beyond which it gets `SESSIONS_FULL_REPLY`. After the wait it runs only if its s
 authorized and the room still resolves to the same policy (`_queued_work_still_admitted`); past the
 wait it posts `QUEUED_WORK_EXPIRED`. `stop` in the thread ends a running quick turn or drops queued work
 (`_quick_cancels`). Any failure, timeout or unexpected result hands off, and a failure after part of an
-answer posted counts as answered. Each turn writes a `QUICK_TURN` audit line.
+answer posted counts as answered. Each turn writes a `QUICK_TURN` audit line: its outcome, then seconds
+waiting for a slot (`QUEUE_WAIT`), building context (`LOOKUP`) and running Claude (`RUN`), and the sizes
+of the prompt, the context and each of its parts, and the identity prompt, plus the lane timeout. It
+logs sizes only, never content, and `-` for anything the turn never reached.
 
 **A restart picks interrupted work back up.** Every person turn, and every message waiting for one, is
 recorded in `turn-journal.json` in the state directory (`turn_journal.py`, file mode 0600) from the moment
