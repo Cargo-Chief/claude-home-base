@@ -505,6 +505,11 @@ never posts: links are limited to Cargo-Chief PRs, CN tickets and Slack threads,
 it cannot mention or broadcast, and a thread session is refused. A missing or uncleared draft posts
 a fixed unavailable or withheld notice instead, so a failed run is visible.
 
+The optional bot watchdog (`jobs/bot-watchdog/`) checks every 5 minutes that the agent's bot daemon
+has a process, kickstarts it if not (at most 6 times a day), and sends the reboot-needed status when
+that fails. It never kills anything. It runs as root, so it is installed from a root-owned copy; see
+its README.
+
 ## Per-principal identity
 
 Cargo Chief does not use the upstream singleton `~/identity.md` design. Each Unix service principal
@@ -916,7 +921,7 @@ file is mode `0600` and never contains prompts or delegate returns.
 - **Proactive messaging** — send DMs, post to channels, reply in threads via CLI
 - **Turn reporting** (Claude path) — narration between tool calls edits one live status line per turn instead of posting a message each time. A text block starting with ❓ (question) or 💬 (message for a person) posts as its own message, and narration that mentions a person (`<@U…>`) is posted at the next tool call, since in a status line the mention is escaped and notifies nobody, and the text written after the turn's last tool call posts as the reply when the turn ends. A heartbeat refreshes the status every minute with elapsed time and time since last activity, and posts a short "still working" note after 20 quiet minutes. Context and skill notices join the status line. Output the process produces after its turn has ended (a background task finishing) is not posted; the thread gets a one-line notice instead, and the reporting prompt tells the agent not to end a turn with background work running. A turn that finishes with no reply and no question gets a one-line "finished without a reply" notice. The OpenAI fallback still posts its texts at turn end
 - **Native tables** — markdown tables in responses render as real Slack tables (Block Kit `markdown` block)
-- **Per-room models** — `model-config.json` picks which model and reasoning effort answers in each channel or DM, plus an optional per-model system prompt; read fresh on every spawn (no restart), editable from the file explorer's `/models` page. Name a `default_model` there and the page's default row becomes a dropdown too, so you can move every unconfigured room to a different model in one pick
+- **Per-room models** — `model-config.json` picks which model and reasoning effort answers in each channel or DM, plus an optional per-model system prompt; read fresh on every spawn (no restart). Name a `default_model` there to move every unconfigured room to a different model in one edit
 - **Prompt cadence** — a per-model prompt is in the Claude system prompt at spawn and can be re-sent every Nth message so a standing instruction does not decay
 - **Credit-limit fallback** — a recognized Claude account limit moves the Slack thread to its explicit, profile-governed OpenAI model while preserving the authority envelope and durable session id
 - **Governed delegation (OpenAI fallback)** — one launcher enforces implementation-plan readiness, exact model/effort routing, a persistent 500k thread budget, metadata-only audit, and the shared stop path. Usage is enforced at provider call boundaries: once a Claude stream event or Codex app-server notification reaches the remaining allowance, the launcher interrupts before another model call, charges the full observed usage, and withholds that turn's return. The withholding notice is consumed after delivery so later owner-only replies remain available, while the numeric budget continues to refuse further delegates. One already-running provider call can cross the exact token boundary because usage arrives only after that call completes

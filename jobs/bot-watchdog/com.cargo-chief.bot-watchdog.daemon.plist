@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.cargo-chief.bot-watchdog.YOUR_AGENT</string>
+    <!-- Runs as root: kickstarting a system-domain daemon needs it. The script drops to the agent for the alert. -->
+    <key>ProgramArguments</key>
+    <array>
+        <string>/usr/bin/python3</string>
+        <string>-I</string>
+        <string>/usr/local/libexec/cargo-chief/bot_watchdog.py</string>
+        <string>--agent</string>
+        <string>YOUR_AGENT</string>
+        <string>--label</string>
+        <string>BOT_LABEL_PLACEHOLDER</string>
+        <string>--root</string>
+        <string>CARGO_CHIEF_ROOT_PLACEHOLDER</string>
+    </array>
+    <key>WorkingDirectory</key>
+    <string>/</string>
+    <key>Umask</key>
+    <integer>63</integer>
+    <key>ProcessType</key>
+    <string>Background</string>
+    <key>StartInterval</key>
+    <integer>300</integer>
+    <key>StandardOutPath</key>
+    <string>/var/log/cargo-chief/bot-watchdog.YOUR_AGENT.launchd.log</string>
+    <key>StandardErrorPath</key>
+    <string>/var/log/cargo-chief/bot-watchdog.YOUR_AGENT.launchd.log</string>
+</dict>
+</plist>
