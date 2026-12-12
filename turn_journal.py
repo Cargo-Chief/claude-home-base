@@ -107,6 +107,14 @@ class TurnJournal:
                     self._write()
                     return
 
+    def reset_limit_resumes(self, entry_id: str | None) -> None:
+        """A person joined that turn: it starts a new run of hard-limit continuations, also after a restart."""
+        with self._lock:
+            entry = self._entries.get(entry_id or "")
+            if entry is not None and entry.get("limit_resumes"):
+                entry["limit_resumes"] = 0
+                self._write()
+
     def remove(self, entry_id: str | None) -> None:
         with self._lock:
             if self._entries.pop(entry_id or "", None) is not None:

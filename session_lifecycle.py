@@ -5,12 +5,16 @@ from __future__ import annotations
 import hashlib
 import os
 import re
+import stat
 import threading
 import time
 from collections.abc import Collection, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Callable
+
+# The same bounded, no-symlink read the quick lane uses on worktree files.
+from cargo_chief_safety import _read_head
 
 
 class TurnAdmission:
@@ -265,7 +269,8 @@ PROGRESS_INCOMPLETE = "\0incomplete"
 # Directories a progress walk never enters: git's own data, and dependency and build output.
 PROGRESS_SKIP_DIRS = frozenset({
     ".git", "node_modules", ".gradle", "build", "target", "dist", "out", ".venv", "venv", "__pycache__",
-    ".pytest_cache", ".mypy_cache", ".tox", ".next", ".idea",
+    ".pytest_cache", ".mypy_cache", ".tox", ".next", ".idea", ".cache", ".direnv", ".terraform", ".angular",
+    ".nx", ".turbo", ".parcel-cache", "coverage", "htmlcov", ".ruff_cache", ".aws-sam", "cdk.out", ".serverless",
 })
 _SMALL_FILE_BYTES = 512
 _PACKED_REFS_BYTES = 8 << 20
@@ -294,130 +299,176 @@ class _OutOfBudget(Exception):
     pass
 
 
-def bundle_fingerprint(bundles: Iterable[Path], *, repos_root: Path, deadline: float = PROGRESS_DEADLINE,
+def bundle_fingerprint(bundles: Iterable[Path], *, root: Path, deadline: float = PROGRESS_DEADLINE,
                        clock: Callable[[], float] = time.monotonic) -> dict[str, tuple]:
-    """Each bundle worktree's HEAD, reflog and a stat walk of its files, keyed by path. Runs no git.
+    """Each bundle worktree's HEAD, branch ref, reflog and a stat walk of its files, keyed by path. Runs no git.
 
     The agent controls a worktree's config and attributes, so git there could run its programs
-    (fsmonitor, filters, diff drivers) inside home-base: this only reads files. A repository is a real
-    (not symlinked) direct child of a bundle whose ``.git`` file names a worktree of a canonical clone in
-    ``repos_root``; anything else is skipped. A pass past ``deadline`` seconds, PROGRESS_MAX_REPOS
-    repositories or PROGRESS_MAX_ENTRIES walked entries returns {PROGRESS_INCOMPLETE: ()}.
+    (fsmonitor, filters, diff drivers) inside home-base: this only reads files, never through a symlink
+    or a FIFO. A repository is a real (not symlinked) direct child of a bundle whose ``.git`` file names
+    a worktree of a canonical clone in the workspace ``root`` or its ``repos/``; anything else is skipped. Listing past
+    ``deadline`` seconds, PROGRESS_MAX_REPOS repositories or PROGRESS_MAX_ENTRIES entries returns
+    {PROGRESS_INCOMPLETE: ()}; a walk cut short or unreadable records its digest as None (no evidence),
+    keeping the HEAD, ref and reflog it read.
     """
     stop = clock() + deadline
     budget = [PROGRESS_MAX_ENTRIES]
     found: dict[str, tuple] = {}
     try:
+        worktrees = []
         for bundle in bundles:
-            for repo, gitdir in _bundle_worktrees(Path(bundle), Path(repos_root)):
-                if len(found) >= PROGRESS_MAX_REPOS or clock() > stop:
-                    raise _OutOfBudget
-                found[str(repo)] = _worktree_state(repo, gitdir, stop, budget, clock)
+            worktrees.extend(_bundle_worktrees(Path(bundle), Path(root), stop, budget, clock))
+            if len(worktrees) > PROGRESS_MAX_REPOS:
+                raise _OutOfBudget
     except _OutOfBudget:
         return {PROGRESS_INCOMPLETE: ()}
+    for repo, gitdir in worktrees:
+        found[str(repo)] = (*_worktree_refs(repo, gitdir), _walk_digest(repo, stop, budget, clock),
+                            _touched_ns(repo, gitdir))
     return found
 
 
-def _read_small(path: Path, limit: int) -> str:
-    """The first ``limit`` bytes of a regular file, never through a symlink; "" otherwise."""
-    try:
-        if path.is_symlink() or not path.is_file():
-            return ""
-        with path.open("rb") as handle:
-            return handle.read(limit).decode("utf-8", errors="replace")
-    except OSError:
-        return ""
+def _charge(stop: float, budget: list[int], clock) -> None:
+    budget[0] -= 1
+    if budget[0] < 0 or clock() > stop:
+        raise _OutOfBudget
 
 
-def _bundle_worktrees(bundle: Path, repos_root: Path) -> list[tuple[Path, Path]]:
+def _bundle_worktrees(bundle: Path, root: Path, stop: float, budget: list[int],
+                      clock) -> list[tuple[Path, Path]]:
     try:
         if bundle.is_symlink() or not bundle.is_dir():
             return []
-        children = sorted(child for child in bundle.iterdir() if not child.is_symlink() and child.is_dir())
-        canonical = Path(os.path.realpath(repos_root))
-    except OSError:
+        resolved_root = Path(os.path.realpath(root))
+        canonical = {resolved_root, resolved_root / "repos"}
+        with os.scandir(bundle) as entries:
+            children = []
+            for entry in entries:
+                _charge(stop, budget, clock)
+                if entry.is_dir(follow_symlinks=False):
+                    children.append(Path(entry.path))
+    except (OSError, ValueError):
         return []
     worktrees = []
-    for child in children:
-        gitfile = _read_small(child / ".git", _SMALL_FILE_BYTES).strip()
+    for child in sorted(children):
+        gitfile = _read_head(child / ".git", _SMALL_FILE_BYTES).strip()
         if not gitfile.startswith("gitdir: "):
             continue
-        gitdir = Path(gitfile[len("gitdir: "):].strip())
-        gitdir = Path(os.path.realpath(gitdir if gitdir.is_absolute() else child / gitdir))
-        # <repos_root>/<repo>/.git/worktrees/<name>: a worktree of a canonical clone, nothing else.
-        if (gitdir.parent.name == "worktrees" and gitdir.parent.parent.name == ".git"
-                and gitdir.parent.parent.parent.parent == canonical and gitdir.is_dir()):
-            worktrees.append((child, gitdir))
+        try:
+            gitdir = Path(gitfile[len("gitdir: "):].strip())
+            gitdir = Path(os.path.realpath(gitdir if gitdir.is_absolute() else child / gitdir))
+            # <root>[/repos]/<repo>/.git/worktrees/<name>: a worktree of a canonical clone, nothing else.
+            if (gitdir.parent.name == "worktrees" and gitdir.parent.parent.name == ".git"
+                    and gitdir.parent.parent.parent.parent in canonical and gitdir.is_dir()):
+                worktrees.append((child, gitdir))
+        except (OSError, ValueError):
+            continue
     return worktrees
 
 
-def _worktree_state(repo: Path, gitdir: Path, stop: float, budget: list[int], clock) -> tuple:
-    head = _read_small(gitdir / "HEAD", _SMALL_FILE_BYTES).strip()
+def _worktree_refs(repo: Path, gitdir: Path) -> tuple[str, str, str]:
+    """The worktree's HEAD, the commit its branch names, and its reflog's size and mtime."""
+    head = _read_head(gitdir / "HEAD", _SMALL_FILE_BYTES).strip()
     target = head
     match = _HEAD_REF.fullmatch(head)
     if match and ".." not in match.group(1).split("/"):
         common = gitdir.parent.parent
-        target = _read_small(common / match.group(1), _SMALL_FILE_BYTES).strip() or _packed_ref(common, match.group(1))
+        ref = common / match.group(1)
+        try:
+            # A symlink anywhere under the clone's .git would lead the read outside it.
+            inside = os.path.realpath(ref) == os.path.join(str(common), *match.group(1).split("/"))
+        except (OSError, ValueError):
+            inside = False
+        target = (_read_head(ref, _SMALL_FILE_BYTES).strip() if inside else "") or _packed_ref(common, match.group(1))
     try:
         log = os.lstat(gitdir / "logs" / "HEAD")
         reflog = f"{log.st_size}:{log.st_mtime_ns}"
-    except OSError:
+    except (OSError, ValueError):
         reflog = ""
-    try:
-        created = os.lstat(repo / ".git").st_mtime_ns
-    except OSError:
-        created = 0
-    digest = hashlib.sha256()
-    pending = [repo]
-    while pending:
-        directory = pending.pop()
-        try:
-            with os.scandir(directory) as entries:
-                listed = sorted(entries, key=lambda entry: entry.name)
-        except OSError:
-            continue
-        for entry in listed:
-            budget[0] -= 1
-            if budget[0] < 0 or clock() > stop:
-                raise _OutOfBudget
-            try:
-                if entry.is_dir(follow_symlinks=False):
-                    if entry.name not in PROGRESS_SKIP_DIRS:
-                        pending.append(entry.path)
-                    continue
-                stat = entry.stat(follow_symlinks=False)
-            except OSError:
-                continue
-            digest.update(os.fsencode(entry.path) + f"\0{stat.st_size}:{stat.st_mtime_ns}\0".encode())
-    return (head, target, reflog, digest.hexdigest(), created)
+    return head, target, reflog
 
 
 def _packed_ref(common: Path, ref: str) -> str:
-    for line in _read_small(common / "packed-refs", _PACKED_REFS_BYTES).splitlines():
+    for line in _read_head(common / "packed-refs", _PACKED_REFS_BYTES).splitlines():
         if line.endswith(" " + ref):
             return line.split(" ", 1)[0]
     return ""
 
 
-def bundle_progressed(before: Mapping[str, tuple], after: Mapping[str, tuple], *, since_ns: int) -> bool:
-    """A worktree read both times changed, or one appeared that was created at or after ``since_ns``.
+def _touched_ns(repo: Path, gitdir: Path) -> int:
+    """When the worktree was created or last moved HEAD: its ``.git`` file's or its reflog's mtime."""
+    latest = 0
+    for path in (repo / ".git", gitdir / "logs" / "HEAD"):
+        try:
+            latest = max(latest, os.lstat(path).st_mtime_ns)
+        except (OSError, ValueError):
+            pass
+    return latest
 
-    A worktree that appeared is a bundle the turn created; an existing bundle it only claimed has no
-    baseline and is no evidence. A pass that ran out of budget either time is no evidence at all.
+
+def _walk_digest(repo: Path, stop: float, budget: list[int], clock) -> str | None:
+    """An order-independent digest of every file's path, size and mtime under ``repo``, or None.
+
+    Each directory is opened without following a symlink and checked against the inode it was listed
+    with, so a directory swapped for a symlink mid-walk ends the walk instead of leaving the worktree.
+    Running out of budget or any read error gives None: no evidence either way.
+    """
+    try:
+        top = os.lstat(repo)
+    except (OSError, ValueError):
+        return None
+    total = 0
+    pending = [("", str(repo), top.st_dev, top.st_ino)]
+    try:
+        while pending:
+            prefix, path, device, inode = pending.pop()
+            fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            try:
+                opened = os.fstat(fd)
+                if (opened.st_dev, opened.st_ino) != (device, inode):
+                    return None
+                with os.scandir(fd) as entries:
+                    for entry in entries:
+                        _charge(stop, budget, clock)
+                        info = entry.stat(follow_symlinks=False)
+                        name = prefix + entry.name
+                        if stat.S_ISDIR(info.st_mode):
+                            if entry.name not in PROGRESS_SKIP_DIRS:
+                                pending.append((name + "/", os.path.join(path, entry.name), info.st_dev, info.st_ino))
+                            continue
+                        record = f"{name}\0{info.st_size}:{info.st_mtime_ns}".encode("utf-8", "surrogateescape")
+                        total = (total + int.from_bytes(hashlib.sha256(record).digest()[:16], "big")) % (1 << 128)
+            finally:
+                os.close(fd)
+    except (_OutOfBudget, OSError, ValueError):
+        return None
+    return f"{total:032x}"
+
+
+def bundle_progressed(before: Mapping[str, tuple], after: Mapping[str, tuple], *, since_ns: int) -> bool:
+    """A worktree read both times changed, or one with no baseline was touched at or after ``since_ns``.
+
+    HEAD, the branch's commit or the reflog moving is progress on its own; the file walk counts only
+    when both walks finished. A worktree with no baseline (a bundle the turn created or claimed) counts
+    when it was created or committed to during the turn; merely claiming an existing bundle does not.
+    A listing that ran out of budget is no evidence.
     """
     if PROGRESS_INCOMPLETE in before or PROGRESS_INCOMPLETE in after:
         return False
     for repo, state in after.items():
-        if repo not in before:
+        previous = before.get(repo)
+        if previous is None:
             if state[-1] >= since_ns:
                 return True
-        elif before[repo] != state:
+        elif previous[:3] != state[:3]:
+            return True
+        elif None not in (previous[3], state[3]) and previous[3] != state[3]:
             return True
     return False
 
 
 class BackgroundFingerprint:
-    """A bundle_fingerprint pass on a daemon thread, so a turn start never waits on it."""
+    """A bundle_fingerprint pass on a daemon thread, so neither a turn start nor a stop waits past a deadline."""
 
     def __init__(self, bundles: Iterable[Path], **kwargs):
         self._bundles = list(bundles)
@@ -425,7 +476,7 @@ class BackgroundFingerprint:
         self._thread = None
         if self._bundles:
             self._thread = threading.Thread(target=self._run, args=(kwargs,), daemon=True,
-                                            name="progress-baseline")
+                                            name="progress-fingerprint")
             self._thread.start()
 
     def _run(self, kwargs) -> None:
@@ -435,9 +486,9 @@ class BackgroundFingerprint:
             self._result = {PROGRESS_INCOMPLETE: ()}
 
     def result(self, timeout: float = PROGRESS_DEADLINE) -> dict[str, tuple]:
-        """The baseline, or an incomplete one if it is not ready within ``timeout`` seconds."""
+        """The pass, or an incomplete one if it is not ready within ``timeout`` seconds."""
         if self._thread is not None:
-            self._thread.join(timeout)
+            self._thread.join(max(0.0, timeout))
         return self._result if self._result is not None else {PROGRESS_INCOMPLETE: ()}
 
 

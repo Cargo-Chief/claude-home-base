@@ -359,19 +359,24 @@ and progress notices never count). The check runs no git: the agent controls a w
 attributes (fsmonitor, filters, diff drivers), which git would run inside home-base. It reads the
 worktree's `HEAD`, its branch ref and reflog, and a stat walk (path, size, mtime) of its files that skips
 `.git`, dependency and build directories (`PROGRESS_SKIP_DIRS`), only for a real child of the bundle whose
-`.git` file names a worktree of a canonical clone in `repos/`. One pass is bounded by `PROGRESS_DEADLINE`,
-`PROGRESS_MAX_REPOS` and `PROGRESS_MAX_ENTRIES`; a pass cut short is no progress and is logged. A worktree
-absent from the baseline counts only if it was created after the turn began, so claiming an existing
-bundle is not progress. The turn-start baseline runs on its own thread (`BackgroundFingerprint`), so a
-turn never waits for it; an edit made before it finishes is missed, which only ever reads as less
-progress. Progress is read before the stop note is posted. With no progress, or once the third continuation also reaches the limit, the stop note says the
-work needs a person and `TURN_LIMIT_RESUME` audits `needs_person_no_progress` or
+`.git` file names a worktree of a canonical clone in the root or `repos/`. Every read opens without
+following a symlink or blocking on a FIFO (`_read_head`), a branch ref must resolve inside the clone's
+`.git`, and each walked directory must be the inode it was listed as. Listing is bounded by
+`PROGRESS_MAX_REPOS` and `PROGRESS_MAX_ENTRIES` (cut short: no progress, logged); a walk past
+`PROGRESS_DEADLINE` or the entry cap, or one that hits an unreadable directory, is no file evidence, while
+a moved HEAD, branch or reflog still counts. A worktree absent from the baseline counts only if it was
+created or committed to after the turn began, so merely claiming an existing bundle is not progress. Both
+passes run on their own threads (`BackgroundFingerprint`): a turn never waits for its baseline, and the
+stop waits at most `PROGRESS_DEADLINE` for both together. An edit made before the baseline finishes is
+missed, which only ever reads as less progress. With no progress, or once the third continuation also reaches the limit, the stop note
+says the work needs a person and `TURN_LIMIT_RESUME` audits `needs_person_no_progress` or
 `needs_person_exhausted`. The count is how many continuations led to the turn (`limit_resumes` on the
 continuation, its `restart_resume` and its journal entry, so a restart neither resets nor spends it); a
 person's message that becomes work in the thread starts it again (`_note_thread_work`, read through
 `_thread_work_at` against the turn's start, or for a continuation against the limit that led to it, since
 earlier work would have cancelled it); once a continuation's last check passes it is marked `running`, and
-newer work then joins it rather than cancelling it or removing its journal entry, while home-base's own turns, review notices, peer and
+newer work then joins it rather than cancelling it or removing its journal entry, and resets the count in
+that entry (`TurnJournal.reset_limit_resumes`) so a restart keeps the reset, while home-base's own turns, review notices, peer and
 thread-message turns and the continuation itself never note work. A turn recovered after a restart can
 continue too, with the count its entry carried.
 

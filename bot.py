@@ -234,6 +234,7 @@ from session_lifecycle import (
     REVIEW_SESSION_SLOTS,
     ReviewSlots,
     MAX_LIMIT_RESUMES,
+    PROGRESS_DEADLINE,
     PROGRESS_INCOMPLETE,
     BackgroundFingerprint,
     TurnAdmission,
@@ -3793,7 +3794,7 @@ def process_message_async(
     # A continuation home-base starts itself after a hard-limit stop; it may continue again, up to the cap.
     limit_resume = bool((restart_resume or {}).get("turn_limit"))
     if limit_resume:
-        # Newer work in the thread removes this entry too, so a restart does not bring the continuation back.
+        # Newer work before it starts removes this entry too, so a restart won't bring it back; once running, it stays.
         restart_resume["pending"]["entry"] = getattr(_journal_turn, "entry", None)
     # A review notice and a thread message share the wake path: live session, recorded resume, or the idle note.
     notice = review_notice or thread_message
@@ -4376,7 +4377,7 @@ def process_message_async(
                     progress_bundles = [] if home_base_turn else _progress_bundles(session.workspace)
                     # Read on its own thread so the turn never waits for it; an edit before it finishes is missed.
                     progress_before = BackgroundFingerprint(progress_bundles,
-                                                            repos_root=_progress_repos_root(session.workspace))
+                                                            root=_progress_root(session.workspace))
                     session._on_text = on_text
                     if session.reporter and session.reporter.active:
                         session.reporter.finish(state="stopped")
@@ -6300,18 +6301,24 @@ def _progress_bundles(workspace: ThreadWorkspace | None) -> list[Path]:
     return list(dict.fromkeys(bundle for bundle in bundles if bundle))
 
 
-def _progress_repos_root(workspace: ThreadWorkspace | None) -> Path:
-    """The canonical clones a bundle worktree must belong to for its progress to count."""
+def _progress_root(workspace: ThreadWorkspace | None) -> Path:
+    """The workspace root whose canonical clones (in it or in its repos/) a bundle worktree must belong to."""
     # With no workspace there are no bundles, so the root only has to match nothing.
-    return Path(workspace.root) / "repos" if workspace is not None else Path(os.devnull)
+    return Path(workspace.root) if workspace is not None else Path(os.devnull)
 
 
 def _bundles_progressed(baseline: BackgroundFingerprint, bundles: list[Path], workspace: ThreadWorkspace | None,
                         since_ns: int, thread_ts: str) -> bool:
-    """Whether the thread's bundles changed since the turn's baseline; a pass cut short is no progress."""
-    before = baseline.result()
-    after = bundle_fingerprint(dict.fromkeys([*bundles, *_progress_bundles(workspace)]),
-                               repos_root=_progress_repos_root(workspace))
+    """Whether the thread's bundles changed since the turn's baseline; a pass cut short is no progress.
+
+    The stop's own pass also runs on a thread, and both share one deadline, so the stop path never waits
+    longer than PROGRESS_DEADLINE whatever the agent left in its worktree.
+    """
+    deadline = time.monotonic() + PROGRESS_DEADLINE
+    current = BackgroundFingerprint(dict.fromkeys([*bundles, *_progress_bundles(workspace)]),
+                                    root=_progress_root(workspace))
+    before = baseline.result(timeout=deadline - time.monotonic())
+    after = current.result(timeout=deadline - time.monotonic())
     if PROGRESS_INCOMPLETE in before or PROGRESS_INCOMPLETE in after:
         logger.warning("Progress check for thread %s ran out of budget; counting no bundle progress", thread_ts)
         return False
@@ -6322,8 +6329,12 @@ def _note_thread_work(thread_ts: str) -> None:
     """Newer work starts in the thread: it supersedes a hard-limit continuation that has not started."""
     with _live_sessions_lock:
         _thread_work_at[thread_ts] = time.monotonic()
+        running = _limit_resumes.get(thread_ts, {})
         # A continuation already running is joined by the work, not replaced; its count resets at its stop.
-        pending = None if _limit_resumes.get(thread_ts, {}).get("running") else _limit_resumes.pop(thread_ts, None)
+        pending = None if running.get("running") else _limit_resumes.pop(thread_ts, None)
+    if pending is None and running.get("running"):
+        # Its journal entry keeps running, so a restart before that stop must not bring back the old count.
+        _journal("reset_limit_resumes", running.get("entry"))
     if pending is not None:
         pending["cancel"].set()
         # A restart must not bring back what newer work replaced.
@@ -6346,12 +6357,16 @@ def _limit_resume_dropped(restart_resume: dict, event: dict, *, starting: bool =
         if _thread_work_at.get(thread_ts, 0.0) > pending["since"]:
             # A message in the stop window was steered into the stopping turn; it still supersedes this.
             return "superseded"
-        if starting:
-            pending["running"] = True
     if _shutting_down.is_set():
         return "shutdown"
     if not _recovery_admitted({"event": event, "channel": event.get("channel", "")}):
         return "not_admitted"
+    if starting:
+        with _live_sessions_lock:
+            # Checked again with the mark, so work noted since the check above still supersedes it.
+            if _thread_work_at.get(thread_ts, 0.0) > pending["since"]:
+                return "superseded"
+            pending["running"] = True
     return None
 
 

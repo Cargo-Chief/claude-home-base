@@ -2750,14 +2750,26 @@ def build_quick_command(lane: QuickLaneConfig, *, identity_prompt: str = "") -> 
 
 
 def _read_head(path: Path, limit: int) -> str:
-    """The first ``limit`` bytes of a regular file, never following a symlink; "" otherwise."""
+    """The first ``limit`` bytes of a regular file, never following a symlink; "" otherwise.
+
+    Opened without following a final symlink or blocking, then checked on the open descriptor, so a file
+    swapped for a symlink or a FIFO after any check can neither redirect nor hang the read.
+    """
     try:
-        if path.is_symlink() or not path.is_file():
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except (OSError, ValueError):
+        return ""
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
             return ""
-        with path.open("rb") as handle:
+        with os.fdopen(fd, "rb") as handle:
+            fd = -1
             return handle.read(limit).decode("utf-8", errors="replace")
     except OSError:
         return ""
+    finally:
+        if fd >= 0:
+            os.close(fd)
 
 
 def _worktree_branch(repo: Path) -> str:

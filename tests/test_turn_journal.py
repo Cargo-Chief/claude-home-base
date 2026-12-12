@@ -64,6 +64,12 @@ class TurnJournalTest(unittest.TestCase):
 		self.journal.remove(entry_id)
 		self.assertEqual([], self.entries())
 
+	def test_a_person_joining_resets_a_recorded_count(self):
+		entry_id = self.journal.add(event("100.2"), note=True, limit_resumes=2)
+		self.journal.reset_limit_resumes(entry_id)
+		self.journal.reset_limit_resumes("missing")
+		self.assertEqual([0], [entry["limit_resumes"] for entry in TurnJournal(self.path).start()])
+
 	def test_a_continuations_count_survives_a_restart(self):
 		self.journal.add(event("100.2"), note=True, limit_resumes=2)
 		self.journal.add(event("100.3"))
@@ -527,7 +533,8 @@ class NoteThreadWorkTest(unittest.TestCase):
 		                    _journal=lambda method, entry: removed.append((method, entry)))
 		ns["_note_thread_work"]("100.1")
 		self.assertFalse(cancel.is_set())
-		self.assertEqual(({"100.1": running}, []), (pending, removed))
+		self.assertEqual(({"100.1": running}, [("reset_limit_resumes", "E2")]), (pending, removed),
+		                 "its entry stays, with the count reset so a restart keeps the person's reset")
 		self.assertIn("100.1", work_at, "its stop still sees that a person joined")
 
 
@@ -577,6 +584,9 @@ class LimitResumeDroppedTest(unittest.TestCase):
 		self.assertTrue(self.pending["running"])
 		self.assertEqual("superseded", self.check(work_at=11.0, starting=True))
 		self.assertNotIn("running", self.pending)
+		for dropped in ({"shutting": True}, {"admitted": False}):
+			self.assertIsNotNone(self.check(starting=True, **dropped))
+			self.assertNotIn("running", self.pending, "a continuation dropped at its last check is never marked")
 
 	def test_a_stop_a_newer_message_a_shutdown_or_a_revocation_drops_it(self):
 		self.assertEqual("cancelled", self.check(cancelled=True))
