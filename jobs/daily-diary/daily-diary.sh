@@ -34,7 +34,12 @@ DIARY_FILE="$DIARY_DIR/$DATE.md"
 AUTHOR_PROMPT_FILE="$HOME/scripts/diary-prompt.md"
 REVIEW_PROMPT_FILE="$HOME/scripts/diary-review-prompt.md"
 LOG_FILE="$HOME/scripts/diary-cron.log"
-TIMEOUT=2700  # 45 minutes — kill the run if it hangs
+TIMEOUT="${DIARY_TIMEOUT_SECONDS:-2700}"  # 45 minutes — kill the run if it hangs
+KILL_GRACE="${DIARY_KILL_GRACE_SECONDS:-30}"  # seconds between TERM and KILL
+if [[ ! "$TIMEOUT" =~ ^[1-9][0-9]*$ || ! "$KILL_GRACE" =~ ^[1-9][0-9]*$ ]]; then
+    echo "DIARY_TIMEOUT_SECONDS and DIARY_KILL_GRACE_SECONDS must be positive integers" >&2
+    exit 2
+fi
 PIPELINE="$HOME_BASE_DIR/diary_pipeline.py"
 # claude runs with the bot's token: launchd does not start this job with it, and the fallback login expires
 HOME_BASE_PYTHON="$HOME/.local/share/cargo-chief/home-base-venv/bin/python"
@@ -101,21 +106,80 @@ if ! STAGE_DIR=$(python3 "$PIPELINE" prepare --root "$IDENTITY_DIR" --date "$DAT
     exit 1
 fi
 
+still_running() {
+    kill -0 "$1" 2>/dev/null
+}
+
+group_alive() {
+    kill -0 -- "-$1" 2>/dev/null
+}
+
+# Runs in the background: TERM after TIMEOUT, KILL after KILL_GRACE, and logs what actually happened.
+# run_model starts the model as its own process group, so signals to -pid reach every descendant.
+timeout_watchdog() {
+    local phase="$1"
+    local pid="$2"
+    local waited=0
+    local sleeper=""
+    trap 'kill "$sleeper" 2>/dev/null; exit 0' TERM
+    sleep "$TIMEOUT" &
+    sleeper=$!
+    wait "$sleeper"
+    # Past the deadline, finish escalating and logging even if run_model's cleanup signals us.
+    trap '' TERM
+    still_running "$pid" || exit 0
+    kill -TERM -- "-$pid" 2>/dev/null
+    echo "[$DATE] TIMEOUT: $phase sent TERM after ${TIMEOUT}s" >> "$LOG_FILE"
+    while (( waited < KILL_GRACE )) && still_running "$pid"; do
+        sleep 1
+        waited=$((waited + 1))
+    done
+    if ! still_running "$pid"; then
+        echo "[$DATE] TIMEOUT: $phase exited after TERM" >> "$LOG_FILE"
+    else
+        kill -KILL -- "-$pid" 2>/dev/null
+        waited=0
+        while (( waited < 5 )) && still_running "$pid"; do
+            sleep 1
+            waited=$((waited + 1))
+        done
+        if still_running "$pid"; then
+            echo "[$DATE] TIMEOUT: $phase still alive after KILL (pid $pid)" >> "$LOG_FILE"
+            exit 0
+        fi
+        echo "[$DATE] TIMEOUT: $phase killed with KILL after ignoring TERM for ${KILL_GRACE}s" >> "$LOG_FILE"
+    fi
+    # Descendants can outlive the model; sweep its process group.
+    if group_alive "$pid"; then
+        kill -KILL -- "-$pid" 2>/dev/null
+        sleep 1
+        if group_alive "$pid"; then
+            echo "[$DATE] TIMEOUT: $phase left processes alive in group $pid after KILL" >> "$LOG_FILE"
+        else
+            echo "[$DATE] TIMEOUT: $phase left processes behind; killed them with KILL" >> "$LOG_FILE"
+        fi
+    fi
+}
+
 run_model() {
     local phase="$1"
     local prompt="$2"
+    # Job control gives the model and the watchdog each their own process group.
+    set -m
     # exec so the watchdog's TERM reaches claude rather than an intermediate subshell
     (cd "$WORKSPACE_ROOT" && exec "$HOME_BASE_PYTHON" "$CREDENTIAL_WRAPPER" -- \
         claude -p --permission-mode auto "$prompt" \
         >/dev/null 2>> "$LOG_FILE") &
     local model_pid=$!
-    (sleep "$TIMEOUT" && kill -TERM "$model_pid" 2>/dev/null && \
-        echo "[$DATE] TIMEOUT: $phase killed after ${TIMEOUT}s" >> "$LOG_FILE") &
+    timeout_watchdog "$phase" "$model_pid" &
     local watchdog_pid=$!
+    set +m
     wait "$model_pid" 2>/dev/null
     local model_status=$?
     kill "$watchdog_pid" 2>/dev/null
     wait "$watchdog_pid" 2>/dev/null
+    # Catches a sleeper orphaned when the cancel beat the watchdog's trap.
+    kill -TERM -- "-$watchdog_pid" 2>/dev/null
     if [[ $model_status -ne 0 ]]; then
         echo "[$DATE] ERROR: $phase exited with status $model_status" >> "$LOG_FILE"
         return "$model_status"

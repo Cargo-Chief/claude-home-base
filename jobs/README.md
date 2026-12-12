@@ -7,6 +7,7 @@ Scheduled background jobs your AI runs on its own — no human in the loop. Each
 | Job | Schedule | What it does |
 |-----|----------|--------------|
 | [`daily-diary/`](daily-diary/) | Nightly 3:30 AM | Reviews the day's conversations and writes an introspective diary entry; optionally evolves `identity.md` and shares an insight to Slack |
+| [`bot-watchdog/`](bot-watchdog/) | Every 5 minutes | Kickstarts the agent's bot daemon when it has no PID (at most 6 a day) and posts the privacy-safe reboot-needed status when that fails. Runs as root from a root-owned copy; see its README |
 | [`daily-status/`](daily-status/) | Weekdays 6:00 AM | Posts a privacy-checked summary of the previous working day, what finished, what is open, the status of its tickets' epics, and what waits on the operator to a team status channel |
 
 (The [`../trust-battery/`](../trust-battery/) judge + reflection jobs follow the same pattern and are documented separately.)
@@ -28,7 +29,7 @@ These are the mistakes that cost real debugging time. Follow them.
 - **Always pass `--dangerously-skip-permissions`** to `claude -p`. There's no TTY to approve prompts; without it the run exits with code 78 and does nothing.
 - **Times are LOCAL, not UTC.** Do not convert them. Do not "compensate" for a perceived offset — chasing a nonexistent timezone shift will break every job's schedule. `Weekday`: 0=Sun … 6=Sat.
 - **Guard against duplicate runs.** Check whether the output already exists and exit early if so (see `daily-diary.sh`) — launchd can re-fire a missed job on wake.
-- **Add a timeout watchdog.** A hung headless run holds resources indefinitely; kill it after a sane limit.
+- **Add a timeout watchdog.** A hung headless run holds resources indefinitely; kill it after a sane limit. Send TERM, wait, then KILL anything still alive, and log which of those actually ended it (see `daily-diary.sh`).
 - **Prefer off-peak hours** (avoid 8am–2pm local) for token-heavy jobs.
 - **A silently failing scheduled job is the worst kind.** Always write to a log file so you can tell it ran, when, and how it ended.
 

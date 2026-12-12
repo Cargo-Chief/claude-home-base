@@ -75,6 +75,6 @@
     }
   },
   "model_prompts": {},
-  "_readme_cadence": "model_prompt_cadence repeats a model's prompt during a thread. The prompt is always in the system prompt at spawn; N here also appends it to every Nth message the human sends, so a standing instruction does not fade out over a long conversation. 0 or absent = spawn only. Set it on the /models page.",
+  "_readme_cadence": "model_prompt_cadence repeats a model's prompt during a thread. The prompt is always in the system prompt at spawn; N here also appends it to every Nth message the human sends, so a standing instruction does not fade out over a long conversation. 0 or absent = spawn only.",
   "model_prompt_cadence": {}
 }
