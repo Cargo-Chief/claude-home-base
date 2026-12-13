@@ -4213,6 +4213,8 @@ def process_message_async(
         message_request = None
         # One provider works a thread at a time; a Claude work turn holds this lock while it runs.
         held_thread_lock = None
+        # Set once a harness-started turn actually runs, so it cannot register a PR wait (no chains).
+        woken_marked = False
         # Set by a hard-limit stop that home-base continues; started once the locks are released.
         continuation = None
         reroute = False
@@ -4232,6 +4234,8 @@ def process_message_async(
                             raise _NoLiveSession("provider_changed")
                         raise _RerouteAfterTurn()
                     turn_deadline = time.monotonic() + MAX_TURN_RUNTIME
+                    if (harness_chained or restart_resume) and not woken_marked:
+                        woken_marked = _mark_woken_turn(thread_ts)
                     _journal_running("codex")
                     audit_session_id, fallback_workspace = _run_openai_fallback(
                         policy=room_policy,
@@ -4423,6 +4427,8 @@ def process_message_async(
                         discard_thread_message_claim(session.workspace.thread_message_claim_file)
                         discard_handoff_claim(bundle_release_file(session.workspace.bundle_claim_file))
 
+                    if (harness_chained or restart_resume) and not woken_marked:
+                        woken_marked = _mark_woken_turn(thread_ts)
                     _journal_running("claude")
                     _send_to_claude(session, text)
 
@@ -4684,6 +4690,8 @@ def process_message_async(
         finally:
             if held_thread_lock is not None:
                 held_thread_lock.release()
+            if woken_marked:
+                _clear_woken_turn(thread_ts)
             if review and session is not None:
                 _close_review_session(session)
             if turn_admitted:
@@ -5213,8 +5221,7 @@ def _start_thread_message(
 def _run_thread_message(event: dict, thread_message: dict, woken: "LiveSession | None") -> None:
     channel, thread = event.get("channel", ""), event.get("thread_ts", "")
     try:
-        with _harness_woken_turn(thread):
-            process_message_async(event, thread_message=thread_message)
+        process_message_async(event, thread_message=thread_message)
     except Exception as exc:
         logger.error(f"Thread message turn failed in {thread}: {type(exc).__name__}")
         audit_logger.warning("THREAD_MESSAGE | CHANNEL:%s | FROM:%s | TO:%s | OUTCOME:error_%s",
@@ -5253,8 +5260,8 @@ def _thread_record_names(thread: str, channel: str, person: str, *, codex: bool)
 def _thread_message_room(channel: str, thread: str, channel_type: str, person: str) -> bool:
     """A room a thread message may reach: a notice room, or this person's own 1:1 DM with the agent.
 
-    Only thread messages use the DM rule; review notices keep `_notice_room`. A configured room is decided
-    by its entry alone, so a review-only entry never passes as a DM.
+    Only thread messages and PR waits (`_pr_wait_room_ok`) use the DM rule; review notices keep
+    `_notice_room`. A configured room is decided by its entry alone, so a review-only entry never passes as a DM.
     """
     if _notice_room(channel, thread):
         return True
@@ -5877,8 +5884,7 @@ def _start_review_notice(entry: dict, event: dict) -> None:
         # The one case a notice may spawn a Claude process: resuming exactly this recorded session as its person.
         review_notice["resume_claude"] = claude_session
     try:
-        with _harness_woken_turn(thread):
-            process_message_async(notice, review_notice={**review_notice, "room_user": room_user})
+        process_message_async(notice, review_notice={**review_notice, "room_user": room_user})
     finally:
         # Also covers process_message_async's early returns, so a refused notice never pins the session.
         if session is not None:
@@ -5923,23 +5929,22 @@ _review_requests = ReviewRequestHandler(
 _pr_waits = PrWaitStore(STATE_DIR / "pr-waits.json")
 
 
-@contextlib.contextmanager
-def _harness_woken_turn(thread: str):
-    """Mark the thread's turn as one home-base started, so it cannot register a PR wait (no chains)."""
-    marked = False
+def _mark_woken_turn(thread: str) -> bool:
+    """A harness-started turn (notice, thread message, PR wake, peer, handoff, restart) is running in this
+    thread, so it cannot register a PR wait (no chains). Set only once the turn holds the thread."""
     try:
         _pr_waits.mark_chained(thread)
-        marked = True
+        return True
     except Exception as exc:
         logger.warning(f"Could not mark a woken turn in {thread}: {type(exc).__name__}")
+        return False
+
+
+def _clear_woken_turn(thread: str) -> None:
     try:
-        yield
-    finally:
-        if marked:
-            try:
-                _pr_waits.clear_chained(thread)
-            except Exception as exc:
-                logger.warning(f"Could not clear a woken turn mark in {thread}: {type(exc).__name__}")
+        _pr_waits.clear_chained(thread)
+    except Exception as exc:
+        logger.warning(f"Could not clear a woken turn mark in {thread}: {type(exc).__name__}")
 
 
 def _pr_wait_env(permissions: dict) -> dict:
@@ -6005,6 +6010,9 @@ def _start_pr_wake(channel: str, thread: str, person: str, items: list[dict]) ->
     except SafetyError:
         allowed = False
     work_room = _pr_wait_room_ok(channel, thread, person)
+    if not work_room:
+        # Slack can fail the DM check transiently; the monitor retries and ends the wait after a few.
+        return "failed_room"
     on_codex, record = _thread_resume_target(thread)
     code = thread_message_target_refusal(
         source_thread="", target_thread=thread, channel=channel, work_room=work_room, record=record,
@@ -6014,11 +6022,10 @@ def _start_pr_wake(channel: str, thread: str, person: str, items: list[dict]) ->
     if not code and session is not None and session.user_id != person:
         code = "other_person"
     if code:
-        if work_room:
-            try:
-                slack_client.chat_postMessage(channel=channel, thread_ts=thread, text=wake_idle_text(items))
-            except Exception as exc:
-                return f"failed_{type(exc).__name__}"
+        try:
+            slack_client.chat_postMessage(channel=channel, thread_ts=thread, text=wake_idle_text(items))
+        except Exception as exc:
+            return f"failed_{type(exc).__name__}"
         return f"idle_{code}"
     if session is not None:
         _pin_waking(session)
@@ -6046,9 +6053,8 @@ def _start_pr_wake(channel: str, thread: str, person: str, items: list[dict]) ->
 def _run_pr_wake(event: dict, pr_wake: dict, woken: "LiveSession | None") -> None:
     channel, thread = event.get("channel", ""), event.get("thread_ts", "")
     try:
-        with _harness_woken_turn(thread):
-            # Rides the thread-message wake path: same target rules, operator authority, no chains.
-            process_message_async(event, thread_message=pr_wake)
+        # Rides the thread-message wake path: same target rules, operator authority, no chains.
+        process_message_async(event, thread_message=pr_wake)
     except Exception as exc:
         logger.error(f"PR wake turn failed in {thread}: {type(exc).__name__}")
         _audit_notice(channel, thread, pr_wake, f"error_{type(exc).__name__}")
@@ -6056,6 +6062,10 @@ def _run_pr_wake(event: dict, pr_wake: dict, woken: "LiveSession | None") -> Non
     finally:
         if woken is not None:
             _unpin_waking(woken)
+        try:
+            _pr_wait_monitor.finish_wake(thread, pr_wake["pr_wake"])
+        except Exception as exc:
+            logger.warning(f"Could not finish a PR wake in {thread}: {type(exc).__name__}")
 
 
 def _pr_event_command(pr: str) -> tuple[list[str], dict, str] | None:
@@ -6761,7 +6771,7 @@ def main():
     )
     pr_wait.add_argument(
         "--list-pr-waits", action="store_true", dest="list_pr_waits",
-        help="List this thread's PR waits (every wait outside a thread)",
+        help="List this thread's PR waits",
     )
     parser.add_argument(
         "--session-id", metavar="SESSION_ID", dest="session_id",
@@ -6803,7 +6813,10 @@ def main():
         print("stopped waiting on the PR" if removed else "this thread was not waiting on that PR")
         return
     if args.list_pr_waits:
-        print(list_waits_text(_pr_waits, os.environ, time.time()))
+        try:
+            print(list_waits_text(_pr_waits, os.environ, time.time(), _load_model_config()))
+        except PrWaitError as exc:
+            raise SystemExit(f"PR wait list refused: {exc}") from exc
         return
     if args.request_review is not None:
         try:
@@ -7039,8 +7052,10 @@ def main():
     try:
         # No turn survives a restart, so every woken-turn mark is left from the last run.
         _pr_waits.clear_all_chained()
+        # A woken turn the restart cut short wakes its thread again.
+        _pr_waits.requeue_inflight()
     except Exception as exc:
-        logger.warning(f"Could not clear woken-turn marks: {type(exc).__name__}")
+        logger.warning(f"Could not reset PR wait state at startup: {type(exc).__name__}")
     threading.Thread(target=_pr_wait_loop, daemon=True).start()
 
     runtime_ready = False

@@ -140,9 +140,13 @@ preflight. Keep broadly useful transport improvements separable so they can be p
 - A PR wait (`pr_waits.py`, thread-wake plan phase 3) wakes a thread when a PR it registered with
   `--wait-pr` changes. The coupled pieces:
   - the CLI (`register_wait`, `unregister_wait`, `list_waits_text`) and the woken-turn mark
-    (`_harness_woken_turn` around `process_message_async` in `_start_review_notice`,
-    `_run_thread_message` and `_run_pr_wake`; `clear_all_chained` at startup), which is how a woken turn
-    is refused a wait (no chains, cooperative sessions only, like the thread-message claim);
+    (`_mark_woken_turn` at both provider turn starts in `process_message_async` for
+    `harness_chained or restart_resume`, the same set the thread-message `chained` gate uses, cleared in
+    its `finally`; `clear_all_chained` at startup), which is how a woken turn is refused a wait (no
+    chains, cooperative sessions only, like the thread-message claim). A new harness turn kind joins
+    `harness_chained`, which covers it here too;
+  - in-flight wakes (`inflight`, `finish_wake` in `_run_pr_wake`'s `finally`, `requeue_inflight` at
+    startup), so a restart mid-turn wakes again;
   - `PrWaitMonitor` (poll, `compare`, stale notes, `_dispatch` with `WAKE_MIN_INTERVAL` and
     `_thread_busy`) and `PrEventListener` (one subscription and `gh event listen` child per PR, each
     through the wrapper), both driven by `_pr_wait_loop`;

@@ -309,12 +309,14 @@ A work turn can also wait on a PR (thread-wake plan phase 3): `bot.py --wait-pr 
 the turn's thread, room and person (`CLAUDE_CHANNEL_ID`, `CLAUDE_THREAD_TS`, `CARGO_CHIEF_CURRENT_USER`)
 against one open `https://github.com/Cargo-Chief/<repo>/pull/<n>` (`pr_waits.py`,
 `pr-waits.json` in the state directory, file-locked; an unreadable record raises rather than being
-reset). `--unwait-pr <URL>` removes it and `--list-pr-waits` lists the thread's waits (every wait
-when run outside a thread). A thread holds at most five; registering the same PR again restarts its
+reset). `--unwait-pr <URL>` removes it and `--list-pr-waits` lists the thread's waits, under the same
+origin rules as registering. A thread holds at most five; registering the same PR again restarts its
 quiet clock. Registration is refused from a review turn or review-only room, outside a thread, for a
 PR that is not open or cannot be read, and from a turn home-base started (a PR wake, a review
-hand-back or a thread message: `_harness_woken_turn` marks those turns while they run, cleared at
-startup), so wakes never chain. Each call writes a `PR_WAIT` audit line.
+hand-back, a thread message, a peer's turn, a handoff or a restart resume: `process_message_async`
+marks those turns with `_mark_woken_turn` once they hold the thread, not while they queue, and clears
+the mark when they end; startup clears any left over), so wakes never chain. The record is re-validated
+on every read, and a malformed wait is dropped. Each call writes a `PR_WAIT` audit line.
 
 The server polls each waited PR every five minutes through the GitHub wrapper with a read-only token
 (`gh pr view`; the check status is a second, best-effort read that also asks for `checks` and
@@ -322,7 +324,8 @@ The server polls each waited PR every five minutes through the GitHub wrapper wi
 review ids and whether every check finished, never review or PR text, and leaves out the agent's own
 reviews (its thread replies are reviews too). The first read is a baseline. A change wakes the
 thread once: a new review, merged, closed, reopened, ready for review or converted to draft, a merge
-conflict, or every check finished. A push restarts the quiet clock without a wake.
+conflict, or every check finished (from pending or not yet reported). A push restarts the quiet clock
+without a wake.
 
 When GitHub event subscriptions are available (`pr_wait.events` in `model-config.json`, on unless
 set to `false`), one daemon thread keeps a subscription (`gh event subscription create`, re-created
@@ -330,7 +333,8 @@ an hour before its 24-hour expiry) and a `gh event listen --follow --jq .type` c
 each through the wrapper, so every reconnect (at most 50 minutes apart) mints a fresh token. An event
 only brings that PR's poll forward; only its type is read. A refused subscription or listen is logged
 once and backed off (5 minutes doubling to 6 hours), and polling carries on. A wait that ends has its
-listener stopped and its subscription deleted.
+listener's process group stopped (the wrapper does not forward signals to `gh`) and its subscription
+deleted with the command saved when it was created.
 
 A thread is woken at most once per ten minutes, never while its turn, a background subagent or a
 queued hand-back is running; changes in between coalesce into the next wake. `_start_pr_wake` uses the
@@ -341,12 +345,16 @@ wake path (`thread_message={"pr_wake": ...}` in `process_message_async`): the li
 recorded Codex or Claude session, else the idle note. The envelope's `pr_wake` names only the PR and
 the kinds; the turn is an operator, never an approver, cannot hand off, message another thread or
 register a wait, is not journaled, and is told to read the PR itself with `pr_status.py`. A failed
-post keeps the change for a later try. A wait ends once a merge or close has been delivered.
+post keeps the change for a later try, and so does a failed room check, up to three in a row before
+the wait ends (`ended_room`). A woken turn's kinds stay in flight until it ends, so a restart in
+between wakes the thread again. A wait ends once the turn carrying a merge or close has ended.
 
 A PR with no change for 24 hours gets `PR <url> has been waiting 24h with no review or change — needs
-a person` in its thread, with no agent turn. It repeats at most once per further 24 hours, three
-times, and on the fourth quiet day the wait ends with a final note. Any change resets the count. A
-thread that is no longer a work room ends its wait silently.
+a person` in its thread, with no agent turn. It repeats at most once per further 24 hours (48h, then
+72h), three times, and on the fourth quiet day the wait ends with a final note. Any change resets the
+count. Notes pause while polls are failing, since an outage is not a quiet PR. A note is claimed under
+the record's lock before it is posted and released if the post fails, so it is never posted twice. A
+thread whose room check fails three times in a row ends its wait silently.
 
 Audit lines: `THREAD_WAKE | CHANNEL | THREAD | PR | SOURCE:poll|pr_event|turn | KIND:<kinds> |
 OUTCOME:` `woken_live`, `woken_resumed`, `woken_codex`, `idle_<reason>`, `failed_<error>`, or, for

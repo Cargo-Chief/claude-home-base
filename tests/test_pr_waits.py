@@ -31,6 +31,7 @@ from pr_waits import (
     PrWaitError,
     PrWaitMonitor,
     PrWaitStore,
+    PrWaitStoreError,
     compare,
     events_enabled,
     list_waits_text,
@@ -161,12 +162,46 @@ class RegistrationTest(StoreCase):
 
     def test_unwait_and_list(self):
         self.register()
-        self.assertIn(PR, list_waits_text(self.store, ENV, self.clock.now))
-        self.assertIn("C1/7.1", list_waits_text(self.store, {}, self.clock.now))
+        self.assertIn(PR, list_waits_text(self.store, ENV, self.clock.now, CONFIG))
         self.assertTrue(unregister_wait(PR, env=ENV, config=CONFIG, store=self.store, audit=self.audits.append))
         self.assertIn("OUTCOME:removed", self.audits[-1])
         self.assertFalse(unregister_wait(PR, env=ENV, config=CONFIG, store=self.store, audit=self.audits.append))
-        self.assertEqual("This thread waits on no PRs.", list_waits_text(self.store, ENV, self.clock.now))
+        self.assertEqual("This thread waits on no PRs.", list_waits_text(self.store, ENV, self.clock.now, CONFIG))
+
+    def test_the_list_never_shows_other_threads_and_is_refused_where_a_wait_would_be(self):
+        self.register()
+        self.register(PR2, env={**ENV, "CLAUDE_THREAD_TS": "8.1"})
+        self.assertNotIn(PR2, list_waits_text(self.store, ENV, self.clock.now, CONFIG))
+        for env in ({}, {**ENV, cargo_chief_safety.REVIEW_ONLY_ENV: "1"}, {**ENV, "CLAUDE_CHANNEL_ID": "CREVIEW"}):
+            with self.subTest(env=env):
+                with self.assertRaises(PrWaitError):
+                    list_waits_text(self.store, env, self.clock.now, CONFIG)
+
+    def test_a_repeat_takes_the_fresh_read_as_its_baseline(self):
+        self.register()
+        fresh = snap(head="h9", reviews=[("R1", "APPROVED", "lisa[bot]")])
+        self.clock.now += 100
+        self.assertEqual("refreshed", self.register(seen=fresh))
+        (entry,) = self.store.waits().values()
+        self.assertEqual((["R1"], "h9"), (entry["seen"]["reviews"], entry["seen"]["head"]))
+        self.assertEqual(self.clock.now + POLL_INTERVAL, entry["next_poll_at"])
+
+    def test_a_malformed_wait_is_dropped_on_read_and_a_corrupt_section_is_refused(self):
+        self.register()
+        data = json.loads(self.store.path.read_text(encoding="utf-8"))
+        good = data["waits"][f"7.1 {PR}"]
+        bad_pr = "<!channel> https://github.com/Cargo-Chief/c4/pull/9"
+        data["waits"]["7.1 " + bad_pr] = {**good, "pr": bad_pr}
+        data["waits"]["7.1 x"] = {**good, "pending": ["merge now"]}
+        data["waits"]["7.1 y"] = {**good, "thread": "7.1 --jq"}
+        data["waits"]["7.1 z"] = {**good, "stale_notes": "3"}
+        self.store.path.write_text(json.dumps(data), encoding="utf-8")
+        with self.assertLogs(pr_waits.logger, level="WARNING"):
+            self.assertEqual([f"7.1 {PR}"], list(self.store.waits()))
+        data["threads"] = []
+        self.store.path.write_text(json.dumps(data), encoding="utf-8")
+        with self.assertRaises(PrWaitStoreError):
+            self.store.waits()
 
     def test_an_unreadable_record_is_refused_not_reset(self):
         self.store.path.write_text("{not json", encoding="utf-8")
@@ -214,6 +249,12 @@ class SnapshotTest(unittest.TestCase):
         done = [{"__typename": "CheckRun", "status": "COMPLETED"}]
         _, _, kept = compare(snap(checks=done), snap(checks=None))
         self.assertEqual("done", kept["checks"])
+
+    def test_checks_that_finish_between_polls_wake_even_if_never_seen_pending(self):
+        done = [{"__typename": "CheckRun", "status": "COMPLETED"}]
+        self.assertEqual(["checks"], compare(snap(checks=[]), snap(checks=done))[0])
+        self.assertEqual(["checks"], compare(snap(), snap(checks=done))[0])
+        self.assertEqual([], compare(snap(checks=done), snap(checks=done))[0])
 
     def test_a_push_resets_the_clock_without_waking_and_checks_done_on_a_new_head_wake(self):
         kinds, changed, _ = compare(snap(head="h1"), snap(head="h2"))
@@ -336,13 +377,32 @@ class MonitorTest(StoreCase):
         self.outcome = "woken_live"
         self.advance(1)
         self.assertEqual(3, len(self.wakes))
-        self.assertEqual([], self.store.waits()[f"7.1 {PR}"]["pending"])
+        entry = self.store.waits()[f"7.1 {PR}"]
+        self.assertEqual(([], ["draft"]), (entry["pending"], entry["inflight"]))
+        self.monitor.finish_wake("7.1", self.wakes[-1][3])
+        self.assertEqual([], self.store.waits()[f"7.1 {PR}"]["inflight"])
 
-    def test_the_wait_ends_after_the_merge_wakes_and_its_subscription_goes(self):
+    def test_a_restart_during_the_woken_turn_wakes_the_thread_again(self):
+        self.add()
+        self.current[PR] = snap(reviews=[("R1", "APPROVED", "lisa[bot]")])
+        self.advance(POLL_INTERVAL)
+        self.assertEqual(1, len(self.wakes))
+        self.store.requeue_inflight()  # startup, with the woken turn never finished
+        self.advance(WAKE_MIN_INTERVAL)
+        self.assertEqual(2, len(self.wakes))
+        self.assertEqual([{"pr": PR, "kinds": ["review"]}], self.wakes[-1][3])
+
+    def test_the_wait_ends_once_the_merge_turn_ends_and_its_subscription_goes(self):
         self.add()
         self.current[PR] = snap(state="MERGED")
         self.advance(POLL_INTERVAL)
         self.assertEqual(["merged"], self.wakes[0][3][0]["kinds"])
+        self.assertEqual(set(), self.monitor.active_prs(), "no more listening once the merge is in flight")
+        self.lookups.clear()
+        self.advance(POLL_INTERVAL)
+        self.assertEqual([], self.lookups, "no more polls either")
+        self.assertEqual([], self.ended)
+        self.monitor.finish_wake("7.1", self.wakes[0][3])
         self.assertEqual({}, self.store.waits())
         self.assertEqual([PR], self.ended)
 
@@ -377,6 +437,7 @@ class MonitorTest(StoreCase):
             self.advance(STALE_AFTER)
             self.assertEqual(count, len(self.posts))
             self.assertIn(f"OUTCOME:noted_{count}", self.audits[-1])
+            self.assertIn(f"waiting {24 * count}h", self.posts[-1][1])
         self.advance(STALE_AFTER)
         self.assertEqual(4, len(self.posts))
         self.assertIn("stopped waiting", self.posts[-1][1])
@@ -384,12 +445,61 @@ class MonitorTest(StoreCase):
         self.assertEqual({}, self.store.waits())
         self.assertEqual([PR], self.ended)
 
-    def test_a_thread_no_longer_a_work_room_ends_its_wait_without_a_post(self):
+    def test_a_thread_no_longer_a_work_room_ends_its_wait_after_three_failed_checks_without_a_post(self):
         self.add()
         self.room = False
         self.advance(STALE_AFTER)
+        self.advance(1)
+        self.assertEqual(1, self.store.waits()[f"7.1 {PR}"]["room_failures"], "retried a poll interval later")
+        self.advance(POLL_INTERVAL)
+        self.advance(POLL_INTERVAL)
         self.assertEqual(([], {}), (self.posts, self.store.waits()))
         self.assertIn("OUTCOME:ended_room", self.audits[-1])
+        self.assertEqual([PR], self.ended)
+
+    def test_a_transient_room_failure_neither_ends_the_wait_nor_consumes_a_wake(self):
+        self.add()
+        self.room = False
+        self.advance(STALE_AFTER)
+        self.room = True
+        self.advance(POLL_INTERVAL)
+        self.assertEqual(1, len(self.posts))
+        self.assertEqual(0, self.store.waits()[f"7.1 {PR}"]["room_failures"])
+        self.outcome = "failed_room"
+        self.current[PR] = snap(draft=True)
+        self.advance(POLL_INTERVAL)
+        self.assertEqual(["draft"], self.store.waits()[f"7.1 {PR}"]["pending"])
+        self.outcome = "woken_live"
+        self.advance(WAKE_MIN_INTERVAL)
+        self.assertEqual(["draft"], self.store.waits()[f"7.1 {PR}"]["inflight"])
+
+    def test_a_failed_stale_post_is_released_and_posted_once_later(self):
+        self.add()
+        ok = []
+        self.monitor.post = lambda channel, thread, text: bool(ok) and (self.posts.append(text) or True)
+        self.advance(STALE_AFTER)
+        self.assertEqual(0, self.store.waits()[f"7.1 {PR}"]["stale_notes"])
+        self.advance(1)
+        self.assertEqual([], self.posts, "no retry before the backoff")
+        ok.append(True)
+        self.advance(POLL_INTERVAL)
+        self.advance(POLL_INTERVAL)
+        self.assertEqual(1, len(self.posts))
+        self.assertEqual(1, self.store.waits()[f"7.1 {PR}"]["stale_notes"])
+
+    def test_failed_polls_pause_stale_notes(self):
+        self.add()
+
+        def broken(entry):
+            raise ValueError("outage")
+
+        self.monitor.lookup = broken
+        for _ in range(int(STALE_AFTER * 2 // POLL_INTERVAL)):
+            self.advance(POLL_INTERVAL)
+        self.assertEqual([], self.posts, "an outage is not a quiet PR")
+        self.monitor.lookup = lambda entry: snap()
+        self.advance(POLL_INTERVAL)
+        self.assertEqual(1, len(self.posts))
 
     def test_a_poll_failure_is_retried_later_and_wakes_nothing(self):
         self.add()
@@ -417,6 +527,9 @@ class FakeProc:
 
     def wait(self, timeout=None):
         return self.code
+
+    def kill(self):
+        self.terminated = True
 
 
 class ListenerTest(unittest.TestCase):
@@ -492,6 +605,24 @@ class ListenerTest(unittest.TestCase):
         self.listener.stop(PR)
         self.assertEqual("delete", self.runs[-1][0][6])
 
+    def test_an_ended_wait_still_deletes_its_subscription_when_the_wait_is_gone(self):
+        self.listener.reconcile({PR}, enabled=True)
+        self.listener.command = lambda pr: None  # the monitor removed the wait before calling stop
+        self.listener.stop(PR)
+        self.assertEqual(["gh", "event", "subscription", "delete", "sub_1"], self.runs[-1][0][3:])
+        self.assertEqual(["py", "wrap.py", "--"], self.runs[-1][0][:3])
+
+    def test_the_listener_runs_in_its_own_group_and_a_stop_signals_the_group(self):
+        self.next_proc = lambda: mock.MagicMock(pid=4242, stdout=iter(()), **{"poll.return_value": None})
+        captured = {}
+        popen = self.listener.popen
+        self.listener.popen = lambda argv, **kwargs: captured.update(kwargs) or popen(argv, **kwargs)
+        self.listener.reconcile({PR}, enabled=True)
+        self.assertTrue(captured["start_new_session"])
+        with mock.patch.object(pr_waits.os, "killpg") as killpg:
+            self.listener.stop(PR)
+        killpg.assert_called_once_with(4242, pr_waits.signal.SIGTERM)
+
     def test_an_unsafe_subscription_id_is_refused(self):
         self.sub_result = subprocess.CompletedProcess([], 0, json.dumps({"id": "--jq=.token"}), "")
         with self.assertLogs(pr_waits.logger, level="WARNING"):
@@ -499,8 +630,8 @@ class ListenerTest(unittest.TestCase):
         self.assertEqual([], self.procs)
 
 
-EXTRA = ("_start_pr_wake", "_run_pr_wake", "_harness_woken_turn", "_pr_wait_room_ok", "_pr_wait_channel_type",
-         "_pr_wait_post", "_journaled")
+EXTRA = ("_start_pr_wake", "_run_pr_wake", "_mark_woken_turn", "_clear_woken_turn", "_pr_wait_room_ok",
+         "_pr_wait_channel_type", "_pr_wait_post", "_journaled")
 ITEMS = [{"pr": PR, "kinds": ["review"]}]
 
 
@@ -549,9 +680,11 @@ class StartPrWakeTest(unittest.TestCase):
         )
         self.ns["_get_session_record"] = lambda thread: self.claude_record
         self.ns["_get_openai_session_record"] = lambda thread: self.codex_record
+        self.monitor = mock.MagicMock()
+        self.ns["_pr_wait_monitor"] = self.monitor
 
         def turn(event, **kwargs):
-            self.turns.append((event, kwargs, self.store.is_chained(event["thread_ts"]),
+            self.turns.append((event, kwargs, self.monitor.finish_wake.called,
                                self.live.waking if self.live is not None else None))
 
         self.ns["process_message_async"] = turn
@@ -572,7 +705,7 @@ class StartPrWakeTest(unittest.TestCase):
     def posts(self):
         return [call.kwargs["text"] for call in self.slack.chat_postMessage.call_args_list]
 
-    def test_a_quiet_thread_gets_the_note_and_a_resumed_turn_as_the_person_marked_as_woken(self):
+    def test_a_quiet_thread_gets_the_note_and_a_resumed_turn_as_the_person(self):
         self.assertEqual("woken_resumed", self.wake())
         self.assertEqual([f"PR {PR}: new review — picking it up"], self.posts())
         event, kwargs, chained, _ = self.turns[0]
@@ -581,8 +714,8 @@ class StartPrWakeTest(unittest.TestCase):
         self.assertIn("pr_status.py", event["text"])
         self.assertEqual({"pr_wake": ITEMS, "room_user": "UKIRK", "resume_claude": "claude-2"},
                          kwargs["thread_message"])
-        self.assertTrue(chained, "the woken turn cannot register a wait")
-        self.assertFalse(self.store.is_chained("7.1"), "the mark is cleared after the turn")
+        self.assertFalse(chained, "still in flight while the turn runs")
+        self.monitor.finish_wake.assert_called_once_with("7.1", ITEMS)
 
     def test_a_live_session_is_pinned_until_its_turn_runs(self):
         self.live = mock.MagicMock(user_id="UKIRK", waking=False)
@@ -617,9 +750,9 @@ class StartPrWakeTest(unittest.TestCase):
                                                              "CARGO_CHIEF_APPROVERS": "UOTHER"}))
         self.assertEqual([], self.turns)
 
-    def test_a_room_that_is_no_longer_a_work_room_gets_nothing(self):
+    def test_a_room_that_fails_its_check_gets_nothing_and_is_retried(self):
         self.room = False
-        self.assertEqual("idle_room", self.wake())
+        self.assertEqual("failed_room", self.wake())
         self.assertEqual([], self.posts())
 
     def test_a_busy_thread_or_failed_post_keeps_the_change(self):
@@ -658,13 +791,24 @@ class PrWakeTurnTest(unittest.TestCase):
         self.slack = mock.MagicMock()
         self.slack.chat_postMessage.side_effect = lambda **kwargs: self.posts.append(kwargs["text"])
 
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.store = PrWaitStore(Path(self.temp.name) / "pr-waits.json")
+        self.chained_at = {}
+
         def create(thread_ts, channel, **kwargs):
             self.created.append(kwargs)
+            self.chained_at["queued"] = self.store.is_chained(thread_ts)
             return self.session
+
+        def send(session, text):
+            self.chained_at["running"] = self.store.is_chained("7.1")
+            self.sent.append(text)
 
         self.ns = load(
             resolve_room_policy=lambda config, channel, user: self.room.policy,
-            _send_to_claude=lambda session, text: self.sent.append(text),
+            _send_to_claude=send,
+            _pr_waits=self.store,
             wait_for_turn_completion=lambda *args, **kwargs: True,
             _take_handoff=lambda *args, **kwargs: self.handoffs.append(kwargs),
             _take_thread_message=lambda *args, **kwargs: self.messages.append(kwargs),
@@ -697,6 +841,12 @@ class PrWakeTurnTest(unittest.TestCase):
         self.ns["_reply_routes"].claim.assert_not_called()
         self.assertTrue(self.handoffs[0]["from_handoff"], "a woken turn cannot hand off")
         self.assertTrue(self.messages[0]["chained"], "a woken turn cannot send a thread message")
+
+    def test_the_woken_turn_is_marked_only_while_it_runs(self):
+        self.deliver()
+        self.assertEqual({"queued": False, "running": True}, self.chained_at,
+                         "a person's own turn is never refused while this one queues")
+        self.assertFalse(self.store.is_chained("7.1"), "cleared when the turn ends")
 
     def test_without_a_session_it_leaves_the_pr_idle_note_and_audits_it(self):
         with self.assertLogs(AUDIT, level="INFO") as logs:
@@ -734,9 +884,12 @@ class EnvelopeAndPromptTest(unittest.TestCase):
             with self.subTest(needle=needle):
                 self.assertIn(needle, text)
 
-    def test_every_harness_wake_marks_its_turn(self):
+    def test_every_harness_turn_kind_is_marked_at_both_provider_turn_starts(self):
         source = Path(review_turn.BOT).read_text(encoding="utf-8")
-        self.assertEqual(3, source.count("with _harness_woken_turn("), "review notice, thread message, PR wake")
+        self.assertIn("harness_chained = bool(handoff_from or review_notice or peer_turn or thread_message)", source)
+        self.assertEqual(2, source.count("if (harness_chained or restart_resume) and not woken_marked:\n"
+                                         "                        woken_marked = _mark_woken_turn(thread_ts)"))
+        self.assertEqual(1, source.count("if woken_marked:\n                _clear_woken_turn(thread_ts)"))
 
 
 if __name__ == "__main__":
