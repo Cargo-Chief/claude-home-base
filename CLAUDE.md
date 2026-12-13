@@ -139,14 +139,20 @@ preflight. Keep broadly useful transport improvements separable so they can be p
   checks are the bound. Change them together. See README
 - A PR wait (`pr_waits.py`, thread-wake plan phase 3) wakes a thread when a PR it registered with
   `--wait-pr` changes. The coupled pieces:
-  - the CLI (`register_wait`, `unregister_wait`, `list_waits_text`) and the woken-turn mark
-    (`_mark_woken_turn` at both provider turn starts in `process_message_async` for
-    `harness_chained or restart_resume`, the same set the thread-message `chained` gate uses, cleared in
-    its `finally`; `clear_all_chained` at startup), which is how a woken turn is refused a wait (no
-    chains, cooperative sessions only, like the thread-message claim). A new harness turn kind joins
-    `harness_chained`, which covers it here too;
-  - in-flight wakes (`inflight`, `finish_wake` in `_run_pr_wake`'s `finally`, `requeue_inflight` at
-    startup), so a restart mid-turn wakes again;
+  - the claim (`pr-wait.json`, `ThreadWorkspace.pr_wait_claim_file`, `CARGO_CHIEF_PR_WAIT_FILE`, written
+    by `append_claim_request` for `--wait-pr`/`--unwait-pr`), discarded at both turn starts, by `stop`
+    and by the Codex runner beside every thread-message discard, and taken by `_take_pr_wait` beside
+    both `_take_thread_message` calls with the same conditions (`source_refusal`, `chained` from
+    `harness_chained or restart_resume`: a new harness turn kind is covered once it joins
+    `harness_chained`). `_apply_pr_wait_requests` (from `start_claims`) registers for the turn's own
+    channel, thread and person; nothing reads the environment for that. Cooperative sessions only, like
+    the thread-message claim;
+  - in-flight wakes (`_dispatch` moves kinds to `inflight` before calling wake, `finish_wake` in
+    `_run_pr_wake`'s `finally`, `recover` at startup, which also releases an unposted stale note);
+  - the room retry: `_start_pr_wake` returns `failed_room`, which `_dispatch` matches by name into
+    `_room_failed` (`ROOM_RETRIES`, `ended_room`); rename them together;
+  - shutdown: `exit_on_signal` calls `PrEventListener.stop_all`, since listeners run in their own
+    process groups;
   - `PrWaitMonitor` (poll, `compare`, stale notes, `_dispatch` with `WAKE_MIN_INTERVAL` and
     `_thread_busy`) and `PrEventListener` (one subscription and `gh event listen` child per PR, each
     through the wrapper), both driven by `_pr_wait_loop`;

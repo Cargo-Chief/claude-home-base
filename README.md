@@ -305,18 +305,22 @@ Two limits are deliberate:
 - A turn whose process exits after it has already replied still has its claim taken and acted on,
   as with handoffs. A turn that dies without replying, times out or is stopped sends nothing.
 
-A work turn can also wait on a PR (thread-wake plan phase 3): `bot.py --wait-pr <PR URL>` registers
-the turn's thread, room and person (`CLAUDE_CHANNEL_ID`, `CLAUDE_THREAD_TS`, `CARGO_CHIEF_CURRENT_USER`)
-against one open `https://github.com/Cargo-Chief/<repo>/pull/<n>` (`pr_waits.py`,
-`pr-waits.json` in the state directory, file-locked; an unreadable record raises rather than being
-reset). `--unwait-pr <URL>` removes it and `--list-pr-waits` lists the thread's waits, under the same
-origin rules as registering. A thread holds at most five; registering the same PR again restarts its
-quiet clock. Registration is refused from a review turn or review-only room, outside a thread, for a
-PR that is not open or cannot be read, and from a turn home-base started (a PR wake, a review
-hand-back, a thread message, a peer's turn, a handoff or a restart resume: `process_message_async`
-marks those turns with `_mark_woken_turn` once they hold the thread, not while they queue, and clears
-the mark when they end; startup clears any left over), so wakes never chain. The record is re-validated
-on every read, and a malformed wait is dropped. Each call writes a `PR_WAIT` audit line.
+A work turn can also wait on a PR (thread-wake plan phase 3). `bot.py --wait-pr <PR URL>` and
+`--unwait-pr <PR URL>` only add a request for one open `https://github.com/Cargo-Chief/<repo>/pull/<n>`
+to the turn's claim (`pr-wait.json` in the thread workspace, `CARGO_CHIEF_PR_WAIT_FILE`, which review
+turns never get). Like a thread message, the harness takes the claim at turn end (`_take_pr_wait` at
+both turn-end sites) from the workspace it owns, so the channel, thread and person are that turn's,
+never the environment's. It refuses the claim from a review turn, a stopped or forwarded turn, a turn
+more than one person wrote into, and any turn home-base started (a PR wake, a review hand-back, a
+thread message, a peer's turn, a handoff or a restart resume: `harness_chained or restart_resume`), so
+wakes never chain. `_apply_pr_wait_requests` then checks the thread is a work thread for that person,
+reads the PR (refused unless open), registers the wait (`pr_waits.py`, `pr-waits.json` in the state
+directory, file-locked; an unreadable record raises rather than being reset, and a malformed wait is
+dropped on read) and posts the outcome in the thread. A thread holds at most five; registering the same
+PR again restarts its quiet clock and takes the fresh read as its baseline. `--list-pr-waits` lists the
+thread's waits read-only. Each outcome writes a `PR_WAIT` audit line. As with every claim, this holds
+against cooperative sessions only: sessions share one Unix user, so one could write another thread's
+claim file.
 
 The server polls each waited PR every five minutes through the GitHub wrapper with a read-only token
 (`gh pr view`; the check status is a second, best-effort read that also asks for `checks` and
@@ -340,24 +344,31 @@ A thread is woken at most once per ten minutes, never while its turn, a backgrou
 queued hand-back is running; changes in between coalesce into the next wake. `_start_pr_wake` uses the
 thread-message target rules: a work room or the person's own DM (`_thread_message_room`), a session
 record naming that channel and person, the person still allowed, and no other person's live
-process. It posts `PR <url>: <kinds> — picking it up` and starts a turn through the thread-message
+process. Waits in one thread registered by different people wake separately, each as its own person. It posts `PR <url>: <kinds> — picking it up` and starts a turn through the thread-message
 wake path (`thread_message={"pr_wake": ...}` in `process_message_async`): the live session, else the
 recorded Codex or Claude session, else the idle note. The envelope's `pr_wake` names only the PR and
 the kinds; the turn is an operator, never an approver, cannot hand off, message another thread or
 register a wait, is not journaled, and is told to read the PR itself with `pr_status.py`. A failed
-post keeps the change for a later try, and so does a failed room check, up to three in a row before
-the wait ends (`ended_room`). A woken turn's kinds stay in flight until it ends, so a restart in
-between wakes the thread again. A wait ends once the turn carrying a merge or close has ended.
+post keeps the change for a later try, and so does a failed room check (`failed_room`, which
+`_dispatch` matches by name), up to `ROOM_RETRIES` (six, ten minutes apart) before the wait ends
+(`ended_room`). The kinds move in flight before the turn starts and leave it when the turn ends
+(`finish_wake`), so a restart in between wakes the thread again (`recover` at startup). A wait ends
+once the turn carrying a merge or close has ended.
 
 A PR with no change for 24 hours gets `PR <url> has been waiting 24h with no review or change — needs
 a person` in its thread, with no agent turn. It repeats at most once per further 24 hours (48h, then
 72h), three times, and on the fourth quiet day the wait ends with a final note. Any change resets the
-count. Notes pause while polls are failing, since an outage is not a quiet PR. A note is claimed under
-the record's lock before it is posted and released if the post fails, so it is never posted twice. A
-thread whose room check fails three times in a row ends its wait silently.
+count. Notes pause while polls are failing, since an outage is not a quiet PR, but only for 24 hours:
+a PR that can never be read again still reaches a person and ends. A note is claimed under the
+record's lock before it is posted, released if the post fails, and released at startup if the process
+died before posting it; a wait re-registered while its final note posts is kept. A thread whose room
+check keeps failing ends its wait silently. Listeners run in their own process groups, so shutdown
+stops them all and deletes their subscriptions, and a listener that exits at once has its
+subscription deleted too.
 
 Audit lines: `THREAD_WAKE | CHANNEL | THREAD | PR | SOURCE:poll|pr_event|turn | KIND:<kinds> |
-OUTCOME:` `woken_live`, `woken_resumed`, `woken_codex`, `idle_<reason>`, `failed_<error>`, or, for
+OUTCOME:` `woken_live`, `woken_resumed`, `woken_codex`, `idle_<reason>`, `failed_room`,
+`failed_<error>`, `ended_room`, or, for
 `KIND:stale`, `noted_<n>`, `ended` and `ended_room`. Turn-time idle exits (`SOURCE:turn`) use the
 thread-message outcomes above.
 

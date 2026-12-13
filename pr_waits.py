@@ -1,7 +1,9 @@
 """PR waits (ADR-0014, thread-wake plan phase 3): wake a thread when a PR it registered changes.
 
-A work turn registers a wait with ``bot.py --wait-pr <PR URL>``; the thread, room and person come from
-the turn's environment. The bot server polls every waited PR and, when GitHub event subscriptions are
+A work turn asks for a wait with ``bot.py --wait-pr <PR URL>``, which only writes a claim in the turn's
+thread workspace. The harness takes the claim when the turn ends and registers the wait for that turn's
+own channel, thread and person, refusing a review turn and any turn home-base started (no chains), the
+same way it takes a thread-message claim. The bot server polls every waited PR and, when GitHub event subscriptions are
 available, listens for events that only bring a poll forward. A poll decides what changed. A change
 wakes the thread at most once per ``WAKE_MIN_INTERVAL``, never while its turn runs, with fixed text
 naming the PR and the kinds of change only: nothing GitHub sends reaches a prompt. A PR that sees no
@@ -26,8 +28,9 @@ from datetime import datetime
 from pathlib import Path
 from typing import Callable, Iterable, Mapping
 
-from cargo_chief_safety import review_route_refusal
+from cargo_chief_safety import SafetyError, review_route_refusal
 from review_requests import _write_json_atomically, normalize_login, pr_urls
+from thread_handoff import consume_claim, read_claim_json
 
 logger = logging.getLogger(__name__)
 
@@ -37,8 +40,9 @@ WAKE_MIN_INTERVAL = 600  # one wake per thread per this many seconds; kinds in b
 STALE_AFTER = 24 * 3600  # no change for this long posts a note for the person
 MAX_STALE_NOTES = 3  # stale notes before the wait ends with a final note
 MAX_WAITS_PER_THREAD = 5
-ROOM_RETRIES = 3  # failed room checks in a row before a wait ends; Slack can fail one transiently
-CHAINED_MAX_AGE = 2 * 24 * 3600  # a woken-turn marker older than this is left from a crash
+ROOM_RETRIES = 6  # failed room checks, WAKE_MIN_INTERVAL apart, before a wait ends (about an hour)
+MAX_CLAIM_REQUESTS = 2 * MAX_WAITS_PER_THREAD
+MAX_CLAIM_BYTES = 8192
 LOOKUP_TIMEOUT = 60
 
 # Kinds that wake a thread, in the order a note names them.
@@ -104,9 +108,18 @@ def wait_key(thread: str, pr: str) -> str:
     return f"{thread} {pr}"
 
 
+def ordered_kinds(*groups: Iterable[str]) -> list[str]:
+    """The union of kind lists in WAKE_KINDS order; pending and in-flight lists are always kept this way."""
+    merged = set().union(*(set(group) for group in groups))
+    return [kind for kind in WAKE_KINDS if kind in merged]
+
+
 def kinds_text(kinds: Iterable[str]) -> str:
-    ordered = [kind for kind in WAKE_KINDS if kind in set(kinds)]
-    return ", ".join(KIND_TEXT[kind] for kind in ordered)
+    return ", ".join(KIND_TEXT[kind] for kind in ordered_kinds(kinds))
+
+
+def _is_number(value: object) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
 
 
 def _valid_entry(key: str, entry: object) -> bool:
@@ -124,17 +137,16 @@ def _valid_entry(key: str, entry: object) -> bool:
         return False
     for field in ("pending", "inflight"):
         kinds = entry.get(field, [])
-        if not isinstance(kinds, list) or not set(kinds) <= set(WAKE_KINDS):
+        if not isinstance(kinds, list) or not all(isinstance(kind, str) and kind in WAKE_KINDS for kind in kinds):
             return False
-    numbers = ("at", "last_change_at", "next_poll_at", "stale_notes", "stale_retry_at", "room_failures")
-    return all(isinstance(entry.get(field, 0), (int, float)) and not isinstance(entry.get(field, 0), bool)
-               for field in numbers)
+    numbers = ("at", "last_change_at", "next_poll_at", "stale_notes", "stale_retry_at", "room_failures",
+               "poll_failed_at", "stale_posting")
+    return all(_is_number(entry.get(field, 0)) for field in numbers)
 
 
 class PrWaitStore:
-    """Waits keyed by thread and PR, the last wake per thread, and threads whose running turn home-base
-    woke. The CLI writes and the server reads, so every access is file-locked; an unreadable record
-    raises rather than being reset."""
+    """Waits keyed by thread and PR, and the last wake per thread. Only the bot server writes it, but
+    every access is file-locked; an unreadable record raises rather than being reset."""
 
     def __init__(self, path: Path, *, clock: Callable[[], float] = time.time):
         self.path = path
@@ -150,7 +162,7 @@ class PrWaitStore:
         if not isinstance(value, dict):
             raise PrWaitStoreError("PR wait record is corrupt")
         data = {}
-        for section in ("waits", "threads", "chained"):
+        for section in ("waits", "threads"):
             part = value.get(section, {})
             if not isinstance(part, dict):
                 raise PrWaitStoreError("PR wait record is corrupt")
@@ -239,52 +251,20 @@ class PrWaitStore:
             return None, True
         self._locked(write)
 
-    def mark_chained(self, thread: str) -> None:
-        """This thread's running turn was started by home-base; it cannot register a wait."""
-        def write(data: dict) -> tuple[None, bool]:
-            mark = data["chained"].get(thread)
-            count = mark.get("count", 0) if isinstance(mark, dict) and isinstance(mark.get("count"), int) else 0
-            data["chained"][thread] = {"count": count + 1, "at": self.clock()}
-            return None, True
-        self._locked(write)
-
-    def clear_chained(self, thread: str) -> None:
-        def write(data: dict) -> tuple[None, bool]:
-            mark = data["chained"].get(thread)
-            if isinstance(mark, dict) and isinstance(mark.get("count"), int) and mark["count"] > 1:
-                mark["count"] -= 1
-            else:
-                data["chained"].pop(thread, None)
-            return None, True
-        self._locked(write)
-
-    def is_chained(self, thread: str) -> bool:
-        now = self.clock()
-
-        def read(data: dict) -> tuple[bool, bool]:
-            mark = data["chained"].get(thread)
-            at = mark.get("at") if isinstance(mark, dict) else None
-            return isinstance(at, (int, float)) and now - at < CHAINED_MAX_AGE, False
-        return self._locked(read)
-
-    def requeue_inflight(self) -> None:
-        """At startup no woken turn is running, so a change it was carrying is pending again."""
+    def recover(self) -> None:
+        """At startup nothing is running: a change a woken turn was carrying is pending again, and a stale
+        note claimed but never confirmed posted is released so it posts again."""
         def write(data: dict) -> tuple[None, bool]:
             changed = False
             for entry in data["waits"].values():
-                inflight = set(entry.get("inflight") or [])
-                if inflight:
-                    entry["pending"] = [kind for kind in WAKE_KINDS if kind in inflight | set(entry.get("pending") or [])]
+                if entry.get("inflight"):
+                    entry["pending"] = ordered_kinds(entry.get("pending") or [], entry["inflight"])
                     entry["inflight"] = []
                     changed = True
-            return None, changed
-        self._locked(write)
-
-    def clear_all_chained(self) -> None:
-        """At startup no turn is running, so every marker is left from the last run."""
-        def write(data: dict) -> tuple[None, bool]:
-            changed = bool(data["chained"])
-            data["chained"] = {}
+                if entry.get("stale_posting"):
+                    entry["stale_notes"] = max(0, int(entry["stale_posting"]) - 1)
+                    entry["stale_posting"] = 0
+                    changed = True
             return None, changed
         self._locked(write)
 
@@ -419,6 +399,7 @@ def _single_pr(url_text: str) -> str:
 
 
 def _origin(env: Mapping[str, str], config: object) -> tuple[str, str, str]:
+    """The listing's thread. It only reads, so the environment is enough; nothing it returns is acted on."""
     refusal = review_route_refusal(config, env)
     if refusal:
         raise PrWaitError("refused_review_turn", "review turns and review-only rooms cannot wait on PRs")
@@ -429,26 +410,80 @@ def _origin(env: Mapping[str, str], config: object) -> tuple[str, str, str]:
     return channel, thread, user
 
 
+def _read_claim_requests(claim: Path) -> list[dict]:
+    data = read_claim_json(claim, max_bytes=MAX_CLAIM_BYTES, label="PR wait claim")
+    requests = data.get("requests") if isinstance(data, dict) and set(data) == {"requests"} else None
+    if not isinstance(requests, list) or not requests or len(requests) > MAX_CLAIM_REQUESTS:
+        raise SafetyError(f'PR wait claim must be {{"requests": [...]}} with 1-{MAX_CLAIM_REQUESTS} entries')
+    clean = []
+    for item in requests:
+        if not isinstance(item, dict) or set(item) != {"action", "pr"} or item["action"] not in ("wait", "unwait"):
+            raise SafetyError('each PR wait request must be {"action": "wait"|"unwait", "pr": <URL>}')
+        if not isinstance(item["pr"], str) or pr_urls(item["pr"]) != [item["pr"]]:
+            raise SafetyError("each PR wait request names one https://github.com/Cargo-Chief/<repo>/pull/<n> URL")
+        clean.append({"action": item["action"], "pr": item["pr"]})
+    return clean
+
+
+def append_claim_request(claim_path: str, action: str, url_text: str) -> str:
+    """The CLI side of --wait-pr/--unwait-pr: add one request to this turn's claim; returns the PR.
+
+    It only writes the claim. The harness reads it from the thread workspace it owns when the turn ends,
+    so the claim's location, not the environment, decides which thread it is for.
+    """
+    if not claim_path:
+        raise PrWaitError("refused_review_turn", "only a work turn in a Slack thread can wait on a PR")
+    pr = _single_pr(url_text)
+    path = Path(claim_path)
+    requests = []
+    if os.path.lexists(path):
+        try:
+            requests = _read_claim_requests(path)
+        except SafetyError as exc:
+            raise PrWaitError("refused_claim", str(exc)) from exc
+    requests = [item for item in requests if item["pr"] != pr] + [{"action": action, "pr": pr}]
+    if len(requests) > MAX_CLAIM_REQUESTS:
+        raise PrWaitError("refused_limit", f"at most {MAX_CLAIM_REQUESTS} PR wait requests per turn")
+    _write_json_atomically(path, {"requests": requests}, ".pr-wait.")
+    return pr
+
+
+def consume_claim_requests(claim: Path) -> list[dict] | None:
+    """Validate and delete the turn's one-shot claim; None when the turn wrote none."""
+    return consume_claim(claim, _read_claim_requests)
+
+
+def source_refusal(*, review: bool, chained: bool, stopped: bool = False, forwarded: bool = False,
+                   senders: int = 1) -> str | None:
+    """Why the turn that wrote the claim may not register a wait, or None when it may."""
+    if review:
+        return "a review turn cannot wait on a PR"
+    if chained:
+        return ("only a turn a person started can wait on a PR; a turn started by a PR wake, a thread "
+                "message, a review notice, a peer, a handoff or a restart cannot")
+    if stopped:
+        return "the turn was stopped"
+    if forwarded:
+        return "a forwarded reply cannot wait on a PR"
+    if senders > 1:
+        return "more than one person wrote into this turn"
+    return None
+
+
 def format_wait_audit(*, channel: str, thread: str, pr: str | None, outcome: str) -> str:
     return f"PR_WAIT | CHANNEL:{channel or 'none'} | THREAD:{thread or 'none'} | PR:{pr or 'none'} | OUTCOME:{outcome}"
 
 
 def register_wait(
-    url_text: str, *, env: Mapping[str, str], config: object, store: PrWaitStore,
+    pr: str, *, channel: str, thread: str, user: str, store: PrWaitStore,
     lookup: Callable[[str, str, str], dict], audit: Callable[[str], None],
 ) -> str:
-    """Register this turn's thread to wait on one open Cargo-Chief PR; returns "registered"/"refreshed".
+    """Register the turn's own thread to wait on one open Cargo-Chief PR; returns "registered"/"refreshed".
 
-    The thread, room and person come from the turn's environment. A turn home-base woke (a PR wake, a
-    review hand-back or a thread message) cannot register one, so wakes never chain.
+    The harness calls it with the channel, thread and person of the turn that wrote the claim, after
+    ``source_refusal`` passed for that turn.
     """
-    channel = thread = ""
-    pr = None
     try:
-        channel, thread, user = _origin(env, config)
-        pr = _single_pr(url_text)
-        if store.is_chained(thread):
-            raise PrWaitError("refused_chained", "a turn home-base started cannot register a PR wait")
         try:
             seen = lookup(pr, channel, user)
         except Exception as exc:
@@ -466,26 +501,23 @@ def register_wait(
     return outcome
 
 
-def unregister_wait(
-    url_text: str, *, env: Mapping[str, str], config: object, store: PrWaitStore, audit: Callable[[str], None],
-) -> bool:
-    channel = thread = ""
-    pr = None
+def unregister_wait(pr: str, *, channel: str, thread: str, store: PrWaitStore, audit: Callable[[str], None]) -> bool:
     try:
-        channel, thread, _ = _origin(env, config)
-        pr = _single_pr(url_text)
         removed = store.unregister(thread=thread, pr=pr)
-    except PrWaitError as exc:
-        audit(format_wait_audit(channel=channel, thread=thread, pr=pr, outcome=exc.outcome))
-        raise
+    except PrWaitStoreError as exc:
+        audit(format_wait_audit(channel=channel, thread=thread, pr=pr, outcome="refused_store"))
+        raise PrWaitError("refused_store", str(exc)) from exc
     audit(format_wait_audit(channel=channel, thread=thread, pr=pr, outcome="removed" if removed else "not_waiting"))
     return removed
 
 
 def list_waits_text(store: PrWaitStore, env: Mapping[str, str], now: float, config: object) -> str:
-    """This thread's waits; the same origin rules as registering, so no turn lists another thread's."""
+    """This thread's waits (read-only; refused where a wait would be)."""
     _, thread, _ = _origin(env, config)
-    waits = store.waits(thread)
+    try:
+        waits = store.waits(thread)
+    except PrWaitStoreError as exc:
+        raise PrWaitError("refused_store", str(exc)) from exc
     if not waits:
         return "This thread waits on no PRs."
     lines = []
@@ -567,15 +599,16 @@ class PrWaitMonitor:
             current = self.lookup(entry)
         except Exception as exc:
             logger.info(f"PR wait poll failed for {entry.get('pr')}: {type(exc).__name__}")
-            # Stale notes pause until a poll succeeds: an outage is not a quiet PR.
-            self.store.update(key, lambda live: live.update(next_poll_at=now + POLL_INTERVAL, poll_failed=True))
+            # Stale notes pause while polls fail (an outage is not a quiet PR), for up to STALE_AFTER.
+            self.store.update(key, lambda live: live.update(
+                next_poll_at=now + POLL_INTERVAL, poll_failed_at=live.get("poll_failed_at") or now))
             return
 
         def record(live: dict) -> None:
             kinds, changed, kept = compare(live.get("seen"), current)
             live["seen"] = kept
             live["next_poll_at"] = now + POLL_INTERVAL
-            live["poll_failed"] = False
+            live["poll_failed_at"] = 0
             if changed:
                 live["last_change_at"] = now
                 live["stale_notes"] = 0
@@ -590,7 +623,7 @@ class PrWaitMonitor:
         """Count a failed room check; the wait ends only after ``ROOM_RETRIES`` in a row."""
         def count(live: dict) -> bool:
             live["room_failures"] = int(live.get("room_failures") or 0) + 1
-            live["stale_retry_at"] = now + POLL_INTERVAL
+            live["stale_retry_at"] = now + WAKE_MIN_INTERVAL
             return live["room_failures"] >= ROOM_RETRIES
         after = self.store.update(key, count)
         if after is not None and after["room_failures"] >= ROOM_RETRIES:
@@ -600,7 +633,10 @@ class PrWaitMonitor:
 
     def _escalate_stale(self, now: float) -> None:
         for key, entry in self.store.waits().items():
-            if entry.get("pending") or entry.get("inflight") or entry.get("poll_failed"):
+            if entry.get("pending") or entry.get("inflight"):
+                continue
+            failing_since = float(entry.get("poll_failed_at") or 0)
+            if failing_since and now - failing_since < STALE_AFTER:
                 continue
             if float(entry.get("stale_retry_at") or 0) > now:
                 continue
@@ -616,13 +652,16 @@ class PrWaitMonitor:
             final = notes >= MAX_STALE_NOTES
             claimed = []
 
+            def same(live: dict, count: int) -> bool:
+                return (not live.get("pending") and not live.get("inflight")
+                        and int(live.get("stale_notes") or 0) == count
+                        and float(live.get("last_change_at", now)) == last_change)
+
             def claim(live: dict) -> bool:
-                # Re-read under the lock: a poll or a wake since the snapshot above wins.
-                if (live.get("pending") or live.get("inflight") or int(live.get("stale_notes") or 0) != notes
-                        or float(live.get("last_change_at", now)) != last_change):
+                # Re-read under the lock: a poll, a wake or a re-registration since the read above wins.
+                if not same(live, notes):
                     return False
-                live["stale_notes"] = notes + 1
-                live["room_failures"] = 0
+                live.update(stale_notes=notes + 1, stale_posting=notes + 1, room_failures=0)
                 claimed.append(True)
                 return False
             self.store.update(key, claim)
@@ -632,57 +671,76 @@ class PrWaitMonitor:
                     else PR_STALE_NOTE.format(pr=pr, hours=due // 3600))
             if not self.post(channel, thread, text):
                 def release(live: dict) -> bool:
-                    if int(live.get("stale_notes") or 0) == notes + 1:
+                    if same(live, notes + 1):
                         live["stale_notes"] = notes
-                    live["stale_retry_at"] = now + POLL_INTERVAL
+                    live.update(stale_posting=0, stale_retry_at=now + POLL_INTERVAL)
                     return False
                 self.store.update(key, release)
                 continue
-            if final:
-                self.store.update(key, lambda live: True)
+            # Ends only the wait the note was about: a re-registration during the post restarted it.
+            after = self.store.update(key, lambda live: (live.update(stale_posting=0) or final)
+                                      and same(live, notes + 1))
+            ended = final and after is not None and same(after, notes + 1)
+            if ended:
                 self._ended(pr)
             self.audit(format_wake_audit(channel=channel, thread=thread, pr=pr, source="poll", kinds=["stale"],
-                                         outcome="ended" if final else f"noted_{notes + 1}"))
+                                         outcome="ended" if ended else f"noted_{notes + 1}"))
 
     def _dispatch(self, now: float) -> None:
-        by_thread: dict[str, list[tuple[str, dict]]] = {}
+        # One wake per thread and person: a wait wakes only as the person who registered it.
+        groups: dict[tuple[str, str, str], list[tuple[str, dict]]] = {}
         for key, entry in self.store.waits().items():
             if entry.get("pending"):
-                by_thread.setdefault(entry["thread"], []).append((key, entry))
-        for thread, waits in by_thread.items():
-            channel, user = waits[0][1]["channel"], waits[0][1]["user"]
-            if now - self.store.last_wake(thread) < WAKE_MIN_INTERVAL or self.thread_busy(channel, thread):
+                groups.setdefault((entry["thread"], entry["channel"], entry["user"]), []).append((key, entry))
+        woke: set[str] = set()
+        for (thread, channel, user), waits in groups.items():
+            if (thread in woke or now - self.store.last_wake(thread) < WAKE_MIN_INTERVAL
+                    or self.thread_busy(channel, thread)):
                 continue
-            items = [{"pr": entry["pr"], "kinds": list(entry["pending"])} for _, entry in waits]
+            # Move the kinds in flight before the turn starts, so it can never finish before they are.
+            claimed = []
+            for key, entry in waits:
+                sent = list(entry["pending"])
+
+                def take(live: dict, sent=sent) -> bool:
+                    live["pending"] = [kind for kind in live.get("pending") or [] if kind not in sent]
+                    live["inflight"] = ordered_kinds(live.get("inflight") or [], sent)
+                    return False
+                if self.store.update(key, take) is not None:
+                    claimed.append((key, entry, sent))
+            if not claimed:
+                continue
+            items = [{"pr": entry["pr"], "kinds": sent} for _, entry, sent in claimed]
             try:
                 outcome = self.wake(channel, thread, user, items)
             except Exception as exc:
                 outcome = f"failed_{type(exc).__name__}"
-            if outcome == "busy":
-                continue
-            self.store.note_wake(thread, now)
             woken = outcome.startswith("woken_")
-            for key, entry in waits:
+            retry = outcome == "busy" or outcome.startswith("failed_")
+            if outcome != "busy":
+                woke.add(thread)
+                self.store.note_wake(thread, now)
+            for key, entry, sent in claimed:
                 source = entry.get("source") or "poll"
-                self.audit(format_wake_audit(channel=channel, thread=thread, pr=entry["pr"], source=source,
-                                             kinds=entry["pending"], outcome=outcome))
-                if outcome == "failed_room":
-                    self._room_failed(key, entry, now, source, entry["pending"])
-                    continue
-                if outcome.startswith("failed_"):
-                    continue
-                sent = set(entry["pending"])
+                if outcome != "busy":
+                    self.audit(format_wake_audit(channel=channel, thread=thread, pr=entry["pr"], source=source,
+                                                 kinds=sent, outcome=outcome))
+                if woken:
+                    continue  # finish_wake takes them out of flight when the turn ends
 
-                def consume(live: dict, sent=sent) -> bool:
-                    live["pending"] = [kind for kind in live.get("pending") or [] if kind not in sent]
-                    live["room_failures"] = 0
-                    if woken:
-                        # Kept until the woken turn ends, so a restart in between wakes the thread again.
-                        carried = set(live.get("inflight") or []) | sent
-                        live["inflight"] = [kind for kind in WAKE_KINDS if kind in carried]
+                def settle(live: dict, sent=sent) -> bool:
+                    live["inflight"] = [kind for kind in live.get("inflight") or [] if kind not in sent]
+                    if retry:
+                        live["pending"] = ordered_kinds(live.get("pending") or [], sent)
                         return False
-                    return bool(ENDING_KINDS & sent)
-                if self.store.update(key, consume) is not None and not woken and ENDING_KINDS & sent:
+                    live["room_failures"] = 0
+                    return bool(ENDING_KINDS & set(sent))
+                after = self.store.update(key, settle)
+                if after is None:
+                    continue
+                if outcome == "failed_room":
+                    self._room_failed(key, entry, now, source, sent)
+                elif not retry and ENDING_KINDS & set(sent):
                     self._ended(entry["pr"])
 
     def finish_wake(self, thread: str, items: list[dict]) -> None:
@@ -692,6 +750,7 @@ class PrWaitMonitor:
 
             def done(live: dict, sent=sent) -> bool:
                 live["inflight"] = [kind for kind in live.get("inflight") or [] if kind not in sent]
+                live["room_failures"] = 0
                 return bool(ENDING_KINDS & sent)
             if self.store.update(wait_key(thread, item["pr"]), done) is not None and ENDING_KINDS & sent:
                 self._ended(item["pr"])
@@ -825,8 +884,9 @@ class PrEventListener:
         if code is None:
             return
         del self._procs[pr]
+        self._signal(proc, signal.SIGTERM)  # a gh child the wrapper left behind
         if code != LISTEN_TIMEOUT_EXIT and self.clock() - started < QUICK_EXIT_SECONDS:
-            self._subs.pop(pr, None)
+            self._delete(self._subs.pop(pr, None))
             self._refused(pr, "listen")
         else:
             self._backoff.pop(pr, None)
@@ -858,8 +918,10 @@ class PrEventListener:
                     proc.wait(timeout=5)
                 except (OSError, subprocess.SubprocessError):
                     pass
-        sub = self._subs.pop(pr, None)
         self._backoff.pop(pr, None)
+        self._delete(self._subs.pop(pr, None))
+
+    def _delete(self, sub: dict | None) -> None:
         if sub is None:
             return
         # The command saved at subscribe time: by now the wait may be gone, so it cannot be looked up again.
@@ -888,3 +950,9 @@ class PrEventListener:
     def stop(self, pr: str) -> None:
         with self._lock:
             self._stop(pr)
+
+    def stop_all(self) -> None:
+        """At shutdown: the listeners run in their own process groups, so nothing else would stop them."""
+        with self._lock:
+            for pr in set(self._subs) | set(self._procs) | set(self._backoff):
+                self._stop(pr)

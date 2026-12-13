@@ -474,6 +474,7 @@ class ThreadWorkspace:
     parking_claim_file: Path
     handoff_claim_file: Path
     thread_message_claim_file: Path
+    pr_wait_claim_file: Path
     delegation_request_file: Path
     implementation_claim_file: Path
     delegation_budget_file: Path
@@ -585,6 +586,7 @@ def prepare_thread_workspace(
         parking_claim_file=path / "parking-claim.txt",
         handoff_claim_file=path / HANDOFF_CLAIM_NAME,
         thread_message_claim_file=path / THREAD_MESSAGE_CLAIM_NAME,
+        pr_wait_claim_file=path / "pr-wait.json",
         delegation_request_file=path / "delegation-request.json",
         implementation_claim_file=path / "implementation-claim.txt",
         delegation_budget_file=path / "delegation-budget.json",
@@ -2428,7 +2430,8 @@ def _build_harness_prompt(
         "- After you open or push a PR whose review, checks or merge this thread waits on, run exactly:\n"
         f"  {shlex.quote(str(transport_python))} {shlex.quote(str(transport_script))} "
         "--wait-pr <PR URL>\n"
-        "  instead of parking until a person pokes you. Home-base wakes this thread when the PR gets a "
+        "  instead of parking until a person pokes you. It is applied when this turn ends, and the thread "
+        "gets a note saying whether it was registered. Home-base wakes this thread when the PR gets a "
         "review, merges or closes, hits a merge conflict, finishes its checks, or changes draft state, and "
         "tells the person if it sits unchanged for a day. The wait ends when the PR merges or closes; "
         "--unwait-pr <PR URL> ends it sooner and --list-pr-waits lists this thread's waits. At most five "

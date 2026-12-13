@@ -174,11 +174,15 @@ from pr_waits import (
     PrWaitError,
     PrWaitMonitor,
     PrWaitStore,
+    append_claim_request as append_pr_wait_request,
+    consume_claim_requests as consume_pr_wait_claim,
     events_enabled as pr_wait_events_enabled,
+    format_wait_audit,
     format_wake_audit,
     list_waits_text,
     lookup_snapshot,
     register_wait,
+    source_refusal as pr_wait_source_refusal,
     unregister_wait,
     wake_idle_text,
     wake_items_text,
@@ -1236,6 +1240,7 @@ def _spawn_claude_process(
         proc_env["CARGO_CHIEF_PARKING_CLAIM_FILE"] = str(workspace.parking_claim_file)
         proc_env["CARGO_CHIEF_HANDOFF_CLAIM_FILE"] = str(workspace.handoff_claim_file)
         proc_env["CARGO_CHIEF_THREAD_MESSAGE_FILE"] = str(workspace.thread_message_claim_file)
+        proc_env["CARGO_CHIEF_PR_WAIT_FILE"] = str(workspace.pr_wait_claim_file)
     proc_env["CARGO_CHIEF_THREAD_WORK_DIR"] = str(workspace.path)
     proc_env["CARGO_CHIEF_ROOT"] = str(policy.root)
     proc_env["CARGO_CHIEF_OWNER_PROVIDER"] = "claude"
@@ -2699,6 +2704,7 @@ def _run_openai_fallback(
             pass
     discard_handoff_claim(workspace.handoff_claim_file)
     discard_thread_message_claim(workspace.thread_message_claim_file)
+    discard_thread_message_claim(workspace.pr_wait_claim_file)
     cleanup_stale_delegate_pid(workspace.delegate_pid_file)
     bundle = resolve_thread_bundle(workspace)
     cwd = bundle or workspace.path
@@ -2736,6 +2742,7 @@ def _run_openai_fallback(
         "CARGO_CHIEF_PARKING_CLAIM_FILE": str(workspace.parking_claim_file),
         "CARGO_CHIEF_HANDOFF_CLAIM_FILE": str(workspace.handoff_claim_file),
         "CARGO_CHIEF_THREAD_MESSAGE_FILE": str(workspace.thread_message_claim_file),
+        "CARGO_CHIEF_PR_WAIT_FILE": str(workspace.pr_wait_claim_file),
         "CARGO_CHIEF_ROOT": str(policy.root),
         "CARGO_CHIEF_DELEGATION_REQUEST_FILE": str(workspace.delegation_request_file),
         "CARGO_CHIEF_IMPLEMENTATION_CLAIM_FILE": str(workspace.implementation_claim_file),
@@ -2903,6 +2910,7 @@ def _run_openai_fallback(
         # A stopped, failed, escalated or withheld turn does not hand off or message another thread.
         discard_handoff_claim(workspace.handoff_claim_file)
         discard_thread_message_claim(workspace.thread_message_claim_file)
+        discard_thread_message_claim(workspace.pr_wait_claim_file)
 
     audit_logger.info(
         "FALLBACK_INTERACTION | PROVIDER:openai | MODEL:%s | EFFORT:%s | USER:%s | CHANNEL:%s "
@@ -4211,10 +4219,9 @@ def process_message_async(
         handoff_request = None
         handoff_source = None
         message_request = None
+        wait_requests = None
         # One provider works a thread at a time; a Claude work turn holds this lock while it runs.
         held_thread_lock = None
-        # Set once a harness-started turn actually runs, so it cannot register a PR wait (no chains).
-        woken_marked = False
         # Set by a hard-limit stop that home-base continues; started once the locks are released.
         continuation = None
         reroute = False
@@ -4234,8 +4241,6 @@ def process_message_async(
                             raise _NoLiveSession("provider_changed")
                         raise _RerouteAfterTurn()
                     turn_deadline = time.monotonic() + MAX_TURN_RUNTIME
-                    if (harness_chained or restart_resume) and not woken_marked:
-                        woken_marked = _mark_woken_turn(thread_ts)
                     _journal_running("codex")
                     audit_session_id, fallback_workspace = _run_openai_fallback(
                         policy=room_policy,
@@ -4254,6 +4259,11 @@ def process_message_async(
                     )
                     handoff_source = fallback_workspace
                     message_request = _take_thread_message(
+                        fallback_workspace, user_id=user_id, channel=channel, thread_ts=thread_ts,
+                        review=review, chained=harness_chained or bool(restart_resume),
+                        forwarded=bool(forward),
+                    )
+                    wait_requests = _take_pr_wait(
                         fallback_workspace, user_id=user_id, channel=channel, thread_ts=thread_ts,
                         review=review, chained=harness_chained or bool(restart_resume),
                         forwarded=bool(forward),
@@ -4425,10 +4435,9 @@ def process_message_async(
                         cleanup_stale_delegate_pid(session.workspace.delegate_pid_file)
                         discard_handoff_claim(session.workspace.handoff_claim_file)
                         discard_thread_message_claim(session.workspace.thread_message_claim_file)
+                        discard_thread_message_claim(session.workspace.pr_wait_claim_file)
                         discard_handoff_claim(bundle_release_file(session.workspace.bundle_claim_file))
 
-                    if (harness_chained or restart_resume) and not woken_marked:
-                        woken_marked = _mark_woken_turn(thread_ts)
                     _journal_running("claude")
                     _send_to_claude(session, text)
 
@@ -4619,6 +4628,11 @@ def process_message_async(
                             review=review, chained=harness_chained or bool(restart_resume),
                             forwarded=bool(forward), stopped=stopped, senders=len(session.turn_senders),
                         )
+                        wait_requests = _take_pr_wait(
+                            handoff_workspace, user_id=user_id, channel=channel, thread_ts=thread_ts,
+                            review=review, chained=harness_chained or bool(restart_resume),
+                            forwarded=bool(forward), stopped=stopped, senders=len(session.turn_senders),
+                        )
 
         except _ReviewBusy:
             _clear_eyes(reaction_channel, reaction_msg_ts)
@@ -4690,8 +4704,6 @@ def process_message_async(
         finally:
             if held_thread_lock is not None:
                 held_thread_lock.release()
-            if woken_marked:
-                _clear_woken_turn(thread_ts)
             if review and session is not None:
                 _close_review_session(session)
             if turn_admitted:
@@ -4765,6 +4777,10 @@ def process_message_async(
             _start_thread_message(
                 message_request, user_id=user_id, channel=channel, channel_type=channel_type, source_thread=thread_ts,
             )
+        if wait_requests:
+            # The lookups call GitHub; the turn's own thread does not wait for them.
+            threading.Thread(target=_apply_pr_wait_requests, args=(wait_requests, user_id, channel, thread_ts),
+                             daemon=True).start()
 
     # If Claude decided not to respond (channel messages only), stay silent
     if skip_detected:
@@ -4859,6 +4875,57 @@ def _take_thread_message(
             logger.warning(f"Could not post the thread message refusal in {thread_ts}: {type(post_exc).__name__}")
         return None
     return request
+
+
+def _take_pr_wait(
+    workspace: ThreadWorkspace, *, user_id: str, channel: str, thread_ts: str, **conditions,
+) -> list[dict] | None:
+    """Consume the turn's PR wait claim; return its requests when this turn may register waits.
+
+    The claim lives in the thread workspace the harness owns, so the thread, room and person are this
+    turn's, never the environment's.
+    """
+    try:
+        requests = consume_pr_wait_claim(workspace.pr_wait_claim_file)
+        if requests is None:
+            return None
+        refusal = pr_wait_source_refusal(**conditions)
+        if refusal:
+            raise SafetyError(refusal)
+    except SafetyError as exc:
+        audit_logger.warning("PR_WAIT | CHANNEL:%s | THREAD:%s | USER:%s | OUTCOME:refused_source | REASON:%s",
+                             channel, thread_ts, user_id, str(exc))
+        _pr_wait_post(channel, thread_ts, f"PR wait not registered: {exc}")
+        return None
+    return requests
+
+
+def _apply_pr_wait_requests(requests: list[dict], user_id: str, channel: str, thread_ts: str) -> None:
+    """Register or remove the turn's waits for its own thread and person, then say what happened."""
+    lines = []
+    for request in requests:
+        pr = request["pr"]
+        try:
+            if not _pr_wait_room_ok(channel, thread_ts, user_id):
+                raise PrWaitError("refused_room", "this thread is not a work thread for you")
+            if request["action"] == "unwait":
+                removed = unregister_wait(pr, channel=channel, thread=thread_ts, store=_pr_waits,
+                                          audit=audit_logger.info)
+                lines.append(f"Stopped waiting on PR {pr}." if removed else f"This thread was not waiting on PR {pr}.")
+                continue
+            outcome = register_wait(pr, channel=channel, thread=thread_ts, user=user_id, store=_pr_waits,
+                                    lookup=_pr_wait_snapshot, audit=audit_logger.info)
+            lines.append(f"Waiting on PR {pr}; this thread wakes when it changes." if outcome == "registered"
+                         else f"Already waiting on PR {pr}; its quiet clock restarted.")
+        except PrWaitError as exc:
+            if exc.outcome == "refused_room":
+                audit_logger.info(format_wait_audit(channel=channel, thread=thread_ts, pr=pr, outcome=exc.outcome))
+            lines.append(f"PR wait for {pr} not registered: {exc}")
+        except Exception as exc:
+            logger.warning(f"PR wait request failed in {thread_ts}: {type(exc).__name__}")
+            lines.append(f"PR wait for {pr} not registered: {type(exc).__name__}")
+    if lines:
+        _pr_wait_post(channel, thread_ts, "\n".join(lines))
 
 
 MAX_MEMBER_PAGES = 20
@@ -5448,6 +5515,7 @@ def _maybe_stop_from_message(event: dict) -> bool:
         # A stopped turn does not hand off or release: drop those claims now.
         discard_handoff_claim(workspace.handoff_claim_file)
         discard_thread_message_claim(workspace.thread_message_claim_file)
+        discard_thread_message_claim(workspace.pr_wait_claim_file)
         discard_handoff_claim(bundle_release_file(workspace.bundle_claim_file))
         with _live_sessions_lock:
             _handoff_stops.add(thread_ts)
@@ -5929,24 +5997,6 @@ _review_requests = ReviewRequestHandler(
 _pr_waits = PrWaitStore(STATE_DIR / "pr-waits.json")
 
 
-def _mark_woken_turn(thread: str) -> bool:
-    """A harness-started turn (notice, thread message, PR wake, peer, handoff, restart) is running in this
-    thread, so it cannot register a PR wait (no chains). Set only once the turn holds the thread."""
-    try:
-        _pr_waits.mark_chained(thread)
-        return True
-    except Exception as exc:
-        logger.warning(f"Could not mark a woken turn in {thread}: {type(exc).__name__}")
-        return False
-
-
-def _clear_woken_turn(thread: str) -> None:
-    try:
-        _pr_waits.clear_chained(thread)
-    except Exception as exc:
-        logger.warning(f"Could not clear a woken turn mark in {thread}: {type(exc).__name__}")
-
-
 def _pr_wait_env(permissions: dict) -> dict:
     """A read-only GitHub token request with no AWS identity or Slack secrets."""
     child = review_turn_env(claude_owner_env(os.environ))
@@ -6014,8 +6064,10 @@ def _start_pr_wake(channel: str, thread: str, person: str, items: list[dict]) ->
         # Slack can fail the DM check transiently; the monitor retries and ends the wait after a few.
         return "failed_room"
     on_codex, record = _thread_resume_target(thread)
+    # The thread both registered the wait and is woken, so there is no separate source thread; the
+    # registering turn was checked when its claim was taken, and the record must still name its person.
     code = thread_message_target_refusal(
-        source_thread="", target_thread=thread, channel=channel, work_room=work_room, record=record,
+        source_thread="", target_thread=thread, channel=channel, work_room=True, record=record,
         person=person, person_allowed=allowed, limit_paused=on_codex and _limit_paused(),
     )
     session = None if code else _live_session_for(thread, channel)
@@ -6793,24 +6845,14 @@ def main():
     if args.list_bundles:
         print(_list_bundles_text(os.environ, time.time()))
         return
-    if args.wait_pr is not None:
+    if args.wait_pr is not None or args.unwait_pr is not None:
+        action, url = ("wait", args.wait_pr) if args.wait_pr is not None else ("unwait", args.unwait_pr)
         try:
-            outcome = register_wait(
-                args.wait_pr, env=os.environ, config=_load_model_config(), store=_pr_waits,
-                lookup=_pr_wait_snapshot, audit=audit_logger.info,
-            )
+            pr = append_pr_wait_request(os.environ.get("CARGO_CHIEF_PR_WAIT_FILE", ""), action, url)
         except PrWaitError as exc:
             raise SystemExit(f"PR wait refused: {exc}") from exc
-        print("waiting on the PR; this thread wakes when it changes" if outcome == "registered"
-              else "already waiting on the PR; its quiet clock restarted")
-        return
-    if args.unwait_pr is not None:
-        try:
-            removed = unregister_wait(args.unwait_pr, env=os.environ, config=_load_model_config(),
-                                      store=_pr_waits, audit=audit_logger.info)
-        except PrWaitError as exc:
-            raise SystemExit(f"PR unwait refused: {exc}") from exc
-        print("stopped waiting on the PR" if removed else "this thread was not waiting on that PR")
+        print(f"{'Wait' if action == 'wait' else 'Unwait'} for {pr} requested; home-base applies it to this "
+              "thread when this turn ends and posts the outcome here")
         return
     if args.list_pr_waits:
         try:
@@ -7012,6 +7054,11 @@ def main():
         raise SystemExit(1)
 
     def exit_on_signal(signum, frame):
+        try:
+            # Listeners run in their own process groups, so a restart would otherwise orphan them.
+            _pr_event_listener.stop_all()
+        except Exception as exc:
+            logger.warning(f"Could not stop PR event listeners: {type(exc).__name__}")
         _shutting_down.set()
         sys.exit(0)
 
@@ -7050,10 +7097,8 @@ def main():
     threading.Thread(target=_reporter_heartbeat, daemon=True).start()
     threading.Thread(target=_docs_fetch_loop, daemon=True).start()
     try:
-        # No turn survives a restart, so every woken-turn mark is left from the last run.
-        _pr_waits.clear_all_chained()
-        # A woken turn the restart cut short wakes its thread again.
-        _pr_waits.requeue_inflight()
+        # A woken turn the restart cut short wakes its thread again; an unconfirmed stale note posts again.
+        _pr_waits.recover()
     except Exception as exc:
         logger.warning(f"Could not reset PR wait state at startup: {type(exc).__name__}")
     threading.Thread(target=_pr_wait_loop, daemon=True).start()
