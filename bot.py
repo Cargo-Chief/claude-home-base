@@ -169,6 +169,7 @@ from thread_message import (
 from pr_waits import (
     CHECKS_PERMISSIONS,
     PR_WAKE_LIMIT,
+    PR_WAIT_DROPPED,
     READ_PERMISSIONS,
     PrEventListener,
     PrWaitError,
@@ -2704,7 +2705,7 @@ def _run_openai_fallback(
             pass
     discard_handoff_claim(workspace.handoff_claim_file)
     discard_thread_message_claim(workspace.thread_message_claim_file)
-    discard_thread_message_claim(workspace.pr_wait_claim_file)
+    _drop_pr_wait_claim(workspace, channel, thread_ts)
     cleanup_stale_delegate_pid(workspace.delegate_pid_file)
     bundle = resolve_thread_bundle(workspace)
     cwd = bundle or workspace.path
@@ -2910,7 +2911,7 @@ def _run_openai_fallback(
         # A stopped, failed, escalated or withheld turn does not hand off or message another thread.
         discard_handoff_claim(workspace.handoff_claim_file)
         discard_thread_message_claim(workspace.thread_message_claim_file)
-        discard_thread_message_claim(workspace.pr_wait_claim_file)
+        _drop_pr_wait_claim(workspace, channel, thread_ts)
 
     audit_logger.info(
         "FALLBACK_INTERACTION | PROVIDER:openai | MODEL:%s | EFFORT:%s | USER:%s | CHANNEL:%s "
@@ -4435,7 +4436,7 @@ def process_message_async(
                         cleanup_stale_delegate_pid(session.workspace.delegate_pid_file)
                         discard_handoff_claim(session.workspace.handoff_claim_file)
                         discard_thread_message_claim(session.workspace.thread_message_claim_file)
-                        discard_thread_message_claim(session.workspace.pr_wait_claim_file)
+                        _drop_pr_wait_claim(session.workspace, channel, thread_ts)
                         discard_handoff_claim(bundle_release_file(session.workspace.bundle_claim_file))
 
                     _journal_running("claude")
@@ -4900,8 +4901,26 @@ def _take_pr_wait(
     return requests
 
 
+def _drop_pr_wait_claim(workspace: ThreadWorkspace, channel: str, thread_ts: str) -> None:
+    """Discard a PR wait claim no turn end took, and say so: the CLI promised the thread an outcome."""
+    claim = workspace.pr_wait_claim_file
+    if not os.path.lexists(claim):
+        return
+    discard_thread_message_claim(claim)
+    audit_logger.info(format_wait_audit(channel=channel, thread=thread_ts, pr=None, outcome="dropped"))
+    _pr_wait_post(channel, thread_ts, PR_WAIT_DROPPED)
+
+
 def _apply_pr_wait_requests(requests: list[dict], user_id: str, channel: str, thread_ts: str) -> None:
-    """Register or remove the turn's waits for its own thread and person, then say what happened."""
+    """Register or remove the turn's waits for its own thread and person, then say what happened.
+
+    One turn's requests apply at a time, so a later turn's --unwait-pr cannot overtake an earlier lookup.
+    """
+    with _pr_wait_apply_lock:
+        _apply_pr_wait_requests_locked(requests, user_id, channel, thread_ts)
+
+
+def _apply_pr_wait_requests_locked(requests: list[dict], user_id: str, channel: str, thread_ts: str) -> None:
     lines = []
     for request in requests:
         pr = request["pr"]
@@ -5515,7 +5534,7 @@ def _maybe_stop_from_message(event: dict) -> bool:
         # A stopped turn does not hand off or release: drop those claims now.
         discard_handoff_claim(workspace.handoff_claim_file)
         discard_thread_message_claim(workspace.thread_message_claim_file)
-        discard_thread_message_claim(workspace.pr_wait_claim_file)
+        _drop_pr_wait_claim(workspace, event.get("channel", ""), thread_ts)
         discard_handoff_claim(bundle_release_file(workspace.bundle_claim_file))
         with _live_sessions_lock:
             _handoff_stops.add(thread_ts)
@@ -5995,6 +6014,7 @@ _review_requests = ReviewRequestHandler(
 # ---------------------------------------------------------------------------
 
 _pr_waits = PrWaitStore(STATE_DIR / "pr-waits.json")
+_pr_wait_apply_lock = threading.Lock()
 
 
 def _pr_wait_env(permissions: dict) -> dict:
@@ -7054,12 +7074,14 @@ def main():
         raise SystemExit(1)
 
     def exit_on_signal(signum, frame):
+        if _shutting_down.is_set():
+            sys.exit(0)  # a second signal while stopping: never wait on the listener lock this thread holds
+        _shutting_down.set()
         try:
             # Listeners run in their own process groups, so a restart would otherwise orphan them.
             _pr_event_listener.stop_all()
         except Exception as exc:
             logger.warning(f"Could not stop PR event listeners: {type(exc).__name__}")
-        _shutting_down.set()
         sys.exit(0)
 
     signal.signal(signal.SIGTERM, exit_on_signal)

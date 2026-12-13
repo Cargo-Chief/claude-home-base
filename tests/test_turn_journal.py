@@ -435,7 +435,9 @@ class RestartWiringTest(unittest.TestCase):
 
 	def test_the_exit_signal_freezes_the_journal(self):
 		main = bot_source("main")
-		self.assertIn("_shutting_down.set()\n        sys.exit(0)", main)
+		signal_handler = main.split("def exit_on_signal")[1].split("signal.signal(")[0]
+		self.assertLess(signal_handler.index("_shutting_down.set()"), signal_handler.index("_pr_event_listener.stop_all()"))
+		self.assertTrue(signal_handler.rstrip().endswith("sys.exit(0)"))
 		self.assertIn("if _shutting_down.is_set():\n        return None", bot_source("_journal"))
 
 	def test_the_status_line_is_journaled_and_startup_recovers_once_ready(self):

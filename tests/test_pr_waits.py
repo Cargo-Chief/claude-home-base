@@ -43,7 +43,7 @@ from pr_waits import (
     source_refusal,
     unregister_wait,
 )
-from thread_message import TARGET_REFUSALS, target_refusal
+from thread_message import TARGET_REFUSALS, discard_thread_message_claim, target_refusal
 
 PR = "https://github.com/Cargo-Chief/c4/pull/123"
 PR2 = "https://github.com/Cargo-Chief/booking-agent/pull/7"
@@ -106,6 +106,14 @@ class RegistrationTest(StoreCase):
                           audit=self.audits.append)
         self.assertEqual("refused_lookup", ctx.exception.outcome)
         self.assertNotIn("secret-value", str(ctx.exception))
+
+    def test_another_person_cannot_take_over_a_wait(self):
+        self.register()
+        with self.assertRaises(PrWaitError) as ctx:
+            register_wait(PR, channel="C1", thread="7.1", user="UOTHER", store=self.store,
+                          lookup=lambda pr, channel, user: snap(), audit=self.audits.append)
+        self.assertEqual("refused_other_person", ctx.exception.outcome)
+        self.assertEqual("UKIRK", self.store.waits("7.1")[f"7.1 {PR}"]["user"])
 
     def test_at_most_five_per_thread_and_a_repeat_refreshes(self):
         for number in range(1, MAX_WAITS_PER_THREAD + 1):
@@ -191,6 +199,28 @@ class ClaimTest(unittest.TestCase):
                          consume_claim_requests(self.claim))
         self.assertFalse(self.claim.exists())
         self.assertIsNone(consume_claim_requests(self.claim))
+
+    def test_parallel_requests_in_one_turn_all_land(self):
+        real_read = pr_waits._read_claim_requests
+        gate = threading.Barrier(2, timeout=0.5)
+
+        def slow_read(path):
+            requests = real_read(path)
+            try:
+                gate.wait()  # without the lock both writers read the same old claim here
+            except threading.BrokenBarrierError:
+                pass
+            return requests
+        self.claim.write_text(json.dumps({"requests": [{"action": "wait", "pr": PR}]}), encoding="utf-8")
+        urls = ["https://github.com/Cargo-Chief/c4/pull/1", "https://github.com/Cargo-Chief/c4/pull/2"]
+        with mock.patch.object(pr_waits, "_read_claim_requests", slow_read):
+            workers = [threading.Thread(target=append_claim_request, args=(str(self.claim), "wait", url))
+                       for url in urls]
+            for worker in workers:
+                worker.start()
+            for worker in workers:
+                worker.join()
+        self.assertEqual({PR, *urls}, {item["pr"] for item in consume_claim_requests(self.claim)})
 
     def test_no_claim_file_means_no_work_turn_and_a_bad_url_is_refused(self):
         with self.assertRaises(PrWaitError) as ctx:
@@ -539,6 +569,22 @@ class MonitorTest(StoreCase):
         self.advance(1)
         self.assertEqual(1, len(self.posts))
 
+    def test_a_restart_keeps_a_refresh_that_landed_while_the_note_was_posting(self):
+        self.add()
+        self.advance(STALE_AFTER)  # the first note posts
+
+        def refresh_then_die(channel, thread, text):
+            self.add()  # --wait-pr again while the note is in flight resets the count
+            raise SystemExit
+
+        self.monitor.post = refresh_then_die
+        with self.assertRaises(SystemExit):
+            self.advance(STALE_AFTER)
+        self.store.recover()
+        entry = self.store.waits()[f"7.1 {PR}"]
+        self.assertEqual(0, entry["stale_notes"])
+        self.assertFalse(entry.get("stale_posting"))
+
     def test_a_wait_refreshed_during_the_final_note_is_kept(self):
         self.add()
         for _ in range(3):
@@ -711,6 +757,19 @@ class ListenerTest(unittest.TestCase):
         self.listener.stop_all()
         self.assertEqual(2, sum("delete" in argv for argv, _ in self.runs))
         self.assertTrue(all(proc.terminated for _, _, proc in self.procs[1:]))
+        started = len(self.procs)
+        self.listener.reconcile({PR, PR2}, enabled=True)  # a loop tick racing the shutdown
+        self.assertEqual(started, len(self.procs), "nothing starts after shutdown")
+
+    def test_shutdown_signals_every_listener_before_it_waits_for_the_lock(self):
+        self.listener.reconcile({PR, PR2}, enabled=True)
+        with self.listener._lock:  # a reconcile still subscribing
+            stopper = threading.Thread(target=self.listener.stop_all)
+            stopper.start()
+            stopper.join(timeout=0.2)
+            self.assertTrue(stopper.is_alive())
+            self.assertTrue(all(proc.terminated for _, _, proc in self.procs))
+        stopper.join()
 
     def test_an_unsafe_subscription_id_is_refused(self):
         self.sub_result = subprocess.CompletedProcess([], 0, json.dumps({"id": "--jq=.token"}), "")
@@ -719,7 +778,8 @@ class ListenerTest(unittest.TestCase):
         self.assertEqual([], self.procs)
 
 
-EXTRA = ("_start_pr_wake", "_run_pr_wake", "_take_pr_wait", "_apply_pr_wait_requests", "_pr_wait_room_ok",
+EXTRA = ("_start_pr_wake", "_run_pr_wake", "_take_pr_wait", "_apply_pr_wait_requests",
+         "_apply_pr_wait_requests_locked", "_drop_pr_wait_claim", "_pr_wait_room_ok",
          "_pr_wait_channel_type", "_pr_wait_post", "_journaled")
 ITEMS = [{"pr": PR, "kinds": ["review"]}]
 
@@ -733,6 +793,9 @@ def load(**overrides):
         "wake_turn_text": pr_waits.wake_turn_text,
         "format_wake_audit": pr_waits.format_wake_audit,
         "PR_WAKE_LIMIT": pr_waits.PR_WAKE_LIMIT,
+        "PR_WAIT_DROPPED": pr_waits.PR_WAIT_DROPPED,
+        "_pr_wait_apply_lock": threading.Lock(),
+        "os": os,
         "THREAD_MESSAGE_LIMIT": "limit",
         "THREAD_MESSAGE_IDLE": "idle",
         "REVIEW_NOTICE_IDLE": "ended {pr}",
@@ -879,7 +942,8 @@ class TakePrWaitTest(unittest.TestCase):
                        consume_pr_wait_claim=pr_waits.consume_claim_requests,
                        pr_wait_source_refusal=pr_waits.source_refusal, register_wait=register_wait,
                        unregister_wait=unregister_wait, format_wait_audit=pr_waits.format_wait_audit,
-                       PrWaitError=PrWaitError, SafetyError=SafetyError)
+                       PrWaitError=PrWaitError, SafetyError=SafetyError,
+                       discard_thread_message_claim=discard_thread_message_claim)
 
     def posts(self):
         return [call.kwargs["text"] for call in self.slack.chat_postMessage.call_args_list]
@@ -896,6 +960,15 @@ class TakePrWaitTest(unittest.TestCase):
         # The CLI as an agent could run it: its environment claims another thread and person.
         with mock.patch.dict(os.environ, env, clear=True):
             append_claim_request(str(self.workspace.pr_wait_claim_file), "wait", PR)
+
+    def test_a_claim_no_turn_end_took_is_dropped_with_a_note(self):
+        self.ns["_drop_pr_wait_claim"](self.workspace, "C1", "7.1")
+        self.assertEqual([], self.posts(), "no claim, no note")
+        self.request({})
+        self.ns["_drop_pr_wait_claim"](self.workspace, "C1", "7.1")
+        self.assertFalse(os.path.lexists(self.workspace.pr_wait_claim_file))
+        self.assertEqual([pr_waits.PR_WAIT_DROPPED], self.posts())
+        self.assertEqual({}, self.store.waits())
 
     def test_a_spoofed_environment_cannot_aim_a_wait_at_another_thread_or_person(self):
         self.request({"CLAUDE_CHANNEL_ID": "C9", "CLAUDE_THREAD_TS": "8.1", "CARGO_CHIEF_CURRENT_USER": "UOTHER"})
@@ -1029,8 +1102,8 @@ class EnvelopeAndPromptTest(unittest.TestCase):
         source = Path(review_turn.BOT).read_text(encoding="utf-8")
         self.assertIn("harness_chained = bool(handoff_from or review_notice or peer_turn or thread_message)", source)
         self.assertEqual(2, source.count("wait_requests = _take_pr_wait("))
-        self.assertEqual(4, source.count("discard_thread_message_claim(workspace.pr_wait_claim_file)")
-                         + source.count("discard_thread_message_claim(session.workspace.pr_wait_claim_file)"))
+        self.assertEqual(4, source.count("_drop_pr_wait_claim(workspace, ")
+                         + source.count("_drop_pr_wait_claim(session.workspace, "))
         self.assertNotIn("CLAUDE_THREAD_TS", Path(pr_waits.__file__).read_text(encoding="utf-8").split(
             "def _read_claim_requests")[1].split("def list_waits_text")[0], "registration never reads the env")
 

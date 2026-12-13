@@ -2435,7 +2435,9 @@ def _build_harness_prompt(
         "review, merges or closes, hits a merge conflict, finishes its checks, or changes draft state, and "
         "tells the person if it sits unchanged for a day. The wait ends when the PR merges or closes; "
         "--unwait-pr <PR URL> ends it sooner and --list-pr-waits lists this thread's waits. At most five "
-        "per thread."
+        "per thread. Only a turn a person started can register or end one; in a turn home-base started "
+        "(a PR wake, thread message, handoff, review notice, peer or restart turn) do not run them, since "
+        "a wait already registered stays armed."
         + (handoff_prompt(handoff_claim_file) if handoff_claim_file else "")
         + (thread_message_prompt(thread_message_claim_file) if thread_message_claim_file else "")
     )

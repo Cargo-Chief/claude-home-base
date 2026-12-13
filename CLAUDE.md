@@ -140,13 +140,16 @@ preflight. Keep broadly useful transport improvements separable so they can be p
 - A PR wait (`pr_waits.py`, thread-wake plan phase 3) wakes a thread when a PR it registered with
   `--wait-pr` changes. The coupled pieces:
   - the claim (`pr-wait.json`, `ThreadWorkspace.pr_wait_claim_file`, `CARGO_CHIEF_PR_WAIT_FILE`, written
-    by `append_claim_request` for `--wait-pr`/`--unwait-pr`), discarded at both turn starts, by `stop`
-    and by the Codex runner beside every thread-message discard, and taken by `_take_pr_wait` beside
+    by `append_claim_request` for `--wait-pr`/`--unwait-pr` under `pr-wait.json.lock`), dropped with a
+    thread note by `_drop_pr_wait_claim` at both turn starts, by `stop` and by the Codex runner beside
+    every thread-message discard, and taken by `_take_pr_wait` beside
     both `_take_thread_message` calls with the same conditions (`source_refusal`, `chained` from
     `harness_chained or restart_resume`: a new harness turn kind is covered once it joins
     `harness_chained`). `_apply_pr_wait_requests` (from `start_claims`) registers for the turn's own
-    channel, thread and person; nothing reads the environment for that. Cooperative sessions only, like
-    the thread-message claim;
+    channel, thread and person through `register_wait`/`unregister_wait`; nothing reads the environment
+    for that. Cooperative sessions only, like the thread-message claim;
+  - `--list-pr-waits` (`list_waits_text`), the one read-only path that still names its thread from the
+    environment; nothing it returns is acted on;
   - in-flight wakes (`_dispatch` moves kinds to `inflight` before calling wake, `finish_wake` in
     `_run_pr_wake`'s `finally`, `recover` at startup, which also releases an unposted stale note);
   - the room retry: `_start_pr_wake` returns `failed_room`, which `_dispatch` matches by name into
