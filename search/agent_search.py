@@ -1077,6 +1077,7 @@ def main(argv=None):
             _run(args, cfg)
     finally:
         release_model()
+    return args.command
 
 
 def _run(args, cfg):
@@ -1104,5 +1105,13 @@ def _run(args, cfg):
         print(json.dumps(result, indent=2))
 
 
+def exit_now():
+    """Skip interpreter teardown: ONNX Runtime threads can spin forever at exit after a finished index."""
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os._exit(0)
+
+
 if __name__ == "__main__":
-    main()
+    if main() in WRITE_COMMANDS:
+        exit_now()

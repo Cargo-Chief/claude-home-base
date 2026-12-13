@@ -63,7 +63,7 @@ class DiaryWatchdogTest(unittest.TestCase):
         (self.home / ".local/share/cargo-chief/identity").mkdir(parents=True)
         self.log = scripts / "diary-cron.log"
 
-    def run_diary(self, claude_mode: str, timeout: int, grace: int) -> tuple[int, str, float]:
+    def run_diary(self, claude_mode: str, timeout: int, grace: int, sample: int = 0) -> tuple[int, str, float]:
         _write(self.home / ".local/bin/claude", CLAUDE_STUBS[claude_mode], executable=True)
         env = {
             "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
@@ -71,6 +71,7 @@ class DiaryWatchdogTest(unittest.TestCase):
             "CARGO_CHIEF_HOME_BASE_DIR": str(self.home_base),
             "DIARY_TIMEOUT_SECONDS": str(timeout),
             "DIARY_KILL_GRACE_SECONDS": str(grace),
+            "DIARY_SAMPLE_SECONDS": str(sample),
         }
         started = time.monotonic()
         result = subprocess.run(
@@ -121,6 +122,35 @@ class DiaryWatchdogTest(unittest.TestCase):
         self.assertIn("TIMEOUT: diary author exited after TERM", log)
         self.assertIn("TIMEOUT: diary author left processes behind; killed them with KILL", log)
         self.assertEqual("", leftover("^sleep 612$"))
+
+    def test_hung_index_step_is_killed_and_fails_the_run(self):
+        # The indexer can finish its work and then never exit; the job must not wait on it forever.
+        _write(self.home_base / "search/agent_identity_search.sh", "#!/bin/bash\nexec sleep 613\n", executable=True)
+        status, log, elapsed = self.run_diary("finishes", timeout=1, grace=2)
+        self.assertEqual(1, status)
+        self.assertIn("TIMEOUT: private identity index sent TERM after 1s", log)
+        self.assertIn("ERROR: private identity indexing failed", log)
+        self.assertNotIn("Diary generation complete.", log)
+        self.assertLess(elapsed, 15)
+        self.assertEqual("", leftover("^sleep 613$"))
+
+    @unittest.skipIf(shutil.which("sample") is None, "macOS sample is required")
+    def test_timeout_records_a_stack_sample_before_killing(self):
+        status, log, _ = self.run_diary("exits_on_term", timeout=1, grace=2, sample=1)
+        self.assertEqual(1, status)
+        self.assertIn("TIMEOUT: diary author stack sample of pid", log)
+        self.assertLess(log.index("stack sample of pid"), log.index("sent TERM"))
+
+    def test_rejects_non_numeric_sample_seconds(self):
+        env = {
+            "PATH": "/usr/bin:/bin", "CARGO_CHIEF_ROOT": str(self.root),
+            "CARGO_CHIEF_HOME_BASE_DIR": str(self.home_base), "DIARY_SAMPLE_SECONDS": "-1",
+        }
+        result = subprocess.run(
+            ["/bin/bash", str(self.script)], env=env, capture_output=True, text=True, timeout=30,
+        )
+        self.assertEqual(2, result.returncode)
+        self.assertIn("non-negative integer", result.stderr)
 
     def test_rejects_non_numeric_timeouts(self):
         _write(self.home / ".local/bin/claude", CLAUDE_STUBS["finishes"], executable=True)

@@ -363,6 +363,26 @@ class CargoChiefSearchPolicyTest(unittest.TestCase):
         self.assertIsNone(search._model)
         collect.assert_called_once_with()
 
+    def test_main_returns_the_command_it_ran(self):
+        with mock.patch.object(search, "load_config", return_value={}), \
+             mock.patch.object(search, "show_status"):
+            self.assertEqual("status", search.main(["status"]))
+
+    def test_exit_now_flushes_then_skips_interpreter_teardown(self):
+        with mock.patch.object(search.os, "_exit") as hard_exit, \
+             mock.patch.object(search.sys, "stdout") as out, \
+             mock.patch.object(search.sys, "stderr") as err:
+            search.exit_now()
+        out.flush.assert_called_once_with()
+        err.flush.assert_called_once_with()
+        hard_exit.assert_called_once_with(0)
+
+    def test_script_entry_hard_exits_only_after_write_commands(self):
+        source = MODULE_PATH.read_text(encoding="utf-8")
+        entry = source[source.index('if __name__ == "__main__":'):]
+        self.assertIn("if main() in WRITE_COMMANDS:", entry)
+        self.assertIn("exit_now()", entry)
+
     def test_model_loading_progress_stays_off_stdout(self):
         fastembed = types.ModuleType("fastembed")
         fastembed.TextEmbedding = lambda name: object()

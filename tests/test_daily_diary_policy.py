@@ -15,7 +15,7 @@ class DailyDiaryPolicyTest(unittest.TestCase):
         self.assertIn('cd "$WORKSPACE_ROOT"', script)
         self.assertIn("--dry-run", script)
         self.assertIn("Identity store validation failed", script)
-        self.assertIn("model_status", script)
+        self.assertIn("step_status", script)
         self.assertIn("promote --root", script)
         self.assertIn("private identity indexing failed", script)
         self.assertIn("umask 077", script)
