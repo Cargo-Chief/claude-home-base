@@ -37,12 +37,12 @@ LOG_FILE="$HOME/scripts/diary-cron.log"
 TIMEOUT="${DIARY_TIMEOUT_SECONDS:-2700}"  # 45 minutes — kill the run if it hangs
 KILL_GRACE="${DIARY_KILL_GRACE_SECONDS:-30}"  # seconds between TERM and KILL
 SAMPLE_SECONDS="${DIARY_SAMPLE_SECONDS:-3}"  # stack sample before a timeout kill; 0 skips it
-if [[ ! "$SAMPLE_SECONDS" =~ ^[0-9]+$ ]]; then
-    echo "DIARY_SAMPLE_SECONDS must be a non-negative integer" >&2
-    exit 2
-fi
 if [[ ! "$TIMEOUT" =~ ^[1-9][0-9]*$ || ! "$KILL_GRACE" =~ ^[1-9][0-9]*$ ]]; then
     echo "DIARY_TIMEOUT_SECONDS and DIARY_KILL_GRACE_SECONDS must be positive integers" >&2
+    exit 2
+fi
+if [[ ! "$SAMPLE_SECONDS" =~ ^(0|[1-9][0-9]?)$ ]] || (( SAMPLE_SECONDS > 30 )); then
+    echo "DIARY_SAMPLE_SECONDS must be an integer from 0 to 30" >&2
     exit 2
 fi
 PIPELINE="$HOME_BASE_DIR/diary_pipeline.py"
@@ -119,15 +119,38 @@ group_alive() {
     kill -0 -- "-$1" 2>/dev/null
 }
 
-# Logs where every process in a hung step's group is stuck, so a timeout leaves its cause behind.
+# Samples the hung step's leader and up to four group members into a private file, in parallel and
+# within a fixed wall clock, so a stuck sampler can never hold up the kill.
 record_stacks() {
+    local phase="$1" leader="$2" out p entry waited=0 samplers=()
     command -v sample >/dev/null 2>&1 || return 0
     (( SAMPLE_SECONDS > 0 )) || return 0
-    local p
-    for p in $(pgrep -g "$2" 2>/dev/null); do
-        echo "[$DATE] TIMEOUT: $1 stack sample of pid $p:" >> "$LOG_FILE"
-        sample "$p" "$SAMPLE_SECONDS" -file /dev/stdout 2>/dev/null | head -n 200 >> "$LOG_FILE"
+    out="$HOME/scripts/diary-stacks-$DATE-${phase// /-}.txt"
+    : > "$out"
+    for p in $(printf '%s\n' "$leader" $(pgrep -g "$leader" 2>/dev/null) | awk '!seen[$0]++' | head -n 5); do
+        sample "$p" "$SAMPLE_SECONDS" -file "$out.$p" >/dev/null 2>&1 &
+        samplers+=("$!:$p")
     done
+    while (( waited < SAMPLE_SECONDS + 20 )); do
+        local busy=0
+        for entry in "${samplers[@]}"; do
+            still_running "${entry%%:*}" && busy=1
+        done
+        (( busy )) || break
+        sleep 1
+        waited=$((waited + 1))
+    done
+    for entry in "${samplers[@]}"; do
+        kill -KILL "${entry%%:*}" 2>/dev/null
+        p="${entry##*:}"
+        if [[ -s "$out.$p" ]]; then
+            { echo "=== pid $p"; cat "$out.$p"; } >> "$out"
+        else
+            echo "=== pid $p: no sample captured" >> "$out"
+        fi
+        rm -f "$out.$p"
+    done
+    echo "[$DATE] TIMEOUT: $phase stack samples of ${#samplers[@]} process(es) written to $out" >> "$LOG_FILE"
 }
 
 # Runs in the background: TERM after TIMEOUT, KILL after KILL_GRACE, and logs what actually happened.
@@ -145,6 +168,10 @@ timeout_watchdog() {
     trap '' TERM
     still_running "$pid" || exit 0
     record_stacks "$phase" "$pid"
+    if ! still_running "$pid"; then
+        echo "[$DATE] TIMEOUT: $phase finished on its own while it was being sampled" >> "$LOG_FILE"
+        exit 0
+    fi
     kill -TERM -- "-$pid" 2>/dev/null
     echo "[$DATE] TIMEOUT: $phase sent TERM after ${TIMEOUT}s" >> "$LOG_FILE"
     while (( waited < KILL_GRACE )) && still_running "$pid"; do

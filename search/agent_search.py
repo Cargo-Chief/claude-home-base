@@ -23,6 +23,7 @@ import sqlite3
 import struct
 import sys
 import time
+import traceback
 from datetime import datetime
 from pathlib import Path
 
@@ -1041,7 +1042,7 @@ def format_results(results):
         print(f"    {snippet}")
 
 
-def main(argv=None):
+def main(argv=None, release=True):
     parser = argparse.ArgumentParser(description="Agent Search")
     parser.add_argument("--config", type=Path, default=CONFIG_PATH, help="Configuration file")
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -1076,8 +1077,8 @@ def main(argv=None):
         with lock:
             _run(args, cfg)
     finally:
-        release_model()
-    return args.command
+        if release:
+            release_model()
 
 
 def _run(args, cfg):
@@ -1105,13 +1106,35 @@ def _run(args, cfg):
         print(json.dumps(result, indent=2))
 
 
-def exit_now():
-    """Skip interpreter teardown: ONNX Runtime threads can spin forever at exit after a finished index."""
-    sys.stdout.flush()
-    sys.stderr.flush()
-    os._exit(0)
+def exit_now(code):
+    """End the process without interpreter teardown, where ONNX Runtime threads can spin forever."""
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.flush()
+        except Exception:
+            pass
+    os._exit(code)
+
+
+def run_script(argv=None):
+    """Script entry: every outcome ends in exit_now, and the model is never torn down in-process."""
+    code = 1
+    try:
+        main(argv, release=False)
+        code = 0
+    except SystemExit as exc:
+        if exc.code is None or isinstance(exc.code, int):
+            code = exc.code or 0
+        else:
+            print(exc.code, file=sys.stderr)
+    except BaseException:
+        try:
+            traceback.print_exc()
+        except Exception:
+            pass
+    finally:
+        exit_now(code)
 
 
 if __name__ == "__main__":
-    if main() in WRITE_COMMANDS:
-        exit_now()
+    run_script()

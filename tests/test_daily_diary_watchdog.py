@@ -138,19 +138,24 @@ class DiaryWatchdogTest(unittest.TestCase):
     def test_timeout_records_a_stack_sample_before_killing(self):
         status, log, _ = self.run_diary("exits_on_term", timeout=1, grace=2, sample=1)
         self.assertEqual(1, status)
-        self.assertIn("TIMEOUT: diary author stack sample of pid", log)
-        self.assertLess(log.index("stack sample of pid"), log.index("sent TERM"))
+        self.assertIn("TIMEOUT: diary author stack samples of", log)
+        self.assertLess(log.index("stack samples of"), log.index("sent TERM"))
+        stacks = list((self.home / "scripts").glob("diary-stacks-*-diary-author.txt"))
+        self.assertEqual(1, len(stacks))
+        self.assertIn("=== pid", stacks[0].read_text(encoding="utf-8"))
+        self.assertEqual([], list((self.home / "scripts").glob("diary-stacks-*.txt.*")))
 
-    def test_rejects_non_numeric_sample_seconds(self):
-        env = {
-            "PATH": "/usr/bin:/bin", "CARGO_CHIEF_ROOT": str(self.root),
-            "CARGO_CHIEF_HOME_BASE_DIR": str(self.home_base), "DIARY_SAMPLE_SECONDS": "-1",
-        }
-        result = subprocess.run(
-            ["/bin/bash", str(self.script)], env=env, capture_output=True, text=True, timeout=30,
-        )
-        self.assertEqual(2, result.returncode)
-        self.assertIn("non-negative integer", result.stderr)
+    def test_rejects_out_of_range_sample_seconds(self):
+        for value in ("-1", "08", "31", "soon"):
+            env = {
+                "PATH": "/usr/bin:/bin", "CARGO_CHIEF_ROOT": str(self.root),
+                "CARGO_CHIEF_HOME_BASE_DIR": str(self.home_base), "DIARY_SAMPLE_SECONDS": value,
+            }
+            result = subprocess.run(
+                ["/bin/bash", str(self.script)], env=env, capture_output=True, text=True, timeout=30,
+            )
+            self.assertEqual(2, result.returncode, value)
+            self.assertIn("from 0 to 30", result.stderr, value)
 
     def test_rejects_non_numeric_timeouts(self):
         _write(self.home / ".local/bin/claude", CLAUDE_STUBS["finishes"], executable=True)
