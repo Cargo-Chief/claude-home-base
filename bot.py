@@ -56,6 +56,7 @@ from cargo_chief_safety import (
     build_codex_command,
     build_codex_prompt,
     build_codex_review_prompt,
+    TOKEN_PERMISSIONS_ENV,
     github_wrapper_path,
     channel_message_action,
     claude_owner_env,
@@ -164,6 +165,29 @@ from thread_message import (
     target_refusal as thread_message_target_refusal,
     target_thread_text,
     thread_message_turn_text,
+)
+from pr_waits import (
+    CHECKS_PERMISSIONS,
+    PR_WAKE_LIMIT,
+    PR_WAIT_DROPPED,
+    READ_PERMISSIONS,
+    PrEventListener,
+    PrWaitError,
+    PrWaitMonitor,
+    PrWaitStore,
+    append_claim_request as append_pr_wait_request,
+    consume_claim_requests as consume_pr_wait_claim,
+    events_enabled as pr_wait_events_enabled,
+    format_wait_audit,
+    format_wake_audit,
+    list_waits_text,
+    lookup_snapshot,
+    register_wait,
+    source_refusal as pr_wait_source_refusal,
+    unregister_wait,
+    wake_idle_text,
+    wake_items_text,
+    wake_turn_text,
 )
 from process_control import close_process_tree, stop_process_tree
 from slack_transport import NoUnfurlMixin, RecentEvents
@@ -1217,6 +1241,7 @@ def _spawn_claude_process(
         proc_env["CARGO_CHIEF_PARKING_CLAIM_FILE"] = str(workspace.parking_claim_file)
         proc_env["CARGO_CHIEF_HANDOFF_CLAIM_FILE"] = str(workspace.handoff_claim_file)
         proc_env["CARGO_CHIEF_THREAD_MESSAGE_FILE"] = str(workspace.thread_message_claim_file)
+        proc_env["CARGO_CHIEF_PR_WAIT_FILE"] = str(workspace.pr_wait_claim_file)
     proc_env["CARGO_CHIEF_THREAD_WORK_DIR"] = str(workspace.path)
     proc_env["CARGO_CHIEF_ROOT"] = str(policy.root)
     proc_env["CARGO_CHIEF_OWNER_PROVIDER"] = "claude"
@@ -2680,6 +2705,7 @@ def _run_openai_fallback(
             pass
     discard_handoff_claim(workspace.handoff_claim_file)
     discard_thread_message_claim(workspace.thread_message_claim_file)
+    _drop_pr_wait_claim(workspace, channel, thread_ts)
     cleanup_stale_delegate_pid(workspace.delegate_pid_file)
     bundle = resolve_thread_bundle(workspace)
     cwd = bundle or workspace.path
@@ -2717,6 +2743,7 @@ def _run_openai_fallback(
         "CARGO_CHIEF_PARKING_CLAIM_FILE": str(workspace.parking_claim_file),
         "CARGO_CHIEF_HANDOFF_CLAIM_FILE": str(workspace.handoff_claim_file),
         "CARGO_CHIEF_THREAD_MESSAGE_FILE": str(workspace.thread_message_claim_file),
+        "CARGO_CHIEF_PR_WAIT_FILE": str(workspace.pr_wait_claim_file),
         "CARGO_CHIEF_ROOT": str(policy.root),
         "CARGO_CHIEF_DELEGATION_REQUEST_FILE": str(workspace.delegation_request_file),
         "CARGO_CHIEF_IMPLEMENTATION_CLAIM_FILE": str(workspace.implementation_claim_file),
@@ -2884,6 +2911,7 @@ def _run_openai_fallback(
         # A stopped, failed, escalated or withheld turn does not hand off or message another thread.
         discard_handoff_claim(workspace.handoff_claim_file)
         discard_thread_message_claim(workspace.thread_message_claim_file)
+        _drop_pr_wait_claim(workspace, channel, thread_ts)
 
     audit_logger.info(
         "FALLBACK_INTERACTION | PROVIDER:openai | MODEL:%s | EFFORT:%s | USER:%s | CHANNEL:%s "
@@ -4024,6 +4052,7 @@ def process_message_async(
         restart_resume=None if limit_resume else (restart_resume or {}).get("at"),
         turn_limit_resume=(restart_resume or {}).get("at") if limit_resume else None,
         thread_message_from=(thread_message or {}).get("message_from"),
+        pr_wake=(thread_message or {}).get("pr_wake"),
     )
     text = f"{build_review_task(review_admission.pr, room_policy.root, review_admission.plan)}\n\n{envelope}" if review else prefix + envelope
 
@@ -4157,8 +4186,7 @@ def process_message_async(
             _register_quick_cancel(thread_ts, quick_cancel, add=False)
         if quick_cancel.is_set():
             _clear_eyes(reaction_channel, reaction_msg_ts)
-            audit_logger.info("THREAD_MESSAGE | CHANNEL:%s | FROM:%s | TO:%s | OUTCOME:stopped",
-                              channel, thread_message["message_from"], thread_ts)
+            _audit_notice(channel, thread_ts, thread_message, "stopped")
             return True
         return False
 
@@ -4192,6 +4220,7 @@ def process_message_async(
         handoff_request = None
         handoff_source = None
         message_request = None
+        wait_requests = None
         # One provider works a thread at a time; a Claude work turn holds this lock while it runs.
         held_thread_lock = None
         # Set by a hard-limit stop that home-base continues; started once the locks are released.
@@ -4231,6 +4260,11 @@ def process_message_async(
                     )
                     handoff_source = fallback_workspace
                     message_request = _take_thread_message(
+                        fallback_workspace, user_id=user_id, channel=channel, thread_ts=thread_ts,
+                        review=review, chained=harness_chained or bool(restart_resume),
+                        forwarded=bool(forward),
+                    )
+                    wait_requests = _take_pr_wait(
                         fallback_workspace, user_id=user_id, channel=channel, thread_ts=thread_ts,
                         review=review, chained=harness_chained or bool(restart_resume),
                         forwarded=bool(forward),
@@ -4402,6 +4436,7 @@ def process_message_async(
                         cleanup_stale_delegate_pid(session.workspace.delegate_pid_file)
                         discard_handoff_claim(session.workspace.handoff_claim_file)
                         discard_thread_message_claim(session.workspace.thread_message_claim_file)
+                        _drop_pr_wait_claim(session.workspace, channel, thread_ts)
                         discard_handoff_claim(bundle_release_file(session.workspace.bundle_claim_file))
 
                     _journal_running("claude")
@@ -4534,7 +4569,8 @@ def process_message_async(
                                     resume_only=True,
                                 )
                         except _NoLiveSession:
-                            note = (THREAD_MESSAGE_LIMIT if thread_message else
+                            note = (PR_WAKE_LIMIT if (thread_message or {}).get("pr_wake") else
+                                    THREAD_MESSAGE_LIMIT if thread_message else
                                     REVIEW_REFUSED_LIMIT.format(pr=review_notice["pr"], reason=review_notice["refused"])
                                     if review_notice.get("refused") else REVIEW_NOTICE_LIMIT.format(pr=review_notice["pr"]))
                             all_texts.append(note)
@@ -4589,6 +4625,11 @@ def process_message_async(
                         )
                         handoff_source = handoff_workspace
                         message_request = _take_thread_message(
+                            handoff_workspace, user_id=user_id, channel=channel, thread_ts=thread_ts,
+                            review=review, chained=harness_chained or bool(restart_resume),
+                            forwarded=bool(forward), stopped=stopped, senders=len(session.turn_senders),
+                        )
+                        wait_requests = _take_pr_wait(
                             handoff_workspace, user_id=user_id, channel=channel, thread_ts=thread_ts,
                             review=review, chained=harness_chained or bool(restart_resume),
                             forwarded=bool(forward), stopped=stopped, senders=len(session.turn_senders),
@@ -4737,6 +4778,10 @@ def process_message_async(
             _start_thread_message(
                 message_request, user_id=user_id, channel=channel, channel_type=channel_type, source_thread=thread_ts,
             )
+        if wait_requests:
+            # The lookups call GitHub; the turn's own thread does not wait for them.
+            threading.Thread(target=_apply_pr_wait_requests, args=(wait_requests, user_id, channel, thread_ts),
+                             daemon=True).start()
 
     # If Claude decided not to respond (channel messages only), stay silent
     if skip_detected:
@@ -4831,6 +4876,75 @@ def _take_thread_message(
             logger.warning(f"Could not post the thread message refusal in {thread_ts}: {type(post_exc).__name__}")
         return None
     return request
+
+
+def _take_pr_wait(
+    workspace: ThreadWorkspace, *, user_id: str, channel: str, thread_ts: str, **conditions,
+) -> list[dict] | None:
+    """Consume the turn's PR wait claim; return its requests when this turn may register waits.
+
+    The claim lives in the thread workspace the harness owns, so the thread, room and person are this
+    turn's, never the environment's.
+    """
+    try:
+        requests = consume_pr_wait_claim(workspace.pr_wait_claim_file)
+        if requests is None:
+            return None
+        refusal = pr_wait_source_refusal(**conditions)
+        if refusal:
+            raise SafetyError(refusal)
+    except SafetyError as exc:
+        audit_logger.warning("PR_WAIT | CHANNEL:%s | THREAD:%s | USER:%s | OUTCOME:refused_source | REASON:%s",
+                             channel, thread_ts, user_id, str(exc))
+        _pr_wait_post(channel, thread_ts, f"PR wait not registered: {exc}")
+        return None
+    return requests
+
+
+def _drop_pr_wait_claim(workspace: ThreadWorkspace, channel: str, thread_ts: str) -> None:
+    """Discard a PR wait claim no turn end took, and say so: the CLI promised the thread an outcome."""
+    claim = workspace.pr_wait_claim_file
+    if not os.path.lexists(claim):
+        return
+    discard_thread_message_claim(claim)
+    audit_logger.info(format_wait_audit(channel=channel, thread=thread_ts, pr=None, outcome="dropped"))
+    _pr_wait_post(channel, thread_ts, PR_WAIT_DROPPED)
+
+
+def _apply_pr_wait_requests(requests: list[dict], user_id: str, channel: str, thread_ts: str) -> None:
+    """Register or remove the turn's waits for its own thread and person, then say what happened.
+
+    One turn's requests apply at a time, so a later turn's --unwait-pr cannot overtake an earlier lookup.
+    """
+    with _pr_wait_apply_lock:
+        _apply_pr_wait_requests_locked(requests, user_id, channel, thread_ts)
+
+
+def _apply_pr_wait_requests_locked(requests: list[dict], user_id: str, channel: str, thread_ts: str) -> None:
+    lines = []
+    for request in requests:
+        pr = request["pr"]
+        try:
+            if not _pr_wait_room_ok(channel, thread_ts, user_id):
+                raise PrWaitError("refused_room", "this thread is not a work thread for you")
+            if request["action"] == "unwait":
+                removed = unregister_wait(pr, channel=channel, thread=thread_ts, store=_pr_waits,
+                                          audit=audit_logger.info)
+                lines.append(f"Stopped waiting on PR {pr}." if removed else f"This thread was not waiting on PR {pr}.")
+                continue
+            outcome = register_wait(pr, channel=channel, thread=thread_ts, user=user_id, store=_pr_waits,
+                                    lookup=_pr_wait_snapshot, audit=audit_logger.info)
+            lines.append(f"Waiting on PR {pr}; this thread wakes when it changes." if outcome == "registered"
+                         else f"Already waiting on PR {pr}; its quiet clock restarted.")
+        except PrWaitError as exc:
+            if exc.outcome == "refused_room":
+                audit_logger.info(format_wait_audit(channel=channel, thread=thread_ts, pr=pr, outcome=exc.outcome))
+            lines.append(f"PR wait for {pr} not registered: {exc}")
+        except Exception as exc:
+            logger.warning(f"PR wait request failed in {thread_ts}: {type(exc).__name__}")
+            lines.append(f"PR wait for {pr} not registered: {type(exc).__name__}")
+    if lines:
+        _pr_wait_post(channel, thread_ts, "\n".join(lines))
 
 
 MAX_MEMBER_PAGES = 20
@@ -5232,8 +5346,8 @@ def _thread_record_names(thread: str, channel: str, person: str, *, codex: bool)
 def _thread_message_room(channel: str, thread: str, channel_type: str, person: str) -> bool:
     """A room a thread message may reach: a notice room, or this person's own 1:1 DM with the agent.
 
-    Only thread messages use the DM rule; review notices keep `_notice_room`. A configured room is decided
-    by its entry alone, so a review-only entry never passes as a DM.
+    Only thread messages and PR waits (`_pr_wait_room_ok`) use the DM rule; review notices keep
+    `_notice_room`. A configured room is decided by its entry alone, so a review-only entry never passes as a DM.
     """
     if _notice_room(channel, thread):
         return True
@@ -5420,6 +5534,7 @@ def _maybe_stop_from_message(event: dict) -> bool:
         # A stopped turn does not hand off or release: drop those claims now.
         discard_handoff_claim(workspace.handoff_claim_file)
         discard_thread_message_claim(workspace.thread_message_claim_file)
+        _drop_pr_wait_claim(workspace, event.get("channel", ""), thread_ts)
         discard_handoff_claim(bundle_release_file(workspace.bundle_claim_file))
         with _live_sessions_lock:
             _handoff_stops.add(thread_ts)
@@ -5681,7 +5796,9 @@ THREAD_MESSAGE_LIMIT = (
 
 
 def _notice_idle_text(review_notice: dict) -> str:
-    """The note left when a notice (or a thread message) cannot wake the thread."""
+    """The note left when a notice (a thread message, or a PR wake) cannot wake the thread."""
+    if review_notice.get("pr_wake"):
+        return wake_idle_text(review_notice["pr_wake"])
     if review_notice.get("message_from"):
         return THREAD_MESSAGE_IDLE
     if review_notice.get("refused"):
@@ -5690,14 +5807,23 @@ def _notice_idle_text(review_notice: dict) -> str:
     return REVIEW_NOTICE_IDLE.format(pr=review_notice["pr"])
 
 
-def _post_notice_idle(channel: str, thread: str, review_notice: dict, outcome: str) -> None:
-    """Audit why a notice (or a thread message) could not resume the thread, and leave it the idle note."""
-    if review_notice.get("message_from"):
+def _audit_notice(channel: str, thread: str, review_notice: dict, outcome: str) -> None:
+    """One audit line for a notice, a thread message or a PR wake, by its kind."""
+    if review_notice.get("pr_wake"):
+        for item in review_notice["pr_wake"]:
+            audit_logger.info(format_wake_audit(channel=channel, thread=thread, pr=item["pr"], source="turn",
+                                                kinds=item["kinds"], outcome=outcome))
+    elif review_notice.get("message_from"):
         audit_logger.info("THREAD_MESSAGE | CHANNEL:%s | FROM:%s | TO:%s | OUTCOME:%s",
                           channel, review_notice["message_from"], thread, outcome)
     else:
         audit_logger.info("REVIEW_NOTICE | CHANNEL:%s | THREAD:%s | PR:%s | OUTCOME:%s",
                           channel, thread, review_notice["pr"], outcome)
+
+
+def _post_notice_idle(channel: str, thread: str, review_notice: dict, outcome: str) -> None:
+    """Audit why a notice (a thread message, or a PR wake) could not resume the thread, and leave it the idle note."""
+    _audit_notice(channel, thread, review_notice, outcome)
     try:
         slack_client.chat_postMessage(channel=channel, thread_ts=thread, text=_notice_idle_text(review_notice))
     except Exception as exc:
@@ -5881,6 +6007,176 @@ _review_requests = ReviewRequestHandler(
     notices=_review_notices,
     start_notice=_start_review_notice,
 )
+
+
+# ---------------------------------------------------------------------------
+# PR waits (thread-wake plan phase 3): wake a thread when a PR it registered changes
+# ---------------------------------------------------------------------------
+
+_pr_waits = PrWaitStore(STATE_DIR / "pr-waits.json")
+_pr_wait_apply_lock = threading.Lock()
+
+
+def _pr_wait_env(permissions: dict) -> dict:
+    """A read-only GitHub token request with no AWS identity or Slack secrets."""
+    child = review_turn_env(claude_owner_env(os.environ))
+    child[TOKEN_PERMISSIONS_ENV] = json.dumps(permissions, separators=(",", ":"))
+    return child
+
+
+def _pr_wait_self_login(config: dict) -> str:
+    try:
+        return peer_review_config(config).self_github_login
+    except SafetyError:
+        return ""
+
+
+def _pr_wait_gh(channel: str, user: str) -> tuple[list[str], dict, str]:
+    """The GitHub wrapper prefix, read-only child environment and cwd for the wait's room."""
+    root = resolve_room_policy(_load_model_config(), channel, user).root
+    return [sys.executable, str(github_wrapper_path(root)), "--"], _pr_wait_env(READ_PERMISSIONS), str(root)
+
+
+def _pr_wait_snapshot(pr: str, channel: str, user: str) -> dict:
+    prefix, child, cwd = _pr_wait_gh(channel, user)
+    return lookup_snapshot(pr, prefix=prefix, env=child, checks_env=_pr_wait_env(CHECKS_PERMISSIONS), cwd=cwd,
+                           self_login=_pr_wait_self_login(_load_model_config()))
+
+
+def _pr_wait_channel_type(channel: str) -> str:
+    return "im" if channel.startswith("D") else "channel"
+
+
+def _pr_wait_room_ok(channel: str, thread: str, user: str) -> bool:
+    try:
+        return _thread_message_room(channel, thread, _pr_wait_channel_type(channel), user)
+    except SafetyError:
+        return False
+
+
+def _pr_wait_post(channel: str, thread: str, text: str) -> bool:
+    try:
+        slack_client.chat_postMessage(channel=channel, thread_ts=thread, text=text)
+        return True
+    except Exception as exc:
+        logger.warning(f"Could not post a PR wait note in {thread}: {type(exc).__name__}")
+        return False
+
+
+def _start_pr_wake(channel: str, thread: str, person: str, items: list[dict]) -> str:
+    """Wake the waiting thread as its registered person: its live session, else its recorded Codex or
+    Claude session, else an idle note. Returns the outcome; ``busy`` and ``failed_*`` keep the change pending.
+
+    The same target rules as a thread message: a work room (or the person's own DM), a session record
+    naming this channel and person, and the person still allowed. The turn is an operator, never an
+    approver, and cannot hand off, message another thread or register a wait.
+    """
+    if _thread_busy(channel, thread):
+        return "busy"
+    channel_type = _pr_wait_channel_type(channel)
+    pr_wake = {"pr_wake": items, "room_user": person}
+    try:
+        allowed = AuthorityPolicy.from_env().allows(person)
+    except SafetyError:
+        allowed = False
+    work_room = _pr_wait_room_ok(channel, thread, person)
+    if not work_room:
+        # Slack can fail the DM check transiently; the monitor retries and ends the wait after a few.
+        return "failed_room"
+    on_codex, record = _thread_resume_target(thread)
+    # The thread both registered the wait and is woken, so there is no separate source thread; the
+    # registering turn was checked when its claim was taken, and the record must still name its person.
+    code = thread_message_target_refusal(
+        source_thread="", target_thread=thread, channel=channel, work_room=True, record=record,
+        person=person, person_allowed=allowed, limit_paused=on_codex and _limit_paused(),
+    )
+    session = None if code else _live_session_for(thread, channel)
+    if not code and session is not None and session.user_id != person:
+        code = "other_person"
+    if code:
+        try:
+            slack_client.chat_postMessage(channel=channel, thread_ts=thread, text=wake_idle_text(items))
+        except Exception as exc:
+            return f"failed_{type(exc).__name__}"
+        return f"idle_{code}"
+    if session is not None:
+        _pin_waking(session)
+    elif not on_codex:
+        pr_wake["resume_claude"] = record["session_id"]
+    try:
+        posted = slack_client.chat_postMessage(channel=channel, thread_ts=thread, text=wake_items_text(items))["ts"]
+    except Exception as exc:
+        if session is not None:
+            _unpin_waking(session)
+        return f"failed_{type(exc).__name__}"
+    event = {
+        "type": "pr_wake",
+        "user": person,
+        "channel": channel,
+        "channel_type": channel_type,
+        "thread_ts": thread,
+        "ts": posted,
+        "text": wake_turn_text(items),
+    }
+    threading.Thread(target=_run_pr_wake, args=(event, pr_wake, session), daemon=True).start()
+    return "woken_live" if session is not None else "woken_codex" if on_codex else "woken_resumed"
+
+
+def _run_pr_wake(event: dict, pr_wake: dict, woken: "LiveSession | None") -> None:
+    channel, thread = event.get("channel", ""), event.get("thread_ts", "")
+    try:
+        # Rides the thread-message wake path: same target rules, operator authority, no chains.
+        process_message_async(event, thread_message=pr_wake)
+    except Exception as exc:
+        logger.error(f"PR wake turn failed in {thread}: {type(exc).__name__}")
+        _audit_notice(channel, thread, pr_wake, f"error_{type(exc).__name__}")
+        _pr_wait_post(channel, thread, wake_idle_text(pr_wake["pr_wake"]))
+    finally:
+        if woken is not None:
+            _unpin_waking(woken)
+        try:
+            _pr_wait_monitor.finish_wake(thread, pr_wake["pr_wake"])
+        except Exception as exc:
+            logger.warning(f"Could not finish a PR wake in {thread}: {type(exc).__name__}")
+
+
+def _pr_event_command(pr: str) -> tuple[list[str], dict, str] | None:
+    """The wrapper prefix for a PR's event listener, from any wait on it."""
+    for entry in _pr_waits.waits().values():
+        if entry.get("pr") == pr:
+            try:
+                return _pr_wait_gh(entry.get("channel", ""), entry.get("user", ""))
+            except SafetyError:
+                return None
+    return None
+
+
+_pr_wait_monitor = PrWaitMonitor(
+    _pr_waits,
+    lookup=lambda entry: _pr_wait_snapshot(entry["pr"], entry.get("channel", ""), entry.get("user", "")),
+    thread_busy=_thread_busy,
+    wake=_start_pr_wake,
+    post=_pr_wait_post,
+    room_ok=_pr_wait_room_ok,
+    audit=audit_logger.info,
+)
+_pr_event_listener = PrEventListener(command=_pr_event_command, on_event=_pr_wait_monitor.request_poll)
+_pr_wait_monitor.on_end = _pr_event_listener.stop
+
+
+def _pr_wait_loop() -> None:
+    """Listen (when enabled), poll, escalate and dispatch; an event only brings the next tick forward."""
+    while not _shutting_down.is_set():
+        try:
+            _pr_event_listener.reconcile(_pr_wait_monitor.active_prs(),
+                                         pr_wait_events_enabled(_load_model_config()))
+        except Exception as exc:
+            logger.warning(f"PR event listener reconcile failed: {type(exc).__name__}")
+        try:
+            _pr_wait_monitor.tick()
+        except Exception as exc:
+            logger.warning(f"PR wait tick failed: {type(exc).__name__}")
+        _pr_wait_monitor.wait()
 
 
 # ---------------------------------------------------------------------------
@@ -6535,6 +6831,20 @@ def main():
         "--request-review", metavar="PR_URL", dest="request_review",
         help="Ask the configured peer agent to review this agent's own open Cargo-Chief PR",
     )
+    pr_wait = parser.add_mutually_exclusive_group()
+    pr_wait.add_argument(
+        "--wait-pr", metavar="PR_URL", dest="wait_pr",
+        help="Wake this thread when this Cargo-Chief PR gets a review, merges or closes, conflicts, "
+             "finishes its checks or changes draft state",
+    )
+    pr_wait.add_argument(
+        "--unwait-pr", metavar="PR_URL", dest="unwait_pr",
+        help="Stop waiting on this PR in this thread",
+    )
+    pr_wait.add_argument(
+        "--list-pr-waits", action="store_true", dest="list_pr_waits",
+        help="List this thread's PR waits",
+    )
     parser.add_argument(
         "--session-id", metavar="SESSION_ID", dest="session_id",
         help="Register this Claude session_id as the resume target for replies in this DM thread. Use for cron jobs that DM someone, exit, and want to continue where they left off when the person replies.",
@@ -6554,6 +6864,21 @@ def main():
         return
     if args.list_bundles:
         print(_list_bundles_text(os.environ, time.time()))
+        return
+    if args.wait_pr is not None or args.unwait_pr is not None:
+        action, url = ("wait", args.wait_pr) if args.wait_pr is not None else ("unwait", args.unwait_pr)
+        try:
+            pr = append_pr_wait_request(os.environ.get("CARGO_CHIEF_PR_WAIT_FILE", ""), action, url)
+        except PrWaitError as exc:
+            raise SystemExit(f"PR wait refused: {exc}") from exc
+        print(f"{'Wait' if action == 'wait' else 'Unwait'} for {pr} requested; home-base applies it to this "
+              "thread when this turn ends and posts the outcome here")
+        return
+    if args.list_pr_waits:
+        try:
+            print(list_waits_text(_pr_waits, os.environ, time.time(), _load_model_config()))
+        except PrWaitError as exc:
+            raise SystemExit(f"PR wait list refused: {exc}") from exc
         return
     if args.request_review is not None:
         try:
@@ -6749,7 +7074,14 @@ def main():
         raise SystemExit(1)
 
     def exit_on_signal(signum, frame):
+        if _shutting_down.is_set():
+            sys.exit(0)  # a second signal while stopping: never wait on the listener lock this thread holds
         _shutting_down.set()
+        try:
+            # Listeners run in their own process groups, so a restart would otherwise orphan them.
+            _pr_event_listener.stop_all()
+        except Exception as exc:
+            logger.warning(f"Could not stop PR event listeners: {type(exc).__name__}")
         sys.exit(0)
 
     signal.signal(signal.SIGTERM, exit_on_signal)
@@ -6786,6 +7118,12 @@ def main():
     threading.Thread(target=_deferred_review_loop, daemon=True).start()
     threading.Thread(target=_reporter_heartbeat, daemon=True).start()
     threading.Thread(target=_docs_fetch_loop, daemon=True).start()
+    try:
+        # A woken turn the restart cut short wakes its thread again; an unconfirmed stale note posts again.
+        _pr_waits.recover()
+    except Exception as exc:
+        logger.warning(f"Could not reset PR wait state at startup: {type(exc).__name__}")
+    threading.Thread(target=_pr_wait_loop, daemon=True).start()
 
     runtime_ready = False
 

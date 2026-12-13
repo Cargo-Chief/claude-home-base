@@ -116,8 +116,8 @@ preflight. Keep broadly useful transport improvements separable so they can be p
     `_claude_notice_user`; only `_notice_record_user` checks `saved_at`). `_thread_record_names` re-checks
     the record inside the turn lock on the live path and after every wait. The room is `_thread_message_room`: `_notice_room`
     or the same 1:1 DM whose counterpart (`_dm_counterpart`, fail closed) is the source person. Use it
-    only on the thread-message path, at start and in `_thread_message_still_admitted`; never widen
-    `_notice_room`, which review notices and eviction also read;
+    only on the thread-message path, at start, in `_thread_message_still_admitted` and in the PR
+    wait's `_pr_wait_room_ok`; never widen `_notice_room`, which review notices and eviction also read;
   - the `thread_message` bypasses in `process_message_async`, which share the notice wake path through
     `notice = review_notice or thread_message` (`resume_claude`, `existing_only`, `resume_only`,
     `notice_on_codex`, `woken`, the slot wait with `_thread_message_still_admitted`), plus its own
@@ -137,6 +137,38 @@ preflight. Keep broadly useful transport improvements separable so they can be p
   No chains holds against cooperative sessions only: every session shares one Unix user, so one can plant
   another thread's claim (the same limit as `handoff-claim.json` and the bot token, CN-9838). The target
   checks are the bound. Change them together. See README
+- A PR wait (`pr_waits.py`, thread-wake plan phase 3) wakes a thread when a PR it registered with
+  `--wait-pr` changes. The coupled pieces:
+  - the claim (`pr-wait.json`, `ThreadWorkspace.pr_wait_claim_file`, `CARGO_CHIEF_PR_WAIT_FILE`, written
+    by `append_claim_request` for `--wait-pr`/`--unwait-pr` under `pr-wait.json.lock`), dropped with a
+    thread note by `_drop_pr_wait_claim` at both turn starts, by `stop` and by the Codex runner beside
+    every thread-message discard, and taken by `_take_pr_wait` beside
+    both `_take_thread_message` calls with the same conditions (`source_refusal`, `chained` from
+    `harness_chained or restart_resume`: a new harness turn kind is covered once it joins
+    `harness_chained`). `_apply_pr_wait_requests` (from `start_claims`) registers for the turn's own
+    channel, thread and person through `register_wait`/`unregister_wait`; nothing reads the environment
+    for that. Cooperative sessions only, like the thread-message claim;
+  - `--list-pr-waits` (`list_waits_text`), the one read-only path that still names its thread from the
+    environment; nothing it returns is acted on;
+  - in-flight wakes (`_dispatch` moves kinds to `inflight` before calling wake, `finish_wake` in
+    `_run_pr_wake`'s `finally`, `recover` at startup, which also releases an unposted stale note);
+  - the room retry: `_start_pr_wake` returns `failed_room`, which `_dispatch` matches by name into
+    `_room_failed` (`ROOM_RETRIES`, `ended_room`); rename them together;
+  - shutdown: `exit_on_signal` calls `PrEventListener.stop_all`, since listeners run in their own
+    process groups;
+  - `PrWaitMonitor` (poll, `compare`, stale notes, `_dispatch` with `WAKE_MIN_INTERVAL` and
+    `_thread_busy`) and `PrEventListener` (one subscription and `gh event listen` child per PR, each
+    through the wrapper), both driven by `_pr_wait_loop`;
+  - `_start_pr_wake`, which reuses the thread-message target rules (`thread_message_target_refusal`,
+    `_thread_message_room` via `_pr_wait_room_ok`, `_thread_resume_target`, `_live_session_for`) and
+    runs the turn as `thread_message={"pr_wake": ...}`. Every `thread_message` bypass in
+    `process_message_async` therefore covers it too; the pieces that switch on `pr_wake` are
+    `build_authority_envelope(pr_wake=...)` (operator, never approver), `_audit_notice`,
+    `_notice_idle_text`, the limit note (`PR_WAKE_LIMIT`) and the `pr_wake` prompt line in
+    `_build_harness_prompt`. A new `thread_message` site must not assume `message_from` is set.
+
+  Nothing GitHub wrote reaches a prompt: `snapshot` keeps ids and states, and the listener reads only
+  the event type. See README
 - One provider works a thread at a time. A Codex turn and a non-review Claude turn each hold the
   thread's turn lock (`_openai_turn_lock`) while they run. The Claude path takes it with
   `_take_thread_turn` (non-blocking, then a provider re-check) after its work slot and before any

@@ -58,6 +58,7 @@ FUNCTIONS = (
     "_claude_notice_user", "_notice_record_user", "_post_notice_idle", "_put_session_record",
     "_work_slot_open", "_wait_for_work_slot", "_work_sessions", "_eviction_candidates", "_unresumable_waiters",
     "_notice_still_admitted", "_thread_resume_target", "_pin_waking", "_unpin_waking", "_pinned",
+    "_audit_notice",
 )
 CLASSES = ("_ReviewBusy", "_NoLiveSession", "_CodexReviewDone", "_SessionsFull", "_RerouteAfterTurn")
 PR = "https://github.com/Cargo-Chief/c4/pull/123"

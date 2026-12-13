@@ -804,7 +804,8 @@ class DirectMessageTest(unittest.TestCase):
         self.assertEqual([], turns)
         self.assertIn("OUTCOME:idle", logs.output[-1])
         source = Path(review_turn.BOT).read_text(encoding="utf-8")
-        self.assertEqual(3, source.count("_thread_message_room("), "definition, start and re-check only")
+        self.assertEqual(4, source.count("_thread_message_room("),
+                         "definition, start, re-check and the PR wait room check (_pr_wait_room_ok) only")
 
 
 class ReviewFixTurnTest(unittest.TestCase):
@@ -1172,7 +1173,8 @@ class ReviewFixWiringTest(unittest.TestCase):
         process = self.functions["process_message_async"]
         self.assertIn("harness_chained = bool(handoff_from or review_notice or peer_turn or thread_message)", process)
         self.assertEqual(2, process.count("from_handoff=harness_chained or restart_note"))
-        self.assertEqual(2, process.count("chained=harness_chained or bool(restart_resume)"))
+        # Two thread-message takes and two PR-wait takes.
+        self.assertEqual(4, process.count("chained=harness_chained or bool(restart_resume)"))
 
     def test_log_text_shared_with_thread_messages_is_kind_neutral(self):
         self.assertNotIn("Review hand-back for thread", self.source)
