@@ -363,6 +363,43 @@ class CargoChiefSearchPolicyTest(unittest.TestCase):
         self.assertIsNone(search._model)
         collect.assert_called_once_with()
 
+    def test_exit_now_flushes_then_skips_interpreter_teardown(self):
+        with mock.patch.object(search.os, "_exit") as hard_exit, \
+             mock.patch.object(search.sys, "stdout") as out, \
+             mock.patch.object(search.sys, "stderr") as err:
+            out.flush.side_effect = BrokenPipeError()
+            search.exit_now(3)
+        err.flush.assert_called_once_with()
+        hard_exit.assert_called_once_with(3)
+
+    def run_script_exit_code(self, main_effect):
+        with mock.patch.object(search, "main", side_effect=main_effect) as main, \
+             mock.patch.object(search.os, "_exit") as hard_exit, \
+             contextlib.redirect_stderr(io.StringIO()):
+            search.run_script(["index"])
+        main.assert_called_once_with(["index"], release=False)
+        hard_exit.assert_called_once()
+        return hard_exit.call_args.args[0]
+
+    def test_run_script_hard_exits_zero_after_success(self):
+        self.assertEqual(0, self.run_script_exit_code(None))
+
+    def test_run_script_hard_exits_nonzero_after_an_error(self):
+        self.assertEqual(1, self.run_script_exit_code(RuntimeError("index failed")))
+
+    def test_run_script_keeps_an_argparse_exit_status(self):
+        self.assertEqual(2, self.run_script_exit_code(SystemExit(2)))
+
+    def test_main_can_leave_the_model_for_a_hard_exit(self):
+        search._model = object()
+        try:
+            with mock.patch.object(search, "load_config", return_value={}), \
+                 mock.patch.object(search, "show_status"):
+                search.main(["status"], release=False)
+            self.assertIsNotNone(search._model)
+        finally:
+            search._model = None
+
     def test_model_loading_progress_stays_off_stdout(self):
         fastembed = types.ModuleType("fastembed")
         fastembed.TextEmbedding = lambda name: object()

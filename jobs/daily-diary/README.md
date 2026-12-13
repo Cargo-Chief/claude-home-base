@@ -113,11 +113,21 @@ The live acceptance passes only when the entry exists, the complete identity sto
 the private index refresh succeeds. A model, validation, or indexing failure exits nonzero and logs
 `ERROR`; it must never be reported as a completed diary run.
 
-A run still going after 45 minutes gets TERM, then KILL 30 seconds later if it is still alive.
-Both go to the run's whole process group, so tool commands it started go with it, and anything
-left in the group after the run ends is killed and logged.
+Each step (the diary author, the reviewer and the private index refresh) has its own 45-minute
+limit. A step still going after it gets TERM, then KILL 30 seconds later if it is still alive.
+Both go to the step's whole process group, so tool commands it started go with it, and anything
+left in the group after the step ends is killed and logged.
 The log says which happened: `exited after TERM`, `killed with KILL`, or `still alive after KILL`.
 `DIARY_TIMEOUT_SECONDS` and `DIARY_KILL_GRACE_SECONDS` override the two limits.
+
+Before the TERM, the job samples the hung step's leader and up to four other processes in its group
+with macOS `sample` for `DIARY_SAMPLE_SECONDS` (default 3, 0 skips, at most 30), in parallel and
+within a fixed wall clock. The stacks go to `~/scripts/diary-stacks-<date>-<step>.txt` (mode 0600,
+call stacks and loaded-library paths only), and the log names that file. A step that finishes on
+its own while it is being sampled is logged as such and not killed.
+
+The search indexer ends its process with `os._exit` once a command finishes, without Python's
+interpreter teardown: on one host a finished index spun in that teardown for eight days.
 
 Model prose goes only into the private identity files, not scheduler stdout. The operational log is
 mode 0600, contains process and error status rather than the model's reflective summary, and rotates

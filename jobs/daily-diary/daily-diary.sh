@@ -36,8 +36,13 @@ REVIEW_PROMPT_FILE="$HOME/scripts/diary-review-prompt.md"
 LOG_FILE="$HOME/scripts/diary-cron.log"
 TIMEOUT="${DIARY_TIMEOUT_SECONDS:-2700}"  # 45 minutes — kill the run if it hangs
 KILL_GRACE="${DIARY_KILL_GRACE_SECONDS:-30}"  # seconds between TERM and KILL
+SAMPLE_SECONDS="${DIARY_SAMPLE_SECONDS:-3}"  # stack sample before a timeout kill; 0 skips it
 if [[ ! "$TIMEOUT" =~ ^[1-9][0-9]*$ || ! "$KILL_GRACE" =~ ^[1-9][0-9]*$ ]]; then
     echo "DIARY_TIMEOUT_SECONDS and DIARY_KILL_GRACE_SECONDS must be positive integers" >&2
+    exit 2
+fi
+if [[ ! "$SAMPLE_SECONDS" =~ ^(0|[1-9][0-9]?)$ ]] || (( SAMPLE_SECONDS > 30 )); then
+    echo "DIARY_SAMPLE_SECONDS must be an integer from 0 to 30" >&2
     exit 2
 fi
 PIPELINE="$HOME_BASE_DIR/diary_pipeline.py"
@@ -114,8 +119,42 @@ group_alive() {
     kill -0 -- "-$1" 2>/dev/null
 }
 
+# Samples the hung step's leader and up to four group members into a private file, in parallel and
+# within a fixed wall clock, so a stuck sampler can never hold up the kill.
+record_stacks() {
+    local phase="$1" leader="$2" out p entry waited=0 samplers=()
+    command -v sample >/dev/null 2>&1 || return 0
+    (( SAMPLE_SECONDS > 0 )) || return 0
+    out="$HOME/scripts/diary-stacks-$DATE-${phase// /-}.txt"
+    : > "$out"
+    for p in $(printf '%s\n' "$leader" $(pgrep -g "$leader" 2>/dev/null) | awk '!seen[$0]++' | head -n 5); do
+        sample "$p" "$SAMPLE_SECONDS" -file "$out.$p" >/dev/null 2>&1 &
+        samplers+=("$!:$p")
+    done
+    while (( waited < SAMPLE_SECONDS + 20 )); do
+        local busy=0
+        for entry in "${samplers[@]}"; do
+            still_running "${entry%%:*}" && busy=1
+        done
+        (( busy )) || break
+        sleep 1
+        waited=$((waited + 1))
+    done
+    for entry in "${samplers[@]}"; do
+        kill -KILL "${entry%%:*}" 2>/dev/null
+        p="${entry##*:}"
+        if [[ -s "$out.$p" ]]; then
+            { echo "=== pid $p"; cat "$out.$p"; } >> "$out"
+        else
+            echo "=== pid $p: no sample captured" >> "$out"
+        fi
+        rm -f "$out.$p"
+    done
+    echo "[$DATE] TIMEOUT: $phase stack samples of ${#samplers[@]} process(es) written to $out" >> "$LOG_FILE"
+}
+
 # Runs in the background: TERM after TIMEOUT, KILL after KILL_GRACE, and logs what actually happened.
-# run_model starts the model as its own process group, so signals to -pid reach every descendant.
+# run_guarded starts the step as its own process group, so signals to -pid reach every descendant.
 timeout_watchdog() {
     local phase="$1"
     local pid="$2"
@@ -125,9 +164,14 @@ timeout_watchdog() {
     sleep "$TIMEOUT" &
     sleeper=$!
     wait "$sleeper"
-    # Past the deadline, finish escalating and logging even if run_model's cleanup signals us.
+    # Past the deadline, finish escalating and logging even if run_guarded's cleanup signals us.
     trap '' TERM
     still_running "$pid" || exit 0
+    record_stacks "$phase" "$pid"
+    if ! still_running "$pid"; then
+        echo "[$DATE] TIMEOUT: $phase finished on its own while it was being sampled" >> "$LOG_FILE"
+        exit 0
+    fi
     kill -TERM -- "-$pid" 2>/dev/null
     echo "[$DATE] TIMEOUT: $phase sent TERM after ${TIMEOUT}s" >> "$LOG_FILE"
     while (( waited < KILL_GRACE )) && still_running "$pid"; do
@@ -161,29 +205,43 @@ timeout_watchdog() {
     fi
 }
 
-run_model() {
+# Runs one step (a function that execs its program) under the timeout watchdog.
+run_guarded() {
     local phase="$1"
-    local prompt="$2"
-    # Job control gives the model and the watchdog each their own process group.
+    shift
+    # Job control gives the step and the watchdog each their own process group.
     set -m
-    # exec so the watchdog's TERM reaches claude rather than an intermediate subshell
-    (cd "$WORKSPACE_ROOT" && exec "$HOME_BASE_PYTHON" "$CREDENTIAL_WRAPPER" -- \
-        claude -p --permission-mode auto "$prompt" \
-        >/dev/null 2>> "$LOG_FILE") &
-    local model_pid=$!
-    timeout_watchdog "$phase" "$model_pid" &
+    ("$@") &
+    local step_pid=$!
+    timeout_watchdog "$phase" "$step_pid" &
     local watchdog_pid=$!
     set +m
-    wait "$model_pid" 2>/dev/null
-    local model_status=$?
+    wait "$step_pid" 2>/dev/null
+    local step_status=$?
     kill "$watchdog_pid" 2>/dev/null
     wait "$watchdog_pid" 2>/dev/null
     # Catches a sleeper orphaned when the cancel beat the watchdog's trap.
     kill -TERM -- "-$watchdog_pid" 2>/dev/null
-    if [[ $model_status -ne 0 ]]; then
-        echo "[$DATE] ERROR: $phase exited with status $model_status" >> "$LOG_FILE"
-        return "$model_status"
+    if [[ $step_status -ne 0 ]]; then
+        echo "[$DATE] ERROR: $phase exited with status $step_status" >> "$LOG_FILE"
+        return "$step_status"
     fi
+}
+
+# exec so the watchdog's TERM reaches claude rather than an intermediate subshell
+claude_step() {
+    cd "$WORKSPACE_ROOT" && exec "$HOME_BASE_PYTHON" "$CREDENTIAL_WRAPPER" -- \
+        claude -p --permission-mode auto "$1" \
+        >/dev/null 2>> "$LOG_FILE"
+}
+
+run_model() {
+    run_guarded "$1" claude_step "$2"
+}
+
+index_step() {
+    CARGO_CHIEF_IDENTITY_DIR="$IDENTITY_DIR" exec "$HOME_BASE_DIR/search/agent_identity_search.sh" index \
+        >> "$LOG_FILE" 2>&1
 }
 
 discard_candidates() {
@@ -213,11 +271,9 @@ if ! python3 "$PIPELINE" promote --root "$IDENTITY_DIR" --date "$DATE" >/dev/nul
     exit 1
 fi
 
-CARGO_CHIEF_IDENTITY_DIR="$IDENTITY_DIR" \
-    "$HOME_BASE_DIR/search/agent_identity_search.sh" index \
-    >> "$LOG_FILE" 2>&1 || {
-        echo "[$DATE] ERROR: private identity indexing failed" >> "$LOG_FILE"
-        exit 1
-    }
+if ! run_guarded "private identity index" index_step; then
+    echo "[$DATE] ERROR: private identity indexing failed" >> "$LOG_FILE"
+    exit 1
+fi
 
 echo "[$DATE] Diary generation complete." >> "$LOG_FILE"
