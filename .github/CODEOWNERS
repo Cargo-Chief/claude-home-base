@@ -1,0 +1,3 @@
+# The harness sets the agents' authority, modes and limits, so every change needs the operator's review.
+# Enforced by a code-owner ruleset on develop, master and main (ADR-0021 amendment).
+* @kfranzenCC
