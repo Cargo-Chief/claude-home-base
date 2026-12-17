@@ -13,7 +13,8 @@ Each weekday at 6:00 AM local time, this job posts the agent's status to a team 
   of its child tickets sit in each status (left out when no ticket has an epic parent);
 - what is blocked, including work waiting on a person's answer or test;
 - what is waiting on the operator, with the operator @-mentioned; these items also appear under
-  blocked unless that would push blocked past its 10-item limit.
+  blocked. Each section lists at most 10 items: blocked leaves out operator items first, then the
+  least recently worked, and waiting on the operator keeps its 10 most recently worked.
 
 ## How it works
 
