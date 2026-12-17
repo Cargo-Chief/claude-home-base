@@ -12,8 +12,9 @@ the rule it breaks. Then edit `RUN_DIR_PLACEHOLDER/draft.json` in place:
 - Keep the file valid `daily-status/v3` JSON with the same `schema`, `date`, `covers` and seven
   sections. Item text still carries no URL.
 
-The rules for a public channel are unchanged: no customer, carrier or shipper names, contact
-details, load or account specifics; nothing credential-shaped; no security findings or IAM detail;
-no production data, error contents or incident detail beyond a ticket reference; no quotes from
-conversations. Do not add new items or new claims. Do not edit `review.json`; a fresh check reviews
-the revised draft.
+The rules for a public channel: no customer, carrier or shipper names, contact details, load or
+account specifics; nothing credential-shaped; no security findings or IAM detail; no production
+data, error contents or incident detail beyond a ticket reference; no quotes from conversations;
+and nothing of what a question put to a person asks, quoted or paraphrased, beyond the kind of wait
+(for example an answer, a test, an approval, a decision, a merge or an access grant). Do not add
+new items or new claims. Do not edit `review.json`; a fresh check reviews the revised draft.

@@ -2,14 +2,19 @@
 
 Each weekday at 6:00 AM local time, this job posts the agent's status to a team channel:
 - what it did on the previous working day (Monday's post covers Friday to Sunday);
-- what it finished;
+- what it finished: tickets that reached Testing or later, and deploys and merged PRs for work
+  with no ticket or a ticket at Testing or later. A merged PR whose ticket is still To Do or In
+  Progress is not finished; it is listed as working on (when its thread is active) and blocked
+  (when it waits), and as open but idle when neither holds;
 - what it is working on now: only work whose Slack thread ran a turn in the last 24 hours
   (`ACTIVE_WINDOW_SECONDS`);
 - what is open but idle, with the date it was last worked;
 - the overall status of each epic its named tickets belong to: the epic's own status and how many
   of its child tickets sit in each status (left out when no ticket has an epic parent);
-- what is blocked;
-- what is waiting on the operator, with the operator @-mentioned.
+- what is blocked, including work waiting on a person's answer or test;
+- what is waiting on the operator, with the operator @-mentioned; these items also appear under
+  blocked. Each section lists at most 10 items: blocked leaves out operator items first, then the
+  least recently worked, and waiting on the operator keeps its 10 most recently worked.
 
 ## How it works
 
