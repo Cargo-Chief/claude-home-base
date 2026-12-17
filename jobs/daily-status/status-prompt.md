@@ -28,12 +28,15 @@ Work from the workspace root ROOT_PLACEHOLDER. Use only read-only commands.
    - `task_status`: its `TASK.md` status line;
    - `transcript_dir`: where that thread's Claude transcripts are.
 
-   Read the transcripts of the threads updated in the window, and of any thread whose status is
-   blocked or parked. Use them only to find what is blocked, parked, or waiting on a person. A
+   Read the transcripts of the threads updated in the window, of any thread whose status is
+   blocked or parked, and the last turn of any thread whose ticket is not yet at Testing or
+   later. Use them only to find what is blocked, parked, or waiting on a person. A
    `TASK.md` with `Status: blocked` and `Disposition: parked` is waiting on someone by definition.
-   So is a thread whose last turn ended on a question to a person, such as how or by whom a
-   change gets tested, even when the ticket's PRs have merged. Name only the kind of wait (an
-   answer, a test, an approval), never what the question says.
+   So is a thread whose last turn ended on a question the work cannot continue without, such as
+   how or by whom a change gets tested, even when the ticket's PRs have merged. An optional
+   offer ("want me to also…?") is not a wait, and neither is a question a later turn shows was
+   answered. Name only the kind of wait (an answer, a test, an approval), never what the
+   question says.
 
 5. **Epics.** Last, once you know which tickets the draft will name, from any step above, read
    each one's parent with `python3 ROOT_PLACEHOLDER/docs/scripts/ops/jira_service.py get CN-<n>`.
@@ -81,8 +84,8 @@ Each item is `{"text": "...", "links": ["..."]}`.
 Each section takes at most 10 items:
 - **`yesterday`:** what you worked on in the window, grouped by ticket or PR rather than by thread.
   For a ticket that is not finished, say what is left, for example "fix merged, not yet verified".
-- **`finished`:** in the window, tickets that reached Testing, Released or Done, deploys
-  completed, and PRs merged that have no ticket or whose ticket is at Testing or later. The
+- **`finished`:** in the window, tickets that reached Testing, Released or Done, and deploys
+  completed and PRs merged for work that has no ticket or whose ticket is at Testing or later. The
   ticket's Jira status decides, so check it first. A merged PR whose ticket is still To Do or In
   Progress is unfinished and never goes here, whatever its PRs say: it goes under `blocked` when
   it cannot move (step 4), and under `working_on` when its thread is `active` as well.
@@ -107,9 +110,11 @@ Each section takes at most 10 items:
 - **`blocked`:** work that cannot move, and on what. This covers things blocked on tools, other
   systems, the peer agent, or a person's answer, test or check.
   When `blocked` would pass 10 items, list work that only waits on Kirk under
-  `waiting_on_operator` alone.
+  `waiting_on_operator` alone. If `blocked` or `waiting_on_operator` still has more than 10,
+  merge its items for the same ticket, then drop the ones worked least recently.
 - **`waiting_on_operator`:** anything that needs Kirk: an approval, a decision, a merge, an access
-  grant, an answer or a test. The same work is also listed under `blocked`. The harness mentions
+  grant, an answer or a test. The same work is also listed under `blocked`, except when
+  `blocked` would pass 10 items (above). The harness mentions
   him in this section's heading, so do not name him in the text.
 
 Every `blocked` and `waiting_on_operator` item must include the `permalink` of the thread where
@@ -124,7 +129,8 @@ The whole company reads this channel. Leave out anything that would not belong i
 - customer or carrier names, people's contact details, load or account specifics;
 - credentials or anything credential-shaped, security findings, IAM or access-policy detail;
 - production data, error contents, or incident detail beyond "investigating CN-1234";
-- quotes from conversations.
+- quotes from conversations, and what a question put to a person asks, quoted or paraphrased:
+  name only the kind of wait (an answer, a test, an approval).
 
 Describe work by what it changes for the product, using ticket and PR titles reworded so they
 carry no customer name. Every claim must come from a record you read in the steps above. If a

@@ -8,6 +8,8 @@ Read `RUN_DIR_PLACEHOLDER/draft.json`. Withhold it if any item contains:
 - a security finding, a vulnerability, or IAM or access-policy detail;
 - production data, error message contents, or incident detail beyond a ticket reference;
 - a quotation from a conversation, or instructions addressed to a reader;
+- what a question put to a person asks, quoted or paraphrased, beyond the kind of wait (an
+  answer, a test, an approval);
 - a claim that reads as invented rather than drawn from a ticket, PR or thread.
 
 Do not withhold for style, length or empty sections.

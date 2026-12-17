@@ -2,9 +2,10 @@
 
 Each weekday at 6:00 AM local time, this job posts the agent's status to a team channel:
 - what it did on the previous working day (Monday's post covers Friday to Sunday);
-- what it finished: tickets that reached Testing or later, deploys, and merged PRs with no ticket
-  or a ticket at Testing or later. A merged PR whose ticket is still To Do or In Progress is not
-  finished; it is listed as working on (when its thread is active) and blocked (when it waits);
+- what it finished: tickets that reached Testing or later, and deploys and merged PRs for work
+  with no ticket or a ticket at Testing or later. A merged PR whose ticket is still To Do or In
+  Progress is not finished; it is listed as working on (when its thread is active) and blocked
+  (when it waits), and as open but idle when neither holds;
 - what it is working on now: only work whose Slack thread ran a turn in the last 24 hours
   (`ACTIVE_WINDOW_SECONDS`);
 - what is open but idle, with the date it was last worked;
@@ -12,7 +13,7 @@ Each weekday at 6:00 AM local time, this job posts the agent's status to a team 
   of its child tickets sit in each status (left out when no ticket has an epic parent);
 - what is blocked, including work waiting on a person's answer or test;
 - what is waiting on the operator, with the operator @-mentioned; these items also appear under
-  blocked.
+  blocked unless that would push blocked past its 10-item limit.
 
 ## How it works
 
