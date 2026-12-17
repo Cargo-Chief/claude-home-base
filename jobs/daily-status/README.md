@@ -2,13 +2,14 @@
 
 Each weekday at 6:00 AM local time, this job posts the agent's status to a team channel:
 - what it did on the previous working day (Monday's post covers Friday to Sunday);
-- what it finished;
+- what it finished: tickets that reached Testing or later, not merged PRs whose ticket is still
+  open or waiting on a test or an answer;
 - what it is working on now: only work whose Slack thread ran a turn in the last 24 hours
   (`ACTIVE_WINDOW_SECONDS`);
 - what is open but idle, with the date it was last worked;
 - the overall status of each epic its named tickets belong to: the epic's own status and how many
   of its child tickets sit in each status (left out when no ticket has an epic parent);
-- what is blocked;
+- what is blocked, including work waiting on a person's answer or test;
 - what is waiting on the operator, with the operator @-mentioned.
 
 ## How it works

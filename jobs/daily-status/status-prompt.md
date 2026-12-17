@@ -31,6 +31,9 @@ Work from the workspace root ROOT_PLACEHOLDER. Use only read-only commands.
    Read the transcripts of the threads updated in the window, and of any thread whose status is
    blocked or parked. Use them only to find what is blocked, parked, or waiting on a person. A
    `TASK.md` with `Status: blocked` and `Disposition: parked` is waiting on someone by definition.
+   So is a thread whose last turn ended on a question to a person, such as how or by whom a
+   change gets tested, even when the ticket's PRs have merged. Before you list a ticket as
+   finished, read the last turn of its thread.
 
 5. **Epics.** Last, once you know which tickets the draft will name, from any step above, read
    each one's parent with `python3 ROOT_PLACEHOLDER/docs/scripts/ops/jira_service.py get CN-<n>`.
@@ -77,11 +80,18 @@ Each item is `{"text": "...", "links": ["..."]}`.
 
 Each section takes at most 10 items:
 - **`yesterday`:** what you worked on in the window, grouped by ticket or PR rather than by thread.
-- **`finished`:** PRs merged, tickets moved to Testing or Done, and deploys completed, in the window.
+  For a ticket that is not finished, say what is left, for example "fix merged, not yet verified".
+- **`finished`:** tickets that reached Testing, Released or Done in the window, deploys
+  completed, and merged PRs that have no ticket or whose ticket reached Testing or later. Check
+  each ticket's status in Jira first. A merged PR does not finish its ticket: while the ticket is
+  To Do or In Progress, or its thread waits on a test, a check or an answer, the work is
+  unfinished and never goes here. It goes under `blocked` when it cannot move, under
+  `working_on` when its thread is `active`, and under `idle` only when it is neither.
 - **`working_on`:** only work you are actually moving: work in a thread whose `active` is true.
   Put that thread's `permalink` first in `links`. Being open, assigned, In Progress in Jira, or
   having a bundle or an open PR does not make work active. The harness checks each item's thread
-  link and moves any item without an active thread to `idle`.
+  link and moves any item without an active thread to `idle`. Active work that is now blocked is
+  listed here and under `blocked`.
 - **`idle`:** open work whose thread is not `active`, or that has no thread, and that is not
   blocked or waiting on someone: say what it is and what would move it next, with its thread `permalink` first when it
   has one. The harness appends the date the thread last worked, so do not write a date yourself.
@@ -95,9 +105,10 @@ Each section takes at most 10 items:
   whatever the number of epics; drop the ones whose tickets you worked least recently. Leave the
   list empty when none of your tickets has an epic parent; the harness then leaves the section out.
 - **`blocked`:** work that cannot move, and on what. This covers things blocked on tools, other
-  systems, or the peer agent.
+  systems, the peer agent, or a person's answer, test or check.
 - **`waiting_on_operator`:** anything that needs Kirk: an approval, a decision, a merge, an access
-  grant. The harness mentions him in this section's heading, so do not name him in the text.
+  grant, an answer or a test. Say what he needs to do; the same work also stays under `blocked`.
+  The harness mentions him in this section's heading, so do not name him in the text.
 
 Every `blocked` and `waiting_on_operator` item must include the `permalink` of the thread where
 that work lives, taken from `threads.json`, so the reader can go straight to it and answer there.
