@@ -28,16 +28,15 @@ Work from the workspace root ROOT_PLACEHOLDER. Use only read-only commands.
    - `task_status`: its `TASK.md` status line;
    - `transcript_dir`: where that thread's Claude transcripts are.
 
-   Read the transcripts of the threads updated in the window, of any thread whose status is
-   blocked or parked, and the last turns of any thread with a `bundle` (a bundle is live,
-   unfinished ticket work; its name starts with the ticket key). Use them only to find what is
-   blocked, parked, or waiting on a person. A `TASK.md` with `Status: blocked` and
-   `Disposition: parked` is waiting on someone by definition. So is a thread whose last question
-   to a person is one the work cannot continue without, such as how or by whom a change gets
-   tested, and that no later turn shows was answered, even when the ticket's PRs have merged. An
-   optional offer ("want me to also…?") is not a wait by itself, so look past it to the last
-   question the work needs. Name only the kind of wait (for example an answer, a test, an
-   approval, a decision, a merge or an access grant), never what the question says.
+   Read the transcripts of the threads updated in the window, and of any thread whose status is
+   blocked or parked. Use them only to find what is blocked, parked, or waiting on a person. A
+   `TASK.md` with `Status: blocked` and `Disposition: parked` is waiting on someone by definition.
+   So is a thread whose last question to a person is one the work cannot continue without, such
+   as how or by whom a change gets tested, and that no later turn answered or went on to do the
+   work it was waiting for, even when the ticket's PRs have merged. An optional offer ("want me
+   to also…?") is not a wait by itself, so look past it to the last question the work needs.
+   Name only the kind of wait (for example an answer, a test, an approval, a decision, a merge or
+   an access grant), never what the question says.
 
 5. **Epics.** Last, once you know which tickets the draft will name, from any step above, read
    each one's parent with `python3 ROOT_PLACEHOLDER/docs/scripts/ops/jira_service.py get CN-<n>`.
