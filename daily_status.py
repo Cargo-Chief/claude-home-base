@@ -23,7 +23,9 @@ from cargo_chief_safety import (
     PARKING_TARGET_MAX_BYTES,
     BUNDLE_NAME,
     SafetyError,
+    _owned_by_this_agent,
     _validated_bundle_path,
+    thread_workspace_key,
 )
 from openai_fallback import is_claude_limit_notice
 from thread_handoff import slack_escape
@@ -45,7 +47,7 @@ MAX_TEXT = 240
 MAX_LINKS = 3
 MAX_FILE_BYTES = 64 * 1024
 CHANNEL_ID_RE = re.compile(r"[CG][A-Z0-9]+")
-CHANNEL_OR_DM_RE = re.compile(r"[CGD][A-Z0-9]{7,11}")
+CHANNEL_OR_DM_RE = re.compile(r"[CGD][A-Z0-9]{2,20}")  # the bound cargo_chief_safety uses for permalinks
 USER_ID_RE = re.compile(r"[UW][A-Z0-9]+")
 DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
 # Slack auto-links a URL in plain text, so item text carries none; links go in the links list.
@@ -76,6 +78,7 @@ WITHHELD_TEXT = "Daily status withheld today: its privacy check did not clear th
 LIMIT_TEXT = "Daily status unavailable today: Claude usage limit reached."
 MODEL_OUTPUTS = ("author.out", "review.out", "revise.out", "review-2.out")  # each pass's CLI stdout, written by the status job
 PARKED_TEXT = "Parked; its thread says what it waits on"
+PARKED_MORE_TEXT = "{} more parked threads, oldest updates, not listed"
 PARKED_STATUS_TEXT = "Status: blocked; Disposition: parked"
 # Planted state files must not be able to flood the post.
 MAX_PARKED_ADDED = MAX_ITEMS
@@ -215,16 +218,22 @@ def sort_by_activity(sections: dict[str, list[dict]], threads: list[dict]) -> di
 
 
 def add_parked(sections: dict[str, list[dict]], threads: list[dict]) -> dict[str, list[dict]]:
-    """List under "Blocked" every parked thread the draft left out of that section.
+    """List under "Blocked" every parked thread the draft linked from neither Blocked nor Waiting on.
 
     The parking record decides, not the model: a thread whose TASK.md, or its bundle's, records
-    parked work is blocked whatever the draft says. Added items carry fixed text and the thread link.
+    parked work is listed whatever the draft says. Added items carry fixed text and the thread link.
     """
-    linked = {url for item in sections["blocked"] for url in item["links"]}
-    missing = [t for t in threads if t.get("parked") and t["permalink"] not in linked][:MAX_PARKED_ADDED]
+    linked = {url for key in THREAD_LINK_SECTIONS for item in sections[key] for url in item["links"]}
+    missing = []
+    for thread in threads:
+        if thread.get("parked") and thread["permalink"] not in linked:
+            linked.add(thread["permalink"])
+            missing.append(thread)
     if not missing:
         return sections
-    added = [{"text": PARKED_TEXT, "links": [t["permalink"]]} for t in missing]
+    added = [{"text": PARKED_TEXT, "links": [t["permalink"]]} for t in missing[:MAX_PARKED_ADDED]]
+    if len(missing) > MAX_PARKED_ADDED:
+        added.append({"text": PARKED_MORE_TEXT.format(len(missing) - MAX_PARKED_ADDED), "links": [], "count_only": True})
     return {**sections, "blocked": sections["blocked"] + added}
 
 
@@ -244,7 +253,8 @@ def render(covers: str, sections: dict[str, list[dict]], mention_user: str) -> s
             line = f"• {slack_escape(item['text'])}" + (f" ({links})" if links else "")
             if item.get("note"):
                 line += f" ({item['note']})"
-            if key in THREAD_LINK_SECTIONS and not any(THREAD_URL_RE.match(url) for url in item["links"]):
+            if key in THREAD_LINK_SECTIONS and not item.get("count_only") and not any(
+                    THREAD_URL_RE.match(url) for url in item["links"]):
                 line += f" {NO_THREAD_NOTE}"
             lines.append(line)
     return "\n".join(lines)
@@ -321,11 +331,16 @@ def _task_record(directory: Path | None) -> tuple[str, bool]:
         # The harness's parking check reads the whole file up to this size and refuses larger ones.
         if task.is_symlink() or not task.is_file() or task.stat().st_size > PARKING_TARGET_MAX_BYTES:
             return "", False
-        text = task.read_text(encoding="utf-8", errors="replace")
+        raw = task.read_bytes()
     except OSError:
         return "", False
-    if PARKING_STATUS_LINE.search(text) and PARKING_DISPOSITION_LINE.search(text):
+    try:
+        strict = raw.decode("utf-8")  # the harness reads a parking record as strict UTF-8
+    except UnicodeDecodeError:
+        strict = ""
+    if PARKING_STATUS_LINE.search(strict) and PARKING_DISPOSITION_LINE.search(strict):
         return PARKED_STATUS_TEXT, True
+    text = raw.decode("utf-8", errors="replace")
     for line in text.splitlines()[:80]:
         if line.lower().lstrip("*# -").startswith("status:"):
             return line.strip()[:160], False
@@ -349,12 +364,15 @@ def _bundle_dirs(workspace_root: Path, bundle: object) -> tuple[Path | None, Pat
 
 
 def _thread_task(thread_dir: Path, bundle_dir: Path | None) -> tuple[str, bool]:
-    """The thread's status and whether it is parked: a thread may park in its own TASK.md or its bundle's."""
+    """The thread's status and whether it is parked: a thread may park in its own TASK.md or its bundle's.
+
+    Otherwise a live bundle's status line comes first; it is the record a bound thread maintains.
+    """
     own, own_parked = _task_record(thread_dir)
     bundled, bundle_parked = _task_record(bundle_dir)
     if own_parked or bundle_parked:
         return PARKED_STATUS_TEXT, True
-    return own or bundled, False
+    return bundled or own, False
 
 
 def last_turns(audit_log: Path) -> dict[str, float]:
@@ -399,15 +417,17 @@ def thread_index(
         return threads
     for state_file in base.glob("*/state.json"):
         try:
-            if state_file.is_symlink() or state_file.parent.is_symlink():
+            if state_file.is_symlink() or state_file.parent.is_symlink() or not _owned_by_this_agent(state_file):
                 continue
             state = json.loads(state_file.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
+        except (OSError, ValueError, RecursionError):  # one bad file costs one thread, not the index
             continue
         if not isinstance(state, dict):
             continue
-        permalink = thread_permalink(str(state.get("channel", "")), str(state.get("thread", "")))
-        if not permalink:
+        channel, thread = str(state.get("channel", "")), str(state.get("thread", ""))
+        permalink = thread_permalink(channel, thread)
+        # The harness names each workspace by its key; any other directory is not a thread it made.
+        if not permalink or state_file.parent.name != thread_workspace_key(channel, thread):
             continue
         bundle_path, live_bundle = _bundle_dirs(workspace_root, state.get("bundle"))
         # A session runs in the bundle bound when it started, else in the thread workspace; it keeps that
@@ -415,7 +435,7 @@ def thread_index(
         cwds = [d for d in (bundle_path, state_file.parent) if d]
         task_status, parked = _thread_task(state_file.parent, live_bundle)
         try:
-            updated = float(state.get("updated_at") or state_file.stat().st_mtime)
+            updated = min(float(state.get("updated_at") or state_file.stat().st_mtime), now)
             updated_text = time.strftime("%Y-%m-%d %H:%M", time.localtime(updated))
         except (TypeError, ValueError, OverflowError, OSError):
             continue

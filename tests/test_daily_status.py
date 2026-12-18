@@ -1,14 +1,17 @@
 import hashlib
 import json
+import os
 import re
 import sys
 import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from cargo_chief_safety import thread_workspace_key  # noqa: E402
 from daily_status import (  # noqa: E402
     LIMIT_TEXT,
     UNAVAILABLE_TEXT,
@@ -187,6 +190,8 @@ class DailyStatusTest(_RunDirCase):
             "d": "not json",
         }
         for name, state in entries.items():
+            if isinstance(state, dict) and name in ("a", "b"):
+                name = thread_workspace_key(state["channel"], state["thread"])  # as the harness names them
             (base / name).mkdir(parents=True)
             (base / name / "state.json").write_text(state if isinstance(state, str) else json.dumps(state))
         threads = thread_index(self.root, audit_log=self.root / "no-audit.log")
@@ -199,7 +204,8 @@ class DailyStatusTest(_RunDirCase):
         self.assertTrue(threads[0]["parked"])
         self.assertFalse(threads[1]["parked"])
         self.assertEqual(threads[0]["transcript_dirs"], [
-            "~/.claude/projects/" + re.sub(r"[^A-Za-z0-9-]", "-", str(path)) for path in (bundle, base / "a")])
+            "~/.claude/projects/" + re.sub(r"[^A-Za-z0-9-]", "-", str(path))
+            for path in (bundle, base / thread_workspace_key("C0BTN8L6G7P", "1764000000.123456"))])
         self.assertEqual(len(threads[1]["transcript_dirs"]), 1, "no bundle, workspace only")
         self.assertIsNone(thread_permalink("C1", "not-a-ts"))
         self.assertEqual([t["active"] for t in threads], [False, False], "no audit turns, no activity")
@@ -212,10 +218,10 @@ class ParkedThreadTest(_RunDirCase):
     THREAD = "https://cargochief.slack.com/archives/C0BTN8L6G7P/p1764000000123456"
     OTHER = "https://cargochief.slack.com/archives/C0BTN8L6G7P/p1764000001000001"
 
-    def _thread(self, name, ts, task=None, bundle=None, bundle_task=None):
-        directory = self.root / "work" / "home-base" / name
+    def _thread(self, name, ts, task=None, bundle=None, bundle_task=None, updated_at=2):
+        directory = self.root / "work" / "home-base" / thread_workspace_key("C0BTN8L6G7P", ts)
         directory.mkdir(parents=True)
-        state = {"channel": "C0BTN8L6G7P", "thread": ts, "updated_at": 2}
+        state = {"channel": "C0BTN8L6G7P", "thread": ts, "updated_at": updated_at}
         if bundle:
             state["bundle"] = bundle
         (directory / "state.json").write_text(json.dumps(state))
@@ -300,19 +306,74 @@ class ParkedThreadTest(_RunDirCase):
         self._thread("a", "1764000000.123456", bundle="CN-9-epic")
         self.assertFalse(self._index()[self.THREAD]["parked"])
 
-    def test_overlong_channel_id_is_not_a_thread(self):
-        directory = self.root / "work" / "home-base" / "x"
+    def _planted(self, dirname, state, task="Status: blocked\nDisposition: parked\n"):
+        directory = self.root / "work" / "home-base" / dirname
         directory.mkdir(parents=True)
-        (directory / "state.json").write_text(json.dumps({"channel": "C" + "A" * 500, "thread": "1764000000.123456"}))
-        (directory / "TASK.md").write_text("Status: blocked\nDisposition: parked\n")
+        (directory / "state.json").write_text(json.dumps(state) if isinstance(state, dict) else state)
+        (directory / "TASK.md").write_text(task)
+
+    def test_overlong_channel_id_is_not_a_thread(self):
+        channel, ts = "C" + "A" * 500, "1764000000.123456"
+        self._planted(thread_workspace_key(channel, ts), {"channel": channel, "thread": ts})
         self.assertEqual(self._index(), {})
 
-    def test_added_parked_items_are_capped(self):
+    def test_directory_not_named_by_its_key_is_skipped(self):
+        self._thread("a", "1764000000.123456", task="Status: blocked\nDisposition: parked\n")
+        self._planted("copy", {"channel": "C0BTN8L6G7P", "thread": "1764000000.123456"})
+        self._planted("forged", {"channel": "D0BTVV3EKFW", "thread": "1764000009.000009"})
+        self._write(_draft())
+        _, text = build_post(self.run, "", audit_log=self.root / "no-audit.log")
+        self.assertEqual(text.count(self.THREAD), 1, "a copied state file does not post twice")
+        self.assertNotIn("D0BTVV3EKFW", text)
+
+    def test_state_files_of_another_principal_are_skipped(self):
+        self._thread("a", "1764000000.123456", task="Status: blocked\nDisposition: parked\n")
+        with mock.patch("cargo_chief_safety.os.getuid", return_value=os.getuid() + 1):
+            self.assertEqual(self._index(), {})
+
+    def test_one_undecodable_state_file_costs_only_its_thread(self):
+        self._thread("a", "1764000000.123456", task="Status: blocked\nDisposition: parked\n")
+        ts = "1764000009.000009"
+        directory = self.root / "work" / "home-base" / thread_workspace_key("C0BTN8L6G7P", ts)
+        directory.mkdir(parents=True)
+        (directory / "state.json").write_bytes(b'{"channel": "C0BTN8L6G7P", "thread": "' + ts.encode() + b'", "x": "\xff"}')
+        (self.root / "work" / "home-base" / "deep").mkdir()
+        (self.root / "work" / "home-base" / "deep" / "state.json").write_text("[" * 100000 + "]" * 100000)
+        self.assertTrue(self._index()[self.THREAD]["parked"])
+
+    def test_parking_record_must_decode_as_the_harness_reads_it(self):
+        self._thread("a", "1764000000.123456")
+        task = self.root / "work" / "home-base" / thread_workspace_key("C0BTN8L6G7P", "1764000000.123456") / "TASK.md"
+        task.write_bytes(b"Status: blocked\nDisposition: parked\nlog: \xff\n")
+        self.assertFalse(self._index()[self.THREAD]["parked"])
+
+    def test_live_bundle_status_line_comes_first(self):
+        self._thread("a", "1764000000.123456", task="Status: in progress\n",
+                     bundle="CN-9-epic", bundle_task="# CN-9\nStatus: blocked on CI\n")
+        self.assertEqual(self._index()[self.THREAD]["task_status"], "Status: blocked on CI")
+
+    def test_future_updated_at_is_clamped_to_now(self):
+        self._thread("a", "1764000000.123456", updated_at=1e12)
+        now = 1764000000.0
+        entry = thread_index(self.root, audit_log=self.root / "no-audit.log", now=now)[0]
+        self.assertEqual(entry["updated"], time.strftime("%Y-%m-%d %H:%M", time.localtime(now)))
+
+    def test_parked_thread_listed_only_under_waiting_is_not_added(self):
+        self._thread("a", "1764000000.123456", task="Status: blocked\nDisposition: parked\n")
+        self._write(_draft(waiting_on_operator=[{"text": "needs a decision", "links": [self.THREAD]}]))
+        _, text = build_post(self.run, "", audit_log=self.root / "no-audit.log")
+        self.assertNotIn("Parked; its thread says what it waits on", text)
+        self.assertEqual(text.count(self.THREAD), 1)
+
+    def test_added_parked_items_are_capped_with_a_count(self):
         for i in range(15):
-            self._thread(f"t{i}", f"17640000{i:02d}.000001", task="Status: blocked\nDisposition: parked\n")
+            self._thread(f"t{i}", f"17640000{i:02d}.000001", task="Status: blocked\nDisposition: parked\n", updated_at=i + 1)
         self._write(_draft())
         _, text = build_post(self.run, "", audit_log=self.root / "no-audit.log")
         self.assertEqual(text.count("Parked; its thread says what it waits on"), 10)
+        self.assertIn("• 5 more parked threads, oldest updates, not listed\n", text + "\n")
+        self.assertIn("p1764000014000001", text, "the most recently updated are kept")
+        self.assertNotIn("p1764000000000001", text)
 
     def test_nothing_parked_leaves_blocked_empty(self):
         self._thread("c", "1764000002.000002", task="Status: in progress\n")
@@ -334,11 +395,12 @@ class WorkingOnActivityTest(_RunDirCase):
     def setUp(self):
         super().setUp()
         base = self.root / "work" / "home-base"
-        for name, channel, ts in (
-            ("a", "C0BTN8L6G7P", "1764590000.000001"),
-            ("b", "D0CCG463AJD", "1764300000.000002"),
-            ("c", "C0BTN8L6G7P", "1764400000.000003"),
+        for channel, ts in (
+            ("C0BTN8L6G7P", "1764590000.000001"),
+            ("D0CCG463AJD", "1764300000.000002"),
+            ("C0BTN8L6G7P", "1764400000.000003"),
         ):
+            name = thread_workspace_key(channel, ts)
             (base / name).mkdir(parents=True)
             # updated_at is recent for all three: bundle bookkeeping bumps it without a turn.
             (base / name / "state.json").write_text(json.dumps(

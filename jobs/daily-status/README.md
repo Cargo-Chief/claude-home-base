@@ -56,12 +56,18 @@ Each weekday at 6:00 AM local time, this job posts the agent's status to a team 
    thread's last turn, "no recent turn", or "no thread linked". If activity cannot be read, the
    post still goes out with the draft's own sorting, and the reason goes to the job log.
 
-   It also re-reads the parking records. Every thread whose `TASK.md` (its own or its bundle's) has
-   the harness's parking lines, `Status: blocked` and `Disposition: parked`, appears under
-   "Blocked": the draft's leftovers are added with fixed text and the thread link, at most 10, most
-   recently updated first, outside the draft's 10-item cap. A record stays until its thread rewrites
-   it, so a stale one keeps posting. A thread parked in a docs plan, or whose bundle was released,
-   is not detected this way and relies on the draft.
+   It also re-reads the parking records. A thread whose `TASK.md` (its own or its bundle's) has the
+   harness's parking lines, `Status: blocked` and `Disposition: parked`, is parked. Each one the
+   draft linked under neither "Blocked" nor "Waiting on" is added to "Blocked" with fixed text and
+   the thread link: at most 10, most recently updated first, then a count of the rest, outside the
+   draft's 10-item cap. Only this principal's state files count, in a directory named by the
+   harness's workspace key; one that cannot be read is skipped and costs only its own thread.
+
+   A record in either file counts, even when the other says in progress: a bound thread may park
+   in its own `TASK.md`. A record stays until its thread rewrites it, so a stale one keeps posting.
+   A thread parked in a docs plan, or whose bundle was released, is not detected this way and relies
+   on the draft. If the thread index itself fails, the post goes out with the draft's own sorting
+   and nothing is added.
 
    It writes a `posted` marker, so a launchd re-fire does not post twice.
 
