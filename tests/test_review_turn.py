@@ -280,7 +280,7 @@ class ProcessReviewTest(unittest.TestCase):
         self.session = FakeSession()
 
         def create(thread_ts, channel, user_id="", review_policy=None, review_pr="", review_plan=None,
-                   existing_only=False, resume_session=""):
+                   existing_only=False, resume_session="", opening=None):
             self.created_plans.append(review_plan)
             self.created.append(review_policy)
             self.created_prs.append(review_pr)

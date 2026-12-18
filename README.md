@@ -499,17 +499,18 @@ the channel started that day (`_own_recent_posts`, read with the bot's own Slack
 budget or a Slack page limit marks it incomplete, and a Slack failure leaves it out altogether, so
 "you never sent it" is only said from a complete read, this agent's live work sessions
 (`_quick_live_sessions`: each one's thread permalink, channel and room kind, working or idle, seconds
-since its last activity, the ticket keys of its opening message, its latest status-line step while
-working, and which one is this thread; a session in a DM or private room, or one whose room Slack
-cannot describe, is listed in any other channel by room kind, state, idle seconds and tickets only,
-with no permalink, channel or progress line, and none is listed into a room shared outside the
-workspace or one Slack cannot describe; permalinks and tickets are cached for ten minutes), up to
+since its last activity, the ticket keys of its opening message, its stored opening message, its
+latest status-line step while working, and which one is this thread, in every room kind; none is
+listed into a room shared outside the workspace or one Slack cannot describe; permalinks and tickets
+are cached for ten minutes), the 25 threads this agent most recently worked in under this root
+(`_quick_recent_threads`, from the thread workspaces: permalink, room kind and name, last activity,
+tickets and the opening message stored in `state.json`, with no Slack read per thread; withheld from a
+shared or unknown room like the sessions), up to
 two Slack threads the message links (`_quick_linked_threads`, strict permalink pattern
 `slack_permalinks`, read through `slack_read_allowed`, newest messages kept within
 `QUICK_LINKED_THREAD_BYTES` and cut at a message boundary; the destination is checked too, so in a
 room shared outside the workspace (`is_ext_shared`, `is_shared`, `is_org_shared`) or one Slack cannot
-describe no linked thread is read, and a linked DM is read only when the turn is running in that same
-DM; a link not read is listed with its reason), the agent's open Jira
+describe no linked thread is read; a link not read is listed with its reason), the agent's open Jira
 tickets, and up to three `CN-` tickets and two Cargo-Chief PR links the message
 names (`quick_lookup_commands`, with a read-only GitHub token and `CARGO_CHIEF_JIRA_READ_ONLY`; GitHub
 or Jira is skipped when its wrapper does not honour the read-only request). The environment has no AWS
@@ -851,12 +852,28 @@ leaving the file alone.
 
 Agent-facing Slack reads (`bot.py --history`, `bot.py --read-link <permalink>` and the quick lane's
 linked threads) all pass one gate, `slack_read_allowed`: a public channel the bot is a member of
-(all its threads) or the bot's own DM with a person. Private channels, group DMs and public channels
-it is not in are refused with a one-line reason and nothing is read; a DM between a person and
-another agent is not visible to this bot's token at all. The harness's own reads of the thread a turn
-runs in (`_fetch_thread_context`, `_own_recent_posts`, `_thread_ticket_keys`) do not use the gate.
-`--history` and `--read-link` are mutually exclusive, `--read-link` takes no `--thread`, and a Slack
+(all its threads), the bot's own DM with a person, or any thread this agent was in. An agent must
+always be able to read a Slack thread it was in. A thread counts when this agent owns a thread
+workspace for it under any configured root or `CARGO_CHIEF_ROOT` (`own_thread_workspace`), or the bot
+posted in it (`conversations.replies`, up to 1,000 messages; the bot id is `BOT_USER_ID` or, in CLI
+mode, `auth.test`). Whole-conversation reads of private channels, group DMs and public channels it is
+not in are refused with a one-line reason and nothing is printed, as is a thread it was never in or one
+Slack will not show the bot; a DM between a person and another agent is not visible to this bot's
+token at all. The harness's own reads of the thread a turn runs in (`_fetch_thread_context`,
+`_own_recent_posts`, `_thread_ticket_keys`) do not use the gate.
+`--history`, `--read-link` and `--my-threads` are mutually exclusive, `--read-link` takes no `--thread`, and a Slack
 API failure prints one `error: <code>` line and exits 1.
+
+`bot.py --my-threads [TEXT] [--limit 50]` lists the threads this agent was in, newest activity first,
+from the thread workspaces it owns (kept for two weeks): last activity (UTC), room kind and name,
+permalink, tickets (from the opening message and any bound bundle) and the opening message. With
+TEXT it keeps only threads whose opening message, tickets or channel name contain it, ignoring case.
+A person's message records the opening (`opening` in `state.json`, mentions dropped, 300 characters)
+when it creates the thread's workspace; a workspace without one gets its root message fetched once and
+written back atomically (`record_thread_opening`). At server startup a one-shot background pass (`_backfill_thread_openings`) does the
+same for every own workspace still missing one, one Slack call a second, stopping on shutdown and
+logging only counts. An agent never tells a person it cannot see a
+thread it was in: it finds it with `--my-threads` and reads it with `--read-link`.
 
 The gate governs every read path the harness provides. It is not a boundary against an agent calling
 the Slack API itself: work sessions still have the Slack bot token in their environment (tracked

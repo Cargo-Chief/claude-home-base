@@ -413,7 +413,7 @@ class RunQuickTurnTest(unittest.TestCase):
 		self.addCleanup(self.temp.cleanup)
 		self.root = Path(self.temp.name)
 		self.posts, self.spawned, self.prepared, self.stopped, self.lookups = [], [], [], [], []
-		self.linked = []
+		self.linked, self.openings = [], []
 		self.proc = FakeProc(result("It is on dev."))
 		self.existing = False
 		self.slots = threading.BoundedSemaphore(2)
@@ -433,7 +433,8 @@ class RunQuickTurnTest(unittest.TestCase):
 
 		self.ns = load_functions(
 			_quick_slots=self.slots, validate_existing_thread_workspace=validate,
-			prepare_thread_workspace=lambda root, channel, thread: self.prepared.append(thread),
+			prepare_thread_workspace=lambda root, channel, thread, opening=None: (
+				self.prepared.append(thread), self.openings.append(opening)),
 			build_quick_command=build_quick_command, _identity_prompt=lambda: "", quick_turn_env=quick_turn_env,
 			parse_quick_result=parse_quick_result, reply_leaks_secret=reply_leaks_secret,
 			_quick_snapshot=lambda root: {"sessions": {}}, _quick_lookups=lookups, quick_context=quick_context,
@@ -442,6 +443,8 @@ class RunQuickTurnTest(unittest.TestCase):
 				{"ts": "2.0", "thread_ts": "1.0", "text": "deployed"}]},
 			_quick_live_sessions=lambda channel, thread, cancelled: [{"this_thread": True, "thread_link": "https://x/1"}],
 			_quick_linked_threads=lambda text, channel, cancelled: self.linked.append(text) or [],
+			_quick_recent_threads=lambda channel, thread, root, cancelled: [
+				{"thread_link": "https://x/9", "opening": "Lori at Buchanan", "this_thread": False}],
 			stop_process_tree=lambda proc: self.stopped.append(proc.pid),
 			chunk_message=lambda text: [text[i:i + 10] for i in range(0, len(text), 10)],
 			post_response=self.post,
@@ -481,6 +484,7 @@ class RunQuickTurnTest(unittest.TestCase):
 	def test_a_new_thread_gets_a_workspace_and_an_existing_one_is_left_alone(self):
 		self.run_turn()
 		self.assertEqual(["1.0"], self.prepared)
+		self.assertEqual(["status of CN-1?"], self.openings, "a new thread records its opening message")
 		self.existing = True
 		self.run_turn()
 		self.assertEqual(["1.0"], self.prepared, "an existing workspace keeps its saved session")
@@ -504,6 +508,8 @@ class RunQuickTurnTest(unittest.TestCase):
 		self.assertIn("step 4 of 6", prompt)
 		self.assertIn('"your_recent_posts_in_this_channel"', prompt)
 		self.assertIn('"your_live_sessions"', prompt)
+		self.assertIn('"your_recent_threads"', prompt)
+		self.assertIn("Lori at Buchanan", prompt)
 		self.assertEqual(["status of CN-1?"], self.linked, "a person's message is scanned for Slack links")
 
 		self.proc = FakeProc(result("SKIP"))
@@ -512,6 +518,7 @@ class RunQuickTurnTest(unittest.TestCase):
 		self.assertNotIn("step 4 of 6", peer_prompt)
 		self.assertNotIn("your_recent_posts_in_this_channel", peer_prompt)
 		self.assertNotIn("your_live_sessions", peer_prompt)
+		self.assertNotIn("your_recent_threads", peer_prompt)
 		self.assertEqual(["status of CN-1?"], self.linked, "a peer's links are never read")
 
 	def peer_turn(self):
@@ -640,7 +647,7 @@ class RunQuickTurnTest(unittest.TestCase):
 		self.assertEqual(str(len("I am Ned.")), fields["IDENTITY_CHARS"])
 		self.assertEqual("240", fields["TIMEOUT"])
 		parts = dict(part.split("=") for part in fields["PARTS"].split(","))
-		self.assertEqual(["snapshot", "lookups", "task", "posts", "sessions", "linked"], list(parts))
+		self.assertEqual(["snapshot", "lookups", "task", "posts", "sessions", "linked", "threads"], list(parts))
 		self.assertTrue(all(value.isdigit() for value in parts.values()), parts)
 
 	def test_the_audit_line_carries_sizes_never_content(self):
@@ -686,6 +693,7 @@ class RunQuickTurnTest(unittest.TestCase):
 		parts = dict(part.split("=") for part in self.fields(self.audit_line())["PARTS"].split(","))
 		self.assertEqual("-", parts["task"])
 		self.assertEqual("-", parts["posts"])
+		self.assertEqual("-", parts["threads"])
 
 	def test_a_part_that_cannot_be_measured_never_changes_the_outcome(self):
 		self.ns["json"] = mock.MagicMock(dumps=mock.MagicMock(side_effect=RecursionError("deep")))
@@ -701,6 +709,7 @@ class RunQuickTurnTest(unittest.TestCase):
 		parts = dict(part.split("=") for part in self.fields(self.audit_line())["PARTS"].split(","))
 		self.assertEqual(("-", "-"), (parts["task"], parts["linked"]))
 		self.assertTrue(parts["posts"].isdigit())
+		self.assertTrue(parts["threads"].isdigit())
 
 	def test_a_failed_spawn_logs_no_run_time(self):
 		def fail(cmd, **kwargs):
