@@ -640,6 +640,7 @@ class MyThreadsTest(unittest.TestCase):
 		                                            opening=opening)
 		if answered:
 			safety.mark_thread_answered(root or self.root, channel=channel, thread=ts, now=now)
+			self.slack.bot_threads.add((channel, ts))
 		return workspace
 
 	def state(self, workspace):
@@ -686,6 +687,12 @@ class MyThreadsTest(unittest.TestCase):
 		reads = len(self.slack.reads)
 		self.my_threads()
 		self.assertEqual(reads, len(self.slack.reads), "a stored opening is not fetched again")
+
+	def test_an_opening_is_never_taken_from_a_thread_the_bot_did_not_post_in(self):
+		forged = self.thread("C0PRIVATE", "1765200000.000005", 100.0)
+		self.slack.bot_threads.discard(("C0PRIVATE", "1765200000.000005"))
+		self.assertNotIn("root C0PRIVATE", self.my_threads())
+		self.assertNotIn("opening", self.state(forged))
 
 	def test_a_failed_fetch_is_listed_and_reported(self):
 		self.thread("C0PRIVATE", "1765200000.000004", 100.0)

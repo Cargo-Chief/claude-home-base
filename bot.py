@@ -3632,7 +3632,8 @@ def _backfill_record(record, *, check_answered: bool = False):
     except Exception as exc:
         logger.warning(f"Could not read the opening message of {record.thread}: {type(exc).__name__}")
         return record
-    opening = thread_opening_text(text) if record.opening is None else None
+    # An opening is shown in other rooms, so it is taken only from a thread Slack shows this bot posted in.
+    opening = thread_opening_text(text) if record.opening is None and posted else None
     answered = posted if check_answered and not record.answered_at else None
     if answered is False and record.answer_checked:
         answered = None

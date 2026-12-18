@@ -844,8 +844,9 @@ points at `--list-bundles`; it does not name other threads' bundles, since it is
 claiming thread's room. The agent answers a status question about its other threads in the room
 that asked, under the prompt's shared-room status rule: ticket keys, PR links and a one-line status
 in its own words; thread links only within the same channel; never a copied TASK.md status line,
-a customer-named title, quotes, errors, security detail or production state; and only the ticket
-key for work whose thread is a DM or private channel. A shell job a holder left running with `run_in_background` is not tracked
+a customer-named title, quotes, errors, security detail or production state. For work whose thread
+is a DM or private channel it may answer from what that thread says, in its own words, without
+quoting or linking it (ADR-0016, 2026-12-17). A shell job a holder left running with `run_in_background` is not tracked
 and dies with the holder's process.
 
 When a claim or a handoff binds a bundle, the harness sets one marked line in its `TASK.md`,

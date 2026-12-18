@@ -1181,6 +1181,13 @@ class PreflightTest(unittest.TestCase):
         self.assertIn("Never tell a person you cannot see a thread you were in: find it with "
                       "/venv/bin/python /home-base/bot.py --my-threads [TEXT], read it with --read-link", flat)
         self.assertIn("In a room shared outside the workspace, do not read or cite your other threads", flat)
+        self.assertIn("For work whose thread is a DM or a private channel, you may answer the question from what "
+                      "that thread says", flat)
+        self.assertNotIn("give only the ticket key", flat)
+        quick = " ".join(__import__("cargo_chief_safety").QUICK_HARNESS_PROMPT.split())
+        self.assertIn("you may answer the question from what that thread says", quick)
+        self.assertIn("without quoting or linking it", quick)
+        self.assertNotIn("give only the ticket key", quick)
         self.assertIn("Never write code in a bundle whose claim the cap will refuse", flat)
         self.assertIn("Write the claim in a command of its own", flat)
         self.assertLess(flat.index("Before running worktree_task.sh"), flat.index("When a normal worktree_task.sh run"))
