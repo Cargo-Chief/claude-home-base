@@ -53,6 +53,10 @@ Each weekday at 6:00 AM local time, this job posts the agent's status to a team 
    thread's last turn, "no recent turn", or "no thread linked". If activity cannot be read, the
    post still goes out with the draft's own sorting, and the reason goes to the job log.
 
+   The harness also adds a fixed "Blocked" item, linking the thread, for every thread whose
+   `TASK.md` status is blocked or parked but that no Blocked or Waiting on item links. Nothing from
+   `TASK.md` itself reaches the post.
+
    It writes a `posted` marker, so a launchd re-fire does not post twice.
 
 Claude never posts to Slack. The harness renders every heading, mention and link. Links must be a

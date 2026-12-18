@@ -17,6 +17,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Mapping
 
+from cargo_chief_safety import SafetyError, _validated_bundle_path
 from openai_fallback import is_claude_limit_notice
 from thread_handoff import slack_escape
 
@@ -56,6 +57,8 @@ SLACK_WORKSPACE_URL = "https://cargochief.slack.com"
 THREAD_WORK_DIR = ("work", "home-base")
 THREAD_TS_RE = re.compile(r"(\d{10})\.(\d{6})")
 THREAD_URL_RE = re.compile(r"https://cargochief\.slack\.com/archives/")
+BLOCKED_STATUS_RE = re.compile(r"(?i)(blocked|parked)\b")
+BACKSTOP_BLOCKED_TEXT = "Marked blocked in its task notes; not in today's summary"
 # "Working on now" means a thread ran a turn this recently; anything older posts as idle.
 ACTIVE_WINDOW_SECONDS = 24 * 3600
 # One line per turn, Claude or Codex; bundle and stop bookkeeping never writes these.
@@ -202,6 +205,28 @@ def sort_by_activity(sections: dict[str, list[dict]], threads: list[dict]) -> di
     return out
 
 
+def _is_blocked_status(line: str) -> bool:
+    value = line.lstrip("*# -")
+    if not value.lower().startswith("status:"):
+        return False
+    return bool(BLOCKED_STATUS_RE.match(value[len("status:"):].lstrip("* ")))
+
+
+def ensure_blocked_threads(sections: dict[str, list[dict]], threads: list[dict]) -> dict[str, list[dict]]:
+    """Add a fixed Blocked item for each blocked or parked thread the draft left out of Blocked and Waiting on."""
+    covered = {url for key in THREAD_LINK_SECTIONS for item in sections[key] for url in item["links"]}
+    added = []
+    for thread in threads:
+        permalink = thread["permalink"]
+        if permalink in covered or not _is_blocked_status(thread.get("task_status", "")):
+            continue
+        covered.add(permalink)
+        added.append({"text": BACKSTOP_BLOCKED_TEXT, "links": [permalink]})
+    if not added:
+        return sections
+    return {**sections, "blocked": list(sections["blocked"]) + added}
+
+
 def render(covers: str, sections: dict[str, list[dict]], mention_user: str) -> str:
     lines = [f"*Daily status* (covers {slack_escape(covers.strip())})"]
     for key, title in SECTIONS:
@@ -266,6 +291,7 @@ def build_post(
     try:
         threads = thread_index(workspace_root, audit_log=audit_log, now=now)
         sections = sort_by_activity(sections, threads)
+        sections = ensure_blocked_threads(sections, threads)
     except Exception as exc:  # the post must still go out; it then shows the draft's own sorting
         print(f"daily status: activity check skipped: {type(exc).__name__}", file=sys.stderr)
     return "posted", render(draft["covers"], sections, mention_user)
@@ -342,8 +368,11 @@ def thread_index(
         permalink = thread_permalink(str(state.get("channel", "")), str(state.get("thread", "")))
         if not permalink:
             continue
-        bundle = state.get("bundle")
-        bundle_path = Path(bundle) if isinstance(bundle, str) and bundle else None
+        # state.json holds a bundle name; resolve it the way bot.py does, else use the thread workspace.
+        try:
+            bundle_path = _validated_bundle_path(workspace_root, state.get("bundle"))
+        except SafetyError:
+            bundle_path = None
         cwd = bundle_path or state_file.parent
         try:
             updated = float(state.get("updated_at") or state_file.stat().st_mtime)
@@ -358,8 +387,8 @@ def thread_index(
             "updated": updated_text,
             "last_turn": time.strftime("%Y-%m-%d %H:%M", time.localtime(turn)) if turn else "",
             "active": turn is not None and now - turn <= ACTIVE_WINDOW_SECONDS,
-            "bundle": bundle_path.name if bundle_path else "",
-            "task_status": _task_status(bundle_path) if bundle_path else _task_status(state_file.parent),
+            "bundle": state["bundle"] if bundle_path else "",
+            "task_status": _task_status(cwd),
             "transcript_dir": "~/.claude/projects/" + re.sub(r"[^A-Za-z0-9-]", "-", str(cwd)),
         }))
     threads.sort(key=lambda pair: pair[0], reverse=True)

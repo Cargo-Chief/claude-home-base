@@ -1,5 +1,6 @@
 import hashlib
 import json
+import re
 import sys
 import tempfile
 import time
@@ -179,7 +180,7 @@ class DailyStatusTest(_RunDirCase):
         bundle.mkdir(parents=True)
         (bundle / "TASK.md").write_text("# CN-1\n\nStatus: blocked\nDisposition: parked\n")
         entries = {
-            "a": {"channel": "C0BTN8L6G7P", "thread": "1764000000.123456", "bundle": str(bundle), "updated_at": 2},
+            "a": {"channel": "C0BTN8L6G7P", "thread": "1764000000.123456", "bundle": "CN-1-x", "updated_at": 2},
             "b": {"channel": "D0BTVV3EKFW", "thread": "1764000001.000001", "updated_at": 1},
             "c": {"channel": "#bad", "thread": "1764000002.000002"},
             "d": "not json",
@@ -194,10 +195,39 @@ class DailyStatusTest(_RunDirCase):
         ])
         self.assertEqual(threads[0]["bundle"], "CN-1-x")
         self.assertEqual(threads[0]["task_status"], "Status: blocked")
-        self.assertTrue(threads[0]["transcript_dir"].endswith("-worktrees-CN-1-x"))
+        expected = "~/.claude/projects/" + re.sub(r"[^A-Za-z0-9-]", "-", str(bundle.resolve()))
+        self.assertEqual(threads[0]["transcript_dir"], expected)
         self.assertIsNone(thread_permalink("C1", "not-a-ts"))
         self.assertEqual([t["active"] for t in threads], [False, False], "no audit turns, no activity")
         self.assertEqual(thread_index(self.root / "missing", audit_log=self.root / "no-audit.log"), [])
+
+    def test_thread_index_falls_back_to_the_thread_workspace_for_a_bad_bundle(self):
+        base = self.root / "work" / "home-base"
+        (self.root / "worktrees" / "CN-2-nontask").mkdir(parents=True)
+        outside = self.root / "elsewhere" / "CN-3-y"
+        outside.mkdir(parents=True)
+        (outside / "TASK.md").write_text("Status: blocked\n")
+        cases = {
+            "a": "CN-9-missing",
+            "b": "CN-2-nontask",
+            "c": str(outside),
+            "d": None,
+            "e": 7,
+        }
+        for n, (name, bundle) in enumerate(cases.items()):
+            (base / name).mkdir(parents=True)
+            state = {"channel": "C0BTN8L6G7P", "thread": f"176400000{n}.000001", "updated_at": 10 - n}
+            if bundle is not None:
+                state["bundle"] = bundle
+            (base / name / "state.json").write_text(json.dumps(state))
+            (base / name / "TASK.md").write_text(f"Status: thread {name}\n")
+        threads = thread_index(self.root, audit_log=self.root / "no-audit.log")
+        self.assertEqual(len(threads), 5)
+        for name, thread in zip(cases, threads):
+            self.assertEqual(thread["bundle"], "", name)
+            self.assertEqual(thread["task_status"], f"Status: thread {name}", name)
+            expected = "~/.claude/projects/" + re.sub(r"[^A-Za-z0-9-]", "-", str(base / name))
+            self.assertEqual(thread["transcript_dir"], expected, name)
 
 
 class WorkingOnActivityTest(_RunDirCase):
@@ -286,6 +316,52 @@ class WorkingOnActivityTest(_RunDirCase):
         outcome, text = self._post()
         self.assertEqual(outcome, "posted")
         self.assertIn("active work", self._sections(text)[0])
+
+
+    # A thread whose task notes say blocked or parked always reaches the Blocked section.
+    BACKSTOP = "Marked blocked in its task notes; not in today's summary"
+
+    def _status(self, name, line):
+        (self.root / "work" / "home-base" / name / "TASK.md").write_text(f"# Task\n\n{line}\n")
+
+    def _blocked(self, text):
+        return text.split("*Blocked*")[1].split("*Waiting on")[0]
+
+    def test_blocked_and_parked_threads_left_out_of_the_draft_are_listed(self):
+        self._status("a", "Status: blocked on review")
+        self._status("b", "**Status:** parked")
+        self._write(_draft(working_on=[{"text": "active work", "links": [self.ACTIVE]}]))
+        outcome, text = self._post()
+        self.assertEqual(outcome, "posted")
+        blocked = self._blocked(text)
+        self.assertNotIn("• nothing", blocked)
+        self.assertIn(f"• {self.BACKSTOP} (<{self.ACTIVE}|thread>)", blocked)
+        self.assertIn(f"• {self.BACKSTOP} (<{self.STALE}|thread>)", blocked)
+        self.assertNotIn("on review", text, "task notes never reach the post")
+
+    def test_covered_or_unblocked_threads_are_not_added(self):
+        self._status("a", "Status: blocked")
+        self._status("b", "Status: blocked")
+        self._status("c", "Status: in progress")
+        self._write(_draft(
+            working_on=[{"text": "bumped work", "links": [self.BUMPED]}],
+            blocked=[{"text": "drafted block", "links": [self.ACTIVE]}],
+            waiting_on_operator=[{"text": "needs you", "links": [self.STALE]}],
+        ))
+        _, text = self._post()
+        self.assertNotIn(self.BACKSTOP, text)
+        self.assertIn("drafted block", self._blocked(text))
+
+    def test_an_idle_item_does_not_cover_a_blocked_thread(self):
+        self._status("b", "Status: Blocked")
+        self._write(_draft(
+            blocked=[{"text": "drafted block", "links": [self.TICKET]}],
+            idle=[{"text": "idle work", "links": [self.STALE]}],
+        ))
+        _, text = self._post()
+        blocked = self._blocked(text)
+        self.assertLess(blocked.index("drafted block"), blocked.index(self.BACKSTOP))
+        self.assertIn(f"• {self.BACKSTOP} (<{self.STALE}|thread>)", blocked)
 
 
 if __name__ == "__main__":
