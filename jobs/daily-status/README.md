@@ -13,8 +13,10 @@ Each weekday at 6:00 AM local time, this job posts the agent's status to a team 
   of its child tickets sit in each status (left out when no ticket has an epic parent);
 - what is blocked, including work waiting on a person's answer or test;
 - what is waiting on the operator, with the operator @-mentioned; these items also appear under
-  blocked. Each section lists at most 10 items: blocked leaves out operator items first, then the
-  least recently worked, and waiting on the operator keeps its 10 most recently worked.
+  blocked. Each drafted section lists at most 10 items: blocked leaves out operator items first,
+  then the least recently worked, and waiting on the operator keeps its 10 most recently worked.
+  Blocked items the harness adds (step 4) sit outside that limit: at most 10 more, then one
+  "more blocked threads" line.
 
 ## How it works
 
@@ -53,9 +55,13 @@ Each weekday at 6:00 AM local time, this job posts the agent's status to a team 
    thread's last turn, "no recent turn", or "no thread linked". If activity cannot be read, the
    post still goes out with the draft's own sorting, and the reason goes to the job log.
 
-   The harness also adds a fixed "Blocked" item, linking the thread, for every thread whose
-   `TASK.md` status is blocked or parked but that no Blocked or Waiting on item links. Nothing from
-   `TASK.md` itself reaches the post.
+   The harness also adds a fixed "Blocked" item, linking the thread, for every blocked or parked
+   thread that no Blocked or Waiting on item links. Blocked or parked means the thread's `TASK.md`
+   (its bundle's, or the thread workspace's own) has any `Status: blocked`, `Status: parked` or
+   `Disposition: parked` line. It adds at most 10, then one line counting the rest. A DM thread is
+   listed without a link. Only this agent's own threads under the job's workspace root are scanned:
+   threads in a room configured with a different workspace root are not checked and can still be
+   missing from the post. Nothing from `TASK.md` itself reaches the post.
 
    It writes a `posted` marker, so a launchd re-fire does not post twice.
 
