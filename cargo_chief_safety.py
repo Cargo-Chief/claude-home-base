@@ -873,10 +873,11 @@ def _rewrite_thread_state(state_file: Path, channel: str, thread: str, change: C
 
 
 def record_thread_facts(record: ThreadRecord, *, opening: str | None = None, answered: bool | None = None,
-                        now: float | None = None) -> bool:
+                        unconfirmed: bool = False, now: float | None = None) -> bool:
     """Store what a Slack read learned about a thread, never overwriting a stored value; True when written.
 
     ``answered`` True sets ``answered_at``; False records that the thread was checked and not answered.
+    ``unconfirmed`` clears an ``answered_at`` that Slack shows no post of this bot's to back.
     """
     text = thread_opening_text(opening)
 
@@ -889,6 +890,9 @@ def record_thread_facts(record: ThreadRecord, *, opening: str | None = None, ans
             state["answered_at"] = now if now is not None else time.time()
             changed = True
         elif answered is False and "answered_at" not in state:
+            state["answered_at"] = None
+            changed = True
+        if unconfirmed and state.get("answered_at"):
             state["answered_at"] = None
             changed = True
         return changed
@@ -2641,7 +2645,10 @@ def _build_harness_prompt(
         "from the ticket and PR state. Link another thread only when it is in this same channel. "
         "Never copy a TASK.md status line, a ticket title that names a customer or carrier, quotes, "
         "error contents, security detail or production state. For work whose thread is a DM or a "
-        "private channel, give only the ticket key and that it is in progress elsewhere.\n"
+        "private channel, you may answer the question from what that thread says (for example whether "
+        "two issues are the same, or what was decided), in your own words, but do not quote it or link it "
+        "here, and customer or carrier names, contacts, credentials, security detail and production state "
+        "from it never go into a channel, paraphrased or not.\n"
         "- Before reporting blocked or parked work, write durable state to either this thread's "
         "TASK.md (with exact fields `Status: blocked` and `Disposition: parked`), its bound bundle "
         "TASK.md, or a docs plan "
@@ -2994,8 +3001,10 @@ QUICK_HARNESS_PROMPT = (
     "- Never post customer data, credentials, security detail or production state in a channel. If the "
     "answer needs any of them, hand off instead.\n"
     "- Shared-room status rule: link or quote another thread only when it is in this same channel. For "
-    "work whose thread is a DM or a private channel, give only the ticket key and that it is in progress "
-    "elsewhere. Never copy a progress line or a TASK.md status line into a shared room.\n"
+    "work whose thread is a DM or a private channel, you may answer the question from what that thread "
+    "says (for example whether two issues are the same, or what was decided), in your own words, without "
+    "quoting or linking it; customer data, credentials, security detail and production state still never "
+    "go into a channel. Never copy a progress line or a TASK.md status line into a shared room.\n"
     "- If answering properly needs real work (reading or changing code, running anything, deploying, "
     "creating or updating tickets or PRs, or information you do not have here), do not attempt it. Reply "
     "with one short sentence saying you are picking it up, then end with a line containing only "

@@ -214,7 +214,7 @@ preflight. Keep broadly useful transport improvements separable so they can be p
   [TEXT]` lists the threads this agent answered in (`answered_at` in `state.json`, set by
   `_note_answered` when the harness posts there, preserved by `prepare_thread_workspace`), with the
   thread's root message as its opening (`_creation_opening`; secrets masked by `mask_secret_shapes`;
-  backfilled from Slack when missing, capped and paced, and at startup by `_backfill_thread_openings`,
+  backfilled from Slack when missing, only from a thread Slack shows the bot posted in, capped and paced, and at startup by `_backfill_thread_openings`,
   which also decides `answered_at` for older workspaces). In a work session whose room is shared outside
   the workspace or unknown, `--my-threads` refuses and `--history`/`--read-link` read only that room
   (`_cli_room_refusal`). The quick lane also checks the destination: no linked reads, live sessions

@@ -3632,12 +3632,15 @@ def _backfill_record(record, *, check_answered: bool = False):
     except Exception as exc:
         logger.warning(f"Could not read the opening message of {record.thread}: {type(exc).__name__}")
         return record
-    opening = thread_opening_text(text) if record.opening is None else None
+    # An opening is shown in other rooms, so it is taken only from a thread Slack shows this bot posted in.
+    opening = thread_opening_text(text) if record.opening is None and posted else None
     answered = posted if check_answered and not record.answered_at else None
     if answered is False and record.answer_checked:
         answered = None
+    # A local answered mark Slack does not back is cleared, so the thread is neither listed nor read again.
+    unconfirmed = not posted and bool(record.answered_at)
     try:
-        record_thread_facts(record, opening=opening, answered=answered)
+        record_thread_facts(record, opening=opening, answered=answered, unconfirmed=unconfirmed)
     except OSError as exc:
         logger.warning(f"Could not store what was read about {record.thread}: {type(exc).__name__}")
     changes = {}
@@ -3645,7 +3648,9 @@ def _backfill_record(record, *, check_answered: bool = False):
         changes["opening"] = opening
     if answered:
         changes["answered_at"] = time.time()
-    if answered is not None:
+    if unconfirmed:
+        changes["answered_at"] = None
+    if answered is not None or unconfirmed:
         changes["answer_checked"] = True
     return dataclass_replace(record, **changes) if changes else record
 
