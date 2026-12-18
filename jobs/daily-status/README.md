@@ -21,9 +21,11 @@ Each weekday at 6:00 AM local time, this job posts the agent's status to a team 
 1. `daily-status.sh` runs as the agent's own principal, from the agent's home-base clone. It works
    out the window and creates `work/daily-status/<date>/`.
    It writes `threads.json` (`daily_status.py threads`), which lists the agent's live Slack thread
-   workspaces with their permalinks, bundles and `TASK.md` status lines. Transcripts carry no thread
-   ID, so this is how blocked and waiting items get a link to their thread. The renderer marks any
-   such item that has no thread link.
+   workspaces with their permalinks, bundles, `TASK.md` status lines and whether each is parked.
+   A thread can park in its own `TASK.md` or its bundle's, so both are read; `state.json` names the
+   bundle by its bare name, resolved under `worktrees/`. Transcripts carry no thread ID, so this is
+   how blocked and waiting items get a link to their thread. The renderer marks any such item that
+   has no thread link.
 2. **Author pass.** `claude -p` gathers facts from records:
    - GitHub, through the App wrapper;
    - Jira, through `jira_service.py`, including the parent epic of each ticket and all of that
@@ -52,6 +54,10 @@ Each weekday at 6:00 AM local time, this job posts the agent's status to a team 
    a thread with a turn in the window; any other item moves to "Open, idle" with the date of its
    thread's last turn, "no recent turn", or "no thread linked". If activity cannot be read, the
    post still goes out with the draft's own sorting, and the reason goes to the job log.
+
+   It also re-reads the parking records. Every thread whose `TASK.md` (its own or its bundle's) has
+   `Status: blocked` and `Disposition: parked` appears under "Blocked": any the draft left out are
+   added with fixed text and the thread link.
 
    It writes a `posted` marker, so a launchd re-fire does not post twice.
 

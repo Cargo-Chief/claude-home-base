@@ -25,12 +25,17 @@ Work from the workspace root ROOT_PLACEHOLDER. Use only read-only commands.
    - `last_turn`: when the thread last ran a turn, from the harness audit log, or empty;
    - `active`: true when that turn is recent enough to count as work in progress;
    - `bundle`: the ticket worktree bound to it, if any;
-   - `task_status`: its `TASK.md` status line;
-   - `transcript_dir`: where that thread's Claude transcripts are.
+   - `task_status`: the status line of the thread's own `TASK.md` or its bundle's;
+   - `parked`: true when either of those `TASK.md` files records parked work;
+   - `transcript_dirs`: where that thread's Claude transcripts can be: its bundle's directory first,
+     then its workspace's. Read every one that exists.
 
-   Read the transcripts of the threads updated in the window, and of any thread whose status is
-   blocked or parked. Use them only to find what is blocked, parked, or waiting on a person. A
-   `TASK.md` with `Status: blocked` and `Disposition: parked` is waiting on someone by definition.
+   Read the transcripts of the threads updated in the window, and of any thread that is `parked`
+   or whose status is blocked. Use them only to find what is blocked, parked, or waiting on a
+   person. A thread with `parked: true` is waiting on someone by definition, however old it is:
+   list it under `blocked`, and under `waiting_on_operator` when its transcript shows it waits on
+   Kirk. The harness adds any parked thread you leave out of `blocked` with a generic line, so
+   write it yourself to say what kind of wait it is.
    So is a thread whose last question to a person is one the work cannot continue without, such
    as how or by whom a change gets tested, and that no later turn answered or went on to do the
    work it was waiting for, even when the ticket's PRs have merged. An optional offer ("want me

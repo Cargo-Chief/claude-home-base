@@ -1,5 +1,6 @@
 import hashlib
 import json
+import re
 import sys
 import tempfile
 import time
@@ -179,7 +180,8 @@ class DailyStatusTest(_RunDirCase):
         bundle.mkdir(parents=True)
         (bundle / "TASK.md").write_text("# CN-1\n\nStatus: blocked\nDisposition: parked\n")
         entries = {
-            "a": {"channel": "C0BTN8L6G7P", "thread": "1764000000.123456", "bundle": str(bundle), "updated_at": 2},
+            # bot.py stores the bare bundle name, never a path.
+            "a": {"channel": "C0BTN8L6G7P", "thread": "1764000000.123456", "bundle": "CN-1-x", "updated_at": 2},
             "b": {"channel": "D0BTVV3EKFW", "thread": "1764000001.000001", "updated_at": 1},
             "c": {"channel": "#bad", "thread": "1764000002.000002"},
             "d": "not json",
@@ -194,10 +196,96 @@ class DailyStatusTest(_RunDirCase):
         ])
         self.assertEqual(threads[0]["bundle"], "CN-1-x")
         self.assertEqual(threads[0]["task_status"], "Status: blocked")
-        self.assertTrue(threads[0]["transcript_dir"].endswith("-worktrees-CN-1-x"))
+        self.assertTrue(threads[0]["parked"])
+        self.assertFalse(threads[1]["parked"])
+        self.assertEqual(threads[0]["transcript_dirs"], [
+            "~/.claude/projects/" + re.sub(r"[^A-Za-z0-9-]", "-", str(path)) for path in (bundle, base / "a")])
+        self.assertEqual(len(threads[1]["transcript_dirs"]), 1, "no bundle, workspace only")
         self.assertIsNone(thread_permalink("C1", "not-a-ts"))
         self.assertEqual([t["active"] for t in threads], [False, False], "no audit turns, no activity")
         self.assertEqual(thread_index(self.root / "missing", audit_log=self.root / "no-audit.log"), [])
+
+
+class ParkedThreadTest(_RunDirCase):
+    """A parked thread is read from its own TASK.md or its bundle's, and always posts under Blocked."""
+
+    THREAD = "https://cargochief.slack.com/archives/C0BTN8L6G7P/p1764000000123456"
+    OTHER = "https://cargochief.slack.com/archives/C0BTN8L6G7P/p1764000001000001"
+
+    def _thread(self, name, ts, task=None, bundle=None, bundle_task=None):
+        directory = self.root / "work" / "home-base" / name
+        directory.mkdir(parents=True)
+        state = {"channel": "C0BTN8L6G7P", "thread": ts, "updated_at": 2}
+        if bundle:
+            state["bundle"] = bundle
+        (directory / "state.json").write_text(json.dumps(state))
+        if task is not None:
+            (directory / "TASK.md").write_text(task)
+        if bundle_task is not None:
+            (self.root / "worktrees" / bundle).mkdir(parents=True)
+            (self.root / "worktrees" / bundle / "TASK.md").write_text(bundle_task)
+        return directory
+
+    def _index(self):
+        return {t["permalink"]: t for t in thread_index(self.root, audit_log=self.root / "no-audit.log")}
+
+    def test_thread_parking_record_wins_over_bundle_status(self):
+        self._thread("a", "1764000000.123456", task="# Epic\n\nStatus: blocked\nDisposition: parked\n",
+                     bundle="CN-9-epic", bundle_task="# CN-9\n- **Status:** in progress\n")
+        entry = self._index()[self.THREAD]
+        self.assertTrue(entry["parked"])
+        self.assertEqual(entry["task_status"], "Status: blocked")
+        self.assertEqual(entry["bundle"], "CN-9-epic")
+        self.assertTrue(entry["transcript_dirs"][0].endswith("-worktrees-CN-9-epic"))
+
+    def test_bundle_status_used_when_thread_has_none(self):
+        self._thread("a", "1764000000.123456", bundle="CN-9-epic", bundle_task="# CN-9\n- **Status:** in progress\n")
+        entry = self._index()[self.THREAD]
+        self.assertFalse(entry["parked"])
+        self.assertEqual(entry["task_status"], "- **Status:** in progress")
+
+    def test_torn_down_bundle_falls_back_to_thread_workspace(self):
+        directory = self._thread("a", "1764000000.123456", task="Status: blocked\nDisposition: parked\n",
+                                 bundle="CN-9-gone")
+        entry = self._index()[self.THREAD]
+        self.assertTrue(entry["parked"])
+        self.assertEqual(entry["bundle"], "CN-9-gone")
+        # Its earlier transcripts stay under the bundle's path; later sessions run in the workspace.
+        self.assertTrue(entry["transcript_dirs"][0].endswith("-worktrees-CN-9-gone"))
+        self.assertTrue(entry["transcript_dirs"][1].endswith("-work-home-base-" + directory.name))
+
+    def test_unsafe_bundle_name_is_ignored(self):
+        self._thread("a", "1764000000.123456", bundle="../outside")
+        outside = self.root / "outside"
+        outside.mkdir()
+        (outside / "TASK.md").write_text("Status: blocked\nDisposition: parked\n")
+        entry = self._index()[self.THREAD]
+        self.assertEqual(entry["bundle"], "")
+        self.assertFalse(entry["parked"])
+
+    def test_blocked_without_parked_disposition_is_not_parked(self):
+        self._thread("a", "1764000000.123456", task="Status: blocked\nDisposition: waiting on CI\n")
+        self.assertFalse(self._index()[self.THREAD]["parked"])
+
+    def test_parked_thread_missing_from_draft_is_added_once(self):
+        self._thread("a", "1764000000.123456", task="Status: blocked\nDisposition: parked\n")
+        self._thread("b", "1764000001.000001", bundle="CN-9-epic",
+                     bundle_task="# CN-9\n\nStatus: blocked\nDisposition: parked\n")
+        self._thread("c", "1764000002.000002", task="Status: in progress\n")
+        self._write(_draft(blocked=[{"text": "waits on a review", "links": [self.OTHER]}]))
+        outcome, text = build_post(self.run, "", audit_log=self.root / "no-audit.log")
+        self.assertEqual(outcome, "posted")
+        blocked = text.split("*Blocked*")[1].split("*Waiting on")[0]
+        self.assertIn("waits on a review", blocked)
+        self.assertEqual(blocked.count(self.OTHER), 1, "already listed, not added again")
+        self.assertIn("• Parked; its thread says what it waits on (<" + self.THREAD + "|thread>)", blocked)
+        self.assertNotIn("p1764000002000002", text)
+
+    def test_nothing_parked_leaves_blocked_empty(self):
+        self._thread("c", "1764000002.000002", task="Status: in progress\n")
+        self._write(_draft())
+        _, text = build_post(self.run, "", audit_log=self.root / "no-audit.log")
+        self.assertIn("*Blocked*\n• nothing", text)
 
 
 class WorkingOnActivityTest(_RunDirCase):

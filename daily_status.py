@@ -17,6 +17,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Mapping
 
+from cargo_chief_safety import BUNDLE_NAME
 from openai_fallback import is_claude_limit_notice
 from thread_handoff import slack_escape
 
@@ -67,6 +68,10 @@ AUDIT_BACKUPS = 3  # bot.py rotates audit.log with backupCount=3
 WITHHELD_TEXT = "Daily status withheld today: its privacy check did not clear the draft."
 LIMIT_TEXT = "Daily status unavailable today: Claude usage limit reached."
 MODEL_OUTPUTS = ("author.out", "review.out", "revise.out", "review-2.out")  # each pass's CLI stdout, written by the status job
+# The same two lines the harness requires of a parking record (cargo_chief_safety.validate_parking_claim).
+PARKED_STATUS_RE = re.compile(r"(?im)^status:\s*blocked\s*$")
+PARKED_DISPOSITION_RE = re.compile(r"(?im)^disposition:\s*parked\s*$")
+PARKED_TEXT = "Parked; its thread says what it waits on"
 
 
 class StatusError(ValueError):
@@ -202,6 +207,20 @@ def sort_by_activity(sections: dict[str, list[dict]], threads: list[dict]) -> di
     return out
 
 
+def add_parked(sections: dict[str, list[dict]], threads: list[dict]) -> dict[str, list[dict]]:
+    """List under "Blocked" every parked thread the draft left out of that section.
+
+    The parking record decides, not the model: a thread whose TASK.md, or its bundle's, records
+    parked work is blocked whatever the draft says. Added items carry fixed text and the thread link.
+    """
+    linked = {url for item in sections["blocked"] for url in item["links"]}
+    missing = [t for t in threads if t.get("parked") and t["permalink"] not in linked]
+    if not missing:
+        return sections
+    added = [{"text": PARKED_TEXT, "links": [t["permalink"]]} for t in missing]
+    return {**sections, "blocked": sections["blocked"] + added}
+
+
 def render(covers: str, sections: dict[str, list[dict]], mention_user: str) -> str:
     lines = [f"*Daily status* (covers {slack_escape(covers.strip())})"]
     for key, title in SECTIONS:
@@ -265,7 +284,7 @@ def build_post(
     workspace_root = run_dir.parent.parent.parent  # run_dir is <root>/work/daily-status/<date>
     try:
         threads = thread_index(workspace_root, audit_log=audit_log, now=now)
-        sections = sort_by_activity(sections, threads)
+        sections = add_parked(sort_by_activity(sections, threads), threads)
     except Exception as exc:  # the post must still go out; it then shows the draft's own sorting
         print(f"daily status: activity check skipped: {type(exc).__name__}", file=sys.stderr)
     return "posted", render(draft["covers"], sections, mention_user)
@@ -278,17 +297,44 @@ def thread_permalink(channel: str, thread: str) -> str | None:
     return f"{SLACK_WORKSPACE_URL}/archives/{channel}/p{match[1]}{match[2]}"
 
 
-def _task_status(directory: Path) -> str:
+def _task_record(directory: Path | None) -> tuple[str, bool]:
+    """A TASK.md's first status line, and whether it is a parking record."""
+    if directory is None:
+        return "", False
     task = directory / "TASK.md"
     try:
         if task.is_symlink() or not task.is_file():
-            return ""
-        for line in task.read_text(encoding="utf-8", errors="replace").splitlines()[:80]:
-            if line.lower().lstrip("*# -").startswith("status:"):
-                return line.strip()[:160]
+            return "", False
+        with task.open(encoding="utf-8", errors="replace") as handle:
+            text = handle.read(MAX_FILE_BYTES)
     except OSError:
-        return ""
-    return ""
+        return "", False
+    status = ""
+    for line in text.splitlines()[:80]:
+        if line.lower().lstrip("*# -").startswith("status:"):
+            status = line.strip()[:160]
+            break
+    return status, bool(PARKED_STATUS_RE.search(text) and PARKED_DISPOSITION_RE.search(text))
+
+
+def _bundle_dir(workspace_root: Path, bundle: object) -> Path | None:
+    """The bound bundle's directory. `state.json` stores the bare bundle name, never a path."""
+    if not isinstance(bundle, str) or not BUNDLE_NAME.fullmatch(bundle):
+        return None
+    return workspace_root / "worktrees" / bundle
+
+
+def _thread_task(thread_dir: Path, bundle_dir: Path | None) -> tuple[str, bool]:
+    """The thread's status line and whether it is parked, from its own TASK.md and its bundle's.
+
+    A thread may park in either file. A parking record wins; otherwise the thread's own status line,
+    then the bundle's.
+    """
+    own, own_parked = _task_record(thread_dir)
+    bundled, bundle_parked = _task_record(bundle_dir)
+    if own_parked or bundle_parked:
+        return (own if own_parked else bundled), True
+    return own or bundled, False
 
 
 def last_turns(audit_log: Path) -> dict[str, float]:
@@ -342,9 +388,12 @@ def thread_index(
         permalink = thread_permalink(str(state.get("channel", "")), str(state.get("thread", "")))
         if not permalink:
             continue
-        bundle = state.get("bundle")
-        bundle_path = Path(bundle) if isinstance(bundle, str) and bundle else None
-        cwd = bundle_path or state_file.parent
+        bundle_path = _bundle_dir(workspace_root, state.get("bundle"))
+        live_bundle = bundle_path if bundle_path and bundle_path.is_dir() and not bundle_path.is_symlink() else None
+        # A session runs in the bundle bound when it started, else in the thread workspace; it keeps that
+        # directory, so one thread's transcripts can sit under either.
+        cwds = [d for d in (bundle_path, state_file.parent) if d]
+        task_status, parked = _thread_task(state_file.parent, live_bundle)
         try:
             updated = float(state.get("updated_at") or state_file.stat().st_mtime)
             updated_text = time.strftime("%Y-%m-%d %H:%M", time.localtime(updated))
@@ -359,8 +408,9 @@ def thread_index(
             "last_turn": time.strftime("%Y-%m-%d %H:%M", time.localtime(turn)) if turn else "",
             "active": turn is not None and now - turn <= ACTIVE_WINDOW_SECONDS,
             "bundle": bundle_path.name if bundle_path else "",
-            "task_status": _task_status(bundle_path) if bundle_path else _task_status(state_file.parent),
-            "transcript_dir": "~/.claude/projects/" + re.sub(r"[^A-Za-z0-9-]", "-", str(cwd)),
+            "task_status": task_status,
+            "parked": parked,
+            "transcript_dirs": ["~/.claude/projects/" + re.sub(r"[^A-Za-z0-9-]", "-", str(d)) for d in cwds],
         }))
     threads.sort(key=lambda pair: pair[0], reverse=True)
     return [entry for _, entry in threads]
