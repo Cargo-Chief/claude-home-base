@@ -1247,8 +1247,14 @@ def transfer_bundle(
     return candidate
 
 
+# A TASK.md parking record; daily_status.py reads parked threads with the same lines and limit.
+PARKING_STATUS_LINE = re.compile(r"(?im)^status:\s*blocked\s*$")
+PARKING_DISPOSITION_LINE = re.compile(r"(?im)^disposition:\s*parked\s*$")
+PARKING_TARGET_MAX_BYTES = 1024 * 1024
+
+
 def _read_parking_target(path: Path) -> str:
-    if not path.is_file() or path.is_symlink() or path.stat().st_size > 1024 * 1024:
+    if not path.is_file() or path.is_symlink() or path.stat().st_size > PARKING_TARGET_MAX_BYTES:
         raise SafetyError("parking target is missing or unsafe")
     return path.read_text(encoding="utf-8")
 
@@ -1274,8 +1280,8 @@ def validate_parking_claim(workspace: ThreadWorkspace) -> ParkingRecord | None:
         allowed_tasks.add(bundle / "TASK.md")
     if resolved in allowed_tasks:
         content = _read_parking_target(target)
-        blocked = re.search(r"(?im)^status:\s*blocked\s*$", content)
-        parked = re.search(r"(?im)^disposition:\s*parked\s*$", content)
+        blocked = PARKING_STATUS_LINE.search(content)
+        parked = PARKING_DISPOSITION_LINE.search(content)
         if not blocked or not parked:
             raise SafetyError(
                 "TASK.md parking record must contain Status: blocked and Disposition: parked"

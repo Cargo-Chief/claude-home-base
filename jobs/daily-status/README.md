@@ -13,8 +13,9 @@ Each weekday at 6:00 AM local time, this job posts the agent's status to a team 
   of its child tickets sit in each status (left out when no ticket has an epic parent);
 - what is blocked, including work waiting on a person's answer or test;
 - what is waiting on the operator, with the operator @-mentioned; these items also appear under
-  blocked. Each section lists at most 10 items: blocked leaves out operator items first, then the
-  least recently worked, and waiting on the operator keeps its 10 most recently worked.
+  blocked. Each section of the draft lists at most 10 items: blocked leaves out operator items
+  first, then the least recently worked, and waiting on the operator keeps its 10 most recently
+  worked. Parked threads the draft left out are added to blocked on top of that (step 4).
 
 ## How it works
 
@@ -56,8 +57,11 @@ Each weekday at 6:00 AM local time, this job posts the agent's status to a team 
    post still goes out with the draft's own sorting, and the reason goes to the job log.
 
    It also re-reads the parking records. Every thread whose `TASK.md` (its own or its bundle's) has
-   `Status: blocked` and `Disposition: parked` appears under "Blocked": any the draft left out are
-   added with fixed text and the thread link.
+   the harness's parking lines, `Status: blocked` and `Disposition: parked`, appears under
+   "Blocked": the draft's leftovers are added with fixed text and the thread link, at most 10, most
+   recently updated first, outside the draft's 10-item cap. A record stays until its thread rewrites
+   it, so a stale one keeps posting. A thread parked in a docs plan, or whose bundle was released,
+   is not detected this way and relies on the draft.
 
    It writes a `posted` marker, so a launchd re-fire does not post twice.
 

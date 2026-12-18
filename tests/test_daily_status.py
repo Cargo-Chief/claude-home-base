@@ -195,7 +195,7 @@ class DailyStatusTest(_RunDirCase):
             "https://cargochief.slack.com/archives/D0BTVV3EKFW/p1764000001000001",
         ])
         self.assertEqual(threads[0]["bundle"], "CN-1-x")
-        self.assertEqual(threads[0]["task_status"], "Status: blocked")
+        self.assertEqual(threads[0]["task_status"], "Status: blocked; Disposition: parked")
         self.assertTrue(threads[0]["parked"])
         self.assertFalse(threads[1]["parked"])
         self.assertEqual(threads[0]["transcript_dirs"], [
@@ -234,7 +234,7 @@ class ParkedThreadTest(_RunDirCase):
                      bundle="CN-9-epic", bundle_task="# CN-9\n- **Status:** in progress\n")
         entry = self._index()[self.THREAD]
         self.assertTrue(entry["parked"])
-        self.assertEqual(entry["task_status"], "Status: blocked")
+        self.assertEqual(entry["task_status"], "Status: blocked; Disposition: parked")
         self.assertEqual(entry["bundle"], "CN-9-epic")
         self.assertTrue(entry["transcript_dirs"][0].endswith("-worktrees-CN-9-epic"))
 
@@ -280,6 +280,39 @@ class ParkedThreadTest(_RunDirCase):
         self.assertEqual(blocked.count(self.OTHER), 1, "already listed, not added again")
         self.assertIn("• Parked; its thread says what it waits on (<" + self.THREAD + "|thread>)", blocked)
         self.assertNotIn("p1764000002000002", text)
+
+    def test_parking_record_anywhere_up_to_the_harness_limit(self):
+        filler = "- log line\n" * 7000  # ~77 KB before the record
+        self._thread("a", "1764000000.123456", task="- **Status:** in progress\n" + filler + "Status: blocked\nDisposition: parked\n")
+        entry = self._index()[self.THREAD]
+        self.assertTrue(entry["parked"], "a record past 64 KB still counts")
+        self.assertEqual(entry["task_status"], "Status: blocked; Disposition: parked", "never the stale top line")
+        oversized = "Status: blocked\nDisposition: parked\n" + "x" * (1024 * 1024)
+        self._thread("b", "1764000001.000001", task=oversized)
+        self.assertFalse(self._index()[self.OTHER]["parked"], "the harness refuses records over 1 MiB")
+
+    def test_symlinked_bundle_is_not_read(self):
+        outside = self.root / "outside"
+        outside.mkdir()
+        (outside / "TASK.md").write_text("Status: blocked\nDisposition: parked\n")
+        (self.root / "worktrees").mkdir()
+        (self.root / "worktrees" / "CN-9-epic").symlink_to(outside)
+        self._thread("a", "1764000000.123456", bundle="CN-9-epic")
+        self.assertFalse(self._index()[self.THREAD]["parked"])
+
+    def test_overlong_channel_id_is_not_a_thread(self):
+        directory = self.root / "work" / "home-base" / "x"
+        directory.mkdir(parents=True)
+        (directory / "state.json").write_text(json.dumps({"channel": "C" + "A" * 500, "thread": "1764000000.123456"}))
+        (directory / "TASK.md").write_text("Status: blocked\nDisposition: parked\n")
+        self.assertEqual(self._index(), {})
+
+    def test_added_parked_items_are_capped(self):
+        for i in range(15):
+            self._thread(f"t{i}", f"17640000{i:02d}.000001", task="Status: blocked\nDisposition: parked\n")
+        self._write(_draft())
+        _, text = build_post(self.run, "", audit_log=self.root / "no-audit.log")
+        self.assertEqual(text.count("Parked; its thread says what it waits on"), 10)
 
     def test_nothing_parked_leaves_blocked_empty(self):
         self._thread("c", "1764000002.000002", task="Status: in progress\n")

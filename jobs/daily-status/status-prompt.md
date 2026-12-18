@@ -26,7 +26,9 @@ Work from the workspace root ROOT_PLACEHOLDER. Use only read-only commands.
    - `active`: true when that turn is recent enough to count as work in progress;
    - `bundle`: the ticket worktree bound to it, if any;
    - `task_status`: the status line of the thread's own `TASK.md` or its bundle's;
-   - `parked`: true when either of those `TASK.md` files records parked work;
+   - `parked`: true when either of those `TASK.md` files holds a parking record (`Status: blocked`
+     and `Disposition: parked`). A thread that parked in a docs plan is not flagged, so a blocked
+     status line still means read its transcripts;
    - `transcript_dirs`: where that thread's Claude transcripts can be: its bundle's directory first,
      then its workspace's. Read every one that exists.
 
