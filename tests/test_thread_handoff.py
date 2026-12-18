@@ -10,6 +10,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parents[1]))
 
 import thread_handoff
+import cargo_chief_safety
 from cargo_chief_safety import (
     HANDOFF_CLAIM_NAME,
     check_bundle_handoff,
@@ -642,7 +643,9 @@ class HandoffBundleTest(unittest.TestCase):
         audit_logger.addHandler(self.audit)
         audit_logger.propagate = False
         audit_logger.setLevel(logging.INFO)
-        self.namespace = _compile(("_delegation_blocked", "_take_handoff", "_thread_link", "_move_handoff_bundle", "_start_handoff"), {
+        self.namespace = _compile(("_delegation_blocked", "_take_handoff", "_thread_link", "_move_handoff_bundle", "_start_handoff",
+                                   "_record_handoff_thread"), {
+            "mark_thread_answered": cargo_chief_safety.mark_thread_answered,
             "ThreadWorkspace": ThreadWorkspace,
             "HandoffRequest": HandoffRequest,
             "SafetyError": SafetyError,

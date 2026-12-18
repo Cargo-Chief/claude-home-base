@@ -413,7 +413,7 @@ class RunQuickTurnTest(unittest.TestCase):
 		self.addCleanup(self.temp.cleanup)
 		self.root = Path(self.temp.name)
 		self.posts, self.spawned, self.prepared, self.stopped, self.lookups = [], [], [], [], []
-		self.linked, self.openings = [], []
+		self.linked, self.openings, self.answered = [], [], []
 		self.proc = FakeProc(result("It is on dev."))
 		self.existing = False
 		self.slots = threading.BoundedSemaphore(2)
@@ -443,7 +443,8 @@ class RunQuickTurnTest(unittest.TestCase):
 				{"ts": "2.0", "thread_ts": "1.0", "text": "deployed"}]},
 			_quick_live_sessions=lambda channel, thread, cancelled: [{"this_thread": True, "thread_link": "https://x/1"}],
 			_quick_linked_threads=lambda text, channel, cancelled: self.linked.append(text) or [],
-			_quick_recent_threads=lambda channel, thread, root, cancelled: [
+			_note_answered=lambda channel, thread: self.answered.append(thread),
+			_quick_recent_threads=lambda channel, thread, cancelled: [
 				{"thread_link": "https://x/9", "opening": "Lori at Buchanan", "this_thread": False}],
 			stop_process_tree=lambda proc: self.stopped.append(proc.pid),
 			chunk_message=lambda text: [text[i:i + 10] for i in range(0, len(text), 10)],
@@ -455,17 +456,18 @@ class RunQuickTurnTest(unittest.TestCase):
 	def post(self, channel, text, thread_ts=None):
 		self.posts.append(text)
 
-	def run_turn(self, env=None, timeout=240):
+	def run_turn(self, env=None, timeout=240, opening="the root message"):
 		policy = mock.MagicMock(root=self.root)
 		with mock.patch.dict(os.environ, env or {"PATH": "/bin"}, clear=True):
 			return self.ns["_run_quick_turn"](
 				lane=QuickLaneConfig("claude-opus-5-5", "medium", timeout), channel="C1", thread_ts="1.0",
 				user_id="UKIRK", room_policy=policy, prompt="envelope", message="status of CN-1?",
-				cancelled=self.cancel)
+				cancelled=self.cancel, opening=opening)
 
 	def test_an_answer_posts_and_ends_the_message(self):
 		self.assertEqual("answered", self.run_turn())
 		self.assertEqual("It is on dev.", "".join(self.posts))
+		self.assertEqual(["1.0"], self.answered, "a posted answer marks the thread answered")
 		cmd, kwargs = self.spawned[0]
 		self.assertIn("--restricted", cmd)
 		self.assertEqual(self.root / "docs", kwargs["cwd"], "the turn runs in the docs repo, not the root")
@@ -484,7 +486,7 @@ class RunQuickTurnTest(unittest.TestCase):
 	def test_a_new_thread_gets_a_workspace_and_an_existing_one_is_left_alone(self):
 		self.run_turn()
 		self.assertEqual(["1.0"], self.prepared)
-		self.assertEqual(["status of CN-1?"], self.openings, "a new thread records its opening message")
+		self.assertEqual(["the root message"], self.openings, "a new thread records the opening it was given")
 		self.existing = True
 		self.run_turn()
 		self.assertEqual(["1.0"], self.prepared, "an existing workspace keeps its saved session")
@@ -558,6 +560,7 @@ class RunQuickTurnTest(unittest.TestCase):
 		self.proc = FakeProc(result("SKIP"))
 		self.assertEqual("skipped", self.run_turn())
 		self.assertEqual([], self.posts)
+		self.assertEqual([], self.answered, "a skipped thread is not marked answered")
 
 	def test_a_timeout_stops_the_tree_without_waiting_on_the_pipes_and_hands_off(self):
 		self.proc = FakeProc(hang=None)

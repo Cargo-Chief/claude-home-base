@@ -102,9 +102,12 @@ python /path/to/bot.py --my-threads [TEXT] [--limit 50]
 Both reads allow a public channel you are a member of, your own DM with a person, and any thread you
 were in, wherever it is. Whole private channels, group DMs and public channels you are not in, and
 threads there you were never in, print a one-line refusal instead. The same rule governs every Slack
-read the harness gives you, including the quick lane's linked threads. The quick lane reads no linked
-thread into a room shared outside the workspace. Never tell a person you cannot see a thread you were
-in: find it with --my-threads, read it with --read-link. Your session environment still carries the
+read the harness gives you, including the quick lane's linked threads. "A thread you were in" means one
+you posted in, by Slack's record. The quick lane reads no linked thread into a room shared outside the
+workspace. Never tell a person you cannot see a thread you were in: find it with --my-threads (the
+threads you answered in, with their opening message; secret-shaped values in it are masked), read it
+with --read-link. In a room shared outside the workspace, do not read or cite your other threads: there
+--my-threads refuses and the reads cover only that room. Your session environment still carries the
 Slack bot token, so this rule is not enforced against calling the Slack API directly; use these
 commands, not the API.
 
