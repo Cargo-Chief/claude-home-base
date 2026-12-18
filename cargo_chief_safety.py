@@ -873,10 +873,11 @@ def _rewrite_thread_state(state_file: Path, channel: str, thread: str, change: C
 
 
 def record_thread_facts(record: ThreadRecord, *, opening: str | None = None, answered: bool | None = None,
-                        now: float | None = None) -> bool:
+                        unconfirmed: bool = False, now: float | None = None) -> bool:
     """Store what a Slack read learned about a thread, never overwriting a stored value; True when written.
 
     ``answered`` True sets ``answered_at``; False records that the thread was checked and not answered.
+    ``unconfirmed`` clears an ``answered_at`` that Slack shows no post of this bot's to back.
     """
     text = thread_opening_text(opening)
 
@@ -889,6 +890,9 @@ def record_thread_facts(record: ThreadRecord, *, opening: str | None = None, ans
             state["answered_at"] = now if now is not None else time.time()
             changed = True
         elif answered is False and "answered_at" not in state:
+            state["answered_at"] = None
+            changed = True
+        if unconfirmed and state.get("answered_at"):
             state["answered_at"] = None
             changed = True
         return changed
@@ -2643,7 +2647,8 @@ def _build_harness_prompt(
         "error contents, security detail or production state. For work whose thread is a DM or a "
         "private channel, you may answer the question from what that thread says (for example whether "
         "two issues are the same, or what was decided), in your own words, but do not quote it or link it "
-        "here.\n"
+        "here, and customer or carrier names, contacts, credentials, security detail and production state "
+        "from it never go into a channel, paraphrased or not.\n"
         "- Before reporting blocked or parked work, write durable state to either this thread's "
         "TASK.md (with exact fields `Status: blocked` and `Disposition: parked`), its bound bundle "
         "TASK.md, or a docs plan "

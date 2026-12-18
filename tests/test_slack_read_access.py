@@ -693,6 +693,11 @@ class MyThreadsTest(unittest.TestCase):
 		self.slack.bot_threads.discard(("C0PRIVATE", "1765200000.000005"))
 		self.assertNotIn("root C0PRIVATE", self.my_threads())
 		self.assertNotIn("opening", self.state(forged))
+		self.assertIsNone(self.state(forged)["answered_at"], "an answered mark Slack does not back is cleared")
+		reads = len(self.slack.reads)
+		self.my_threads("anything")
+		self.backfill()
+		self.assertEqual(reads, len(self.slack.reads), "a cleared thread is not read again")
 
 	def test_a_failed_fetch_is_listed_and_reported(self):
 		self.thread("C0PRIVATE", "1765200000.000004", 100.0)

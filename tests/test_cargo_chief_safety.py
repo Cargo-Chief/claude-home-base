@@ -1184,6 +1184,7 @@ class PreflightTest(unittest.TestCase):
         self.assertIn("For work whose thread is a DM or a private channel, you may answer the question from what "
                       "that thread says", flat)
         self.assertNotIn("give only the ticket key", flat)
+        self.assertIn("from it never go into a channel, paraphrased or not", flat)
         quick = " ".join(__import__("cargo_chief_safety").QUICK_HARNESS_PROMPT.split())
         self.assertIn("you may answer the question from what that thread says", quick)
         self.assertIn("without quoting or linking it", quick)
