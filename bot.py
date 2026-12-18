@@ -15,6 +15,7 @@ Also supports proactive messaging and read access via CLI:
     echo '{"result":"..."}' | python bot.py --send-result USER_ID
     python bot.py --history CHANNEL_ID [--limit 50] [--thread THREAD_TS]
     python bot.py --read-link SLACK_PERMALINK [--limit 50]
+    python bot.py --my-threads [TEXT] [--limit 50]
     python bot.py --find-channel SUBSTRING
 """
 
@@ -37,7 +38,7 @@ import time
 import urllib.error
 import urllib.request
 import signal
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace as dataclass_replace
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -119,6 +120,15 @@ from cargo_chief_safety import (
     validate_codex_runtime,
     codex_protected_paths,
     write_private_json,
+    agent_thread_records,
+    format_my_threads,
+    own_thread_workspace,
+    record_thread_facts,
+    mark_thread_answered,
+    thread_entry,
+    MY_THREADS_OPENING_CHARS,
+    thread_matches,
+    thread_opening_text,
 )
 from agent_identity import canonical_identity_root, load_identity_context, validate_store
 from slack_prompting import (
@@ -595,33 +605,41 @@ class SlackReadRefused(Exception):
     """An agent-facing Slack read the access rule forbids; the message is the reason, never content."""
 
 
-def _slack_conversation(channel_id: str) -> dict | None:
-    """conversations.info's channel object, cached briefly; None when Slack cannot say."""
+def _slack_conversation(channel_id: str, cached_only: bool = False) -> dict | None:
+    """conversations.info's channel object, cached briefly; None when Slack cannot say, or uncached with cached_only."""
     now = time.monotonic()
     with _slack_read_cache_lock:
         cached = _slack_read_cache.get(channel_id)
         if cached is not None and now - cached[0] < SLACK_READ_CACHE_SECONDS:
             return cached[1]
+    if cached_only:
+        return None
     try:
         info = slack_client.conversations_info(channel=channel_id)["channel"]
         info = info if isinstance(info, dict) else None
     except Exception as exc:
         logger.warning(f"Could not check conversation {channel_id} for a read: {type(exc).__name__}")
         return None
-    with _slack_read_cache_lock:
-        _slack_read_cache[channel_id] = (now, info)
+    _slack_read_cache_put(channel_id, (now, info))
     return info
 
 
-def slack_read_allowed(channel_id: str) -> tuple[bool, str]:
-    """The one gate for agent-facing Slack reads: a public channel this bot is in, or its own DM.
+SLACK_READ_CACHE_MAX = 2000
 
-    Private channels, group DMs and public channels it is not in are refused. The harness's own reads
-    of the thread a turn runs in do not come through here.
-    """
-    info = _slack_conversation(channel_id)
-    if info is None:
-        return False, "could not check that conversation with Slack"
+
+def _slack_read_cache_put(key: str, value: tuple) -> None:
+    """Cache one read answer; past SLACK_READ_CACHE_MAX entries the thread answers are dropped first."""
+    with _slack_read_cache_lock:
+        if len(_slack_read_cache) >= SLACK_READ_CACHE_MAX:
+            for stale in [k for k in _slack_read_cache if k.startswith("thread:")]:
+                del _slack_read_cache[stale]
+            if len(_slack_read_cache) >= SLACK_READ_CACHE_MAX:
+                _slack_read_cache.clear()
+        _slack_read_cache[key] = value
+
+
+def _channel_read_rule(info: dict) -> tuple[bool, str]:
+    """The whole-conversation rule: a public channel this bot is in, or its own DM."""
     if info.get("is_mpim"):
         return False, "it is a group DM"
     if info.get("is_im"):
@@ -633,6 +651,122 @@ def slack_read_allowed(channel_id: str) -> tuple[bool, str]:
     if info.get("is_channel"):
         return False, "this agent is not a member of that public channel"
     return False, "it is not a conversation this agent may read"
+
+
+SLACK_THREAD_SCAN_LIMIT = 2000
+_slack_identity_cache: dict = {}
+
+
+def _slack_identity() -> dict:
+    """auth.test's user_id, bot_id and workspace url for this token, cached once it answers; {} when it cannot."""
+    if _slack_identity_cache:
+        return _slack_identity_cache
+    try:
+        result = slack_client.auth_test()
+        found = {"user_id": result.get("user_id") or "", "bot_id": result.get("bot_id") or "",
+                 "url": result.get("url") or ""}
+    except Exception as exc:
+        logger.warning(f"Could not identify this bot with Slack: {type(exc).__name__}")
+        return {}
+    _slack_identity_cache.update(found)
+    return _slack_identity_cache
+
+
+def _own_bot_user_id() -> str:
+    return BOT_USER_ID or _slack_identity().get("user_id", "")
+
+
+def _is_own_post(message: dict) -> bool:
+    """Whether a Slack message was posted by this bot: its user id, or its bot id."""
+    user = _own_bot_user_id()
+    if user and message.get("user") == user:
+        return True
+    bot_id = message.get("bot_id")
+    return bool(bot_id) and bot_id == _slack_identity().get("bot_id")
+
+
+def _agent_thread_roots() -> list[Path]:
+    """Every root this agent keeps thread workspaces under: the configured rooms' roots and CARGO_CHIEF_ROOT."""
+    roots = list(configured_roots(_load_model_config()))
+    env_root = os.environ.get("CARGO_CHIEF_ROOT", "")
+    if env_root:
+        roots.append(Path(env_root))
+    unique: dict[Path, Path] = {}
+    for root in roots:
+        try:
+            unique.setdefault(root.resolve(), root)
+        except OSError:
+            continue
+    return list(unique.values())
+
+
+def _bot_posted_in_thread(channel: str, thread_ts: str) -> bool:
+    """Whether this bot wrote in the thread, scanning up to SLACK_THREAD_SCAN_LIMIT messages; Slack errors raise."""
+    cursor, seen = None, 0
+    while seen < SLACK_THREAD_SCAN_LIMIT:
+        kwargs = {"cursor": cursor} if cursor else {}
+        page = slack_client.conversations_replies(channel=channel, ts=thread_ts, limit=200, **kwargs)
+        messages = page.get("messages", [])
+        if any(_is_own_post(m) for m in messages):
+            return True
+        seen += len(messages)
+        cursor = (page.get("response_metadata") or {}).get("next_cursor")
+        if not messages or not page.get("has_more") or not cursor:
+            break
+    return False
+
+
+def _was_in_thread(channel: str, thread_ts: str) -> tuple[bool, str]:
+    """Whether this bot posted in a thread, by Slack's own record; the answer is cached briefly either way."""
+    key = f"thread:{channel}:{thread_ts}"
+    now = time.monotonic()
+    with _slack_read_cache_lock:
+        cached = _slack_read_cache.get(key)
+    if cached is not None and now - cached[0] < SLACK_READ_CACHE_SECONDS:
+        was_in = bool((cached[1] or {}).get("in_thread"))
+        return was_in, "" if was_in else "this agent was not in that thread"
+    try:
+        was_in = _bot_posted_in_thread(channel, thread_ts)
+    except Exception as exc:
+        return False, f"Slack would not show that thread ({_slack_error_label(exc)})"
+    _slack_read_cache_put(key, (now, {"in_thread": was_in}))
+    return was_in, "" if was_in else "this agent was not in that thread"
+
+
+def slack_read_allowed(channel_id: str, thread_ts: str | None = None) -> tuple[bool, str]:
+    """The one gate for agent-facing Slack reads: a public channel this bot is in, its own DM, or a thread it was in.
+
+    A thread counts when Slack shows this bot posted in it; local state is never trusted. Whole-conversation reads of
+    private channels, group DMs and public channels it is not in are refused, and so is anything Slack
+    cannot describe. The harness's own reads of the thread a turn runs in do not come through here.
+    """
+    info = _slack_conversation(channel_id)
+    if info is None:
+        return False, "could not check that conversation with Slack"
+    allowed, reason = _channel_read_rule(info)
+    if allowed or not thread_ts:
+        return allowed, reason
+    was_in, why = _was_in_thread(channel_id, thread_ts)
+    if was_in:
+        return True, "a thread this agent was in"
+    return False, f"{reason}, and {why}"
+
+
+def _permitted_link_root(link) -> str:
+    """The root of the thread a permalink points into, once the gate permits reading it; refusals raise."""
+    allowed, reason = slack_read_allowed(link.channel)
+    if allowed:
+        return link.thread_ts or _thread_root(link.channel, link.ts)
+    if _slack_conversation(link.channel) is None:
+        raise SlackReadRefused(reason)
+    try:
+        root = link.thread_ts or _thread_root(link.channel, link.ts)
+    except Exception as exc:
+        raise SlackReadRefused(f"{reason}, and Slack would not show that thread ({_slack_error_label(exc)})") from None
+    allowed, reason = slack_read_allowed(link.channel, root)
+    if not allowed:
+        raise SlackReadRefused(reason)
+    return root
 
 
 def _get_user_name(user_id: str) -> str:
@@ -1155,6 +1289,7 @@ def _spawn_claude_process(
     review_policy: RoomPolicy | None = None,
     review_pr: str = "",
     review_plan: ReviewPlan | None = None,
+    opening: str | None = None,
 ) -> tuple[subprocess.Popen, ThreadWorkspace]:
     """Spawn a long-lived Claude CLI process with stream-json I/O.
 
@@ -1181,7 +1316,7 @@ def _spawn_claude_process(
     for warning in preflight_room(policy):
         logger.warning(f"Cargo Chief preflight: {warning}")
     workspace = prepare_thread_workspace(
-        policy.root, channel=channel, thread=thread_ts, session_id=session_id
+        policy.root, channel=channel, thread=thread_ts, session_id=session_id, opening=opening
     )
     escalation_message_file = workspace.escalation_message_file
     escalation_receipt_file = workspace.escalation_receipt_file
@@ -1769,7 +1904,7 @@ def _reader_loop(session: LiveSession) -> None:
 def _get_or_create_live_session(
     thread_ts: str, channel: str, user_id: str = "", review_policy: RoomPolicy | None = None,
     review_pr: str = "", review_plan: ReviewPlan | None = None, existing_only: bool = False,
-    resume_session: str = "",
+    resume_session: str = "", opening: str | None = None,
 ) -> LiveSession:
     """Get an existing live session or create a new one.
 
@@ -1838,6 +1973,7 @@ def _get_or_create_live_session(
             review_policy=review_policy,
             review_pr=review_pr,
             review_plan=review_plan,
+            opening=opening,
         )
         session = LiveSession(
             proc=proc,
@@ -2555,10 +2691,10 @@ def fetch_channel_history(
 ) -> str:
     """Return formatted message history for a channel, or a single thread.
 
-    Raises SlackReadRefused unless slack_read_allowed permits the channel: a public
-    channel this bot is a member of, or its own DM.
+    Raises SlackReadRefused unless slack_read_allowed permits it: a public channel this bot
+    is a member of, its own DM, or (with thread_ts) a thread this agent was in.
     """
-    allowed, reason = slack_read_allowed(channel)
+    allowed, reason = slack_read_allowed(channel, thread_ts)
     if not allowed:
         raise SlackReadRefused(reason)
     if thread_ts:
@@ -2595,10 +2731,7 @@ def read_slack_link(url: str, limit: int = 50) -> str:
     link = parse_slack_permalink(url)
     if link is None:
         raise SlackReadRefused("that is not a Slack message link")
-    allowed, reason = slack_read_allowed(link.channel)
-    if not allowed:
-        raise SlackReadRefused(reason)
-    root = link.thread_ts or _thread_root(link.channel, link.ts)
+    root = _permitted_link_root(link)
     return fetch_channel_history(link.channel, limit=limit, thread_ts=root)
 
 
@@ -2612,8 +2745,28 @@ def _slack_error_label(exc: BaseException) -> str:
     return code if isinstance(code, str) and code else type(exc).__name__
 
 
+def _cli_room_refusal() -> str:
+    """Why this turn's own room may not take reads of other threads: shared outside the workspace or unknown.
+
+    "" when it may, or when no turn's room is in the environment.
+    """
+    here = os.environ.get("CLAUDE_CHANNEL_ID", "")
+    if not here:
+        return ""
+    info = _slack_conversation(here)
+    if info is None:
+        return "could not check this turn's room with Slack, so other threads are not read into it"
+    if info.get("is_ext_shared") or info.get("is_shared") or info.get("is_org_shared"):
+        return "this turn's room is shared outside the workspace, so other threads are not read into it"
+    return ""
+
+
 def _print_slack_read(history: str | None, read_link: str | None, thread: str | None, limit: int) -> None:
     """Run --history or --read-link; a refusal or a Slack failure exits with one line on stderr."""
+    target = history or getattr(parse_slack_permalink(read_link), "channel", "")
+    blocked = _cli_room_refusal()
+    if blocked and target != os.environ.get("CLAUDE_CHANNEL_ID", ""):
+        raise SystemExit(f"refused: {blocked}")
     try:
         if history:
             print(fetch_channel_history(history, limit=limit, thread_ts=thread))
@@ -2671,6 +2824,7 @@ def _run_openai_fallback(
     max_duration: float = MAX_TURN_RUNTIME,
     record_user: bool = True,
     resume_only: bool = False,
+    opening: str | None = None,
 ) -> tuple[str | None, ThreadWorkspace]:
     """Run one profile-governed Codex turn, apply the shared harness claims, and return the session and workspace.
 
@@ -2685,6 +2839,7 @@ def _run_openai_fallback(
         channel=channel,
         thread=thread_ts,
         session_id=_get_openai_session(thread_ts),
+        opening=opening,
     )
     prepare_owner_delegation_state(
         workspace.delegation_budget_file,
@@ -3320,8 +3475,7 @@ def _quick_lookups(text: str, root, env: dict, cancelled: threading.Event) -> di
 def _quick_linked_threads(text: str, channel: str, cancelled: threading.Event) -> list[dict]:
     """The Slack threads a message links, read through the access gate and capped; refusals say why.
 
-    Nothing is read into a room shared outside the workspace, or one Slack cannot describe, and a DM
-    is read only into a turn running in that same DM.
+    Nothing is read into a room shared outside the workspace, or one Slack cannot describe.
     """
     links = slack_permalinks(text)
     if not links:
@@ -3341,17 +3495,8 @@ def _quick_linked_threads(text: str, channel: str, cancelled: threading.Event) -
         if blocked:
             found.append({**entry, "not_read": blocked})
             continue
-        allowed, reason = slack_read_allowed(link.channel)
-        info = _slack_conversation(link.channel) if allowed else None
-        if allowed and info is None:
-            allowed, reason = False, "could not check that conversation with Slack"
-        elif allowed and info.get("is_im") and link.channel != channel:
-            allowed, reason = False, "a DM is only read inside that DM"
-        if not allowed:
-            found.append({**entry, "not_read": reason})
-            continue
         try:
-            root = link.thread_ts or _thread_root(link.channel, link.ts)
+            root = _permitted_link_root(link)
             text_read = fetch_channel_history(link.channel, limit=200, thread_ts=root)
         except SlackReadRefused as exc:
             found.append({**entry, "not_read": str(exc)})
@@ -3371,23 +3516,40 @@ _quick_session_meta: dict[tuple[str, str], tuple[float, str, list[str]]] = {}
 _quick_session_meta_lock = threading.Lock()
 
 
-def _quick_session_room(channel: str) -> str:
-    """A live session's room for the quick lane: "dm", "channel" (public), or "private" when unsure."""
-    info = _slack_conversation(channel)
+def _room_kind(info: dict | None) -> str:
+    """The one room classifier for listings: dm, group-dm, private, channel (public) or unknown."""
     if info is None:
-        return "private"
-    if info.get("is_mpim") or info.get("is_private") or info.get("is_group"):
-        return "private"
+        return "unknown"
+    if info.get("is_mpim"):
+        return "group-dm"
     if info.get("is_im"):
         return "dm"
-    return "channel" if info.get("is_channel") else "private"
+    if info.get("is_private") or info.get("is_group"):
+        return "private"
+    return "channel" if info.get("is_channel") else "unknown"
+
+
+def _quick_session_room(channel: str) -> str:
+    return _room_kind(_slack_conversation(channel))
+
+
+def _session_opening(live) -> str | None:
+    """A live session's stored opening message, capped for listing; None when its workspace has none."""
+    workspace = getattr(live, "workspace", None)
+    try:
+        state = json.loads(workspace.state_file.read_text(encoding="utf-8")) if workspace else {}
+    except (OSError, ValueError):
+        return None
+    opening = state.get("opening") if isinstance(state, dict) else None
+    if not isinstance(opening, str) or not opening:
+        return None
+    return opening if len(opening) <= MY_THREADS_OPENING_CHARS else opening[:MY_THREADS_OPENING_CHARS] + "..."
 
 
 def _quick_live_sessions(channel: str, thread_ts: str, cancelled: threading.Event | None = None) -> list[dict]:
-    """This agent's live work sessions: thread link, room, state, idle seconds, tickets and latest progress line.
+    """This agent's live work sessions: thread link, room, state, idle seconds, tickets, opening and progress line.
 
-    A DM or private session in another room is listed by state, idle time and tickets only. Nothing is
-    listed into a room shared outside the workspace or one Slack cannot describe.
+    Nothing is listed into a room shared outside the workspace or one Slack cannot describe.
     """
     here = _slack_conversation(channel)
     if here is None or here.get("is_ext_shared") or here.get("is_shared") or here.get("is_org_shared"):
@@ -3417,19 +3579,178 @@ def _quick_live_sessions(channel: str, thread_ts: str, cancelled: threading.Even
         state = "working" if working else "idle"
         idle = max(0, int(now - live.last_activity))
         room = _quick_session_room(live.channel)
-        if room != "channel" and live.channel != channel:
-            listed.append({"this_thread": False, "room": room, "state": state,
-                           "seconds_since_activity": idle, "tickets": tickets})
-            continue
         reporter = live.reporter
         progress = reporter.step if working and reporter is not None and reporter.active else ""
         listed.append({
             "this_thread": ts == thread_ts and live.channel == channel,
             "thread_link": link or None, "channel": live.channel, "room": room,
             "state": state, "seconds_since_activity": idle,
-            "tickets": tickets, "progress": progress or None,
+            "tickets": tickets, "opening": _session_opening(live), "progress": progress or None,
         })
     return listed
+
+
+QUICK_RECENT_THREADS = 25
+QUICK_RECENT_BUDGET = 2.0
+QUICK_RECENT_BACKFILLS = 3
+
+
+def _thread_room(channel: str, *, cached_only: bool = False) -> tuple[str, str]:
+    """A thread's room kind and its name (the person, for a DM); cached_only makes no Slack call."""
+    info = _slack_conversation(channel, cached_only=cached_only)
+    kind = _room_kind(info)
+    if kind == "dm":
+        user = info.get("user") or ""
+        if not user:
+            return kind, ""
+        return kind, _user_name_cache.get(user, "") if cached_only else _get_user_name(user)
+    return kind, str((info or {}).get("name") or "")
+
+
+def _quick_thread_link(channel: str, ts: str) -> str | None:
+    """A thread root's permalink built from the workspace url, so listing threads costs no Slack call each."""
+    url = _slack_identity().get("url", "")
+    if not url or not re.fullmatch(r"\d+\.\d+", ts or ""):
+        return None
+    return f"{url.rstrip('/')}/archives/{channel}/p{ts.replace('.', '')}"
+
+
+def _fetch_thread_facts(channel: str, thread_ts: str) -> tuple[str | None, bool]:
+    """One Slack read of a thread: its root message text and whether this bot posted in its first 200 messages.
+
+    Slack errors raise.
+    """
+    messages = slack_client.conversations_replies(channel=channel, ts=thread_ts, limit=200).get("messages", [])
+    root = next((m for m in messages if m.get("ts") == thread_ts), None)
+    return (root.get("text") if root else None), any(_is_own_post(m) for m in messages)
+
+
+def _backfill_record(record, *, check_answered: bool = False):
+    """Fill a record's missing opening (and, if asked, whether it was answered) from Slack; tolerates failure."""
+    try:
+        text, posted = _fetch_thread_facts(record.channel, record.thread)
+    except Exception as exc:
+        logger.warning(f"Could not read the opening message of {record.thread}: {type(exc).__name__}")
+        return record
+    opening = thread_opening_text(text) if record.opening is None else None
+    answered = posted if check_answered and not record.answered_at else None
+    if answered is False and record.answer_checked:
+        answered = None
+    try:
+        record_thread_facts(record, opening=opening, answered=answered)
+    except OSError as exc:
+        logger.warning(f"Could not store what was read about {record.thread}: {type(exc).__name__}")
+    changes = {}
+    if opening:
+        changes["opening"] = opening
+    if answered:
+        changes["answered_at"] = time.time()
+    if answered is not None:
+        changes["answer_checked"] = True
+    return dataclass_replace(record, **changes) if changes else record
+
+
+def _quick_recent_threads(channel: str, thread_ts: str,
+                          cancelled: threading.Event | None = None) -> list[dict] | None:
+    """This agent's most recently active answered threads under every root, newest first.
+
+    Room lookups and a few opening backfills share a time budget; past it only cached room info is used.
+    None in a room shared outside the workspace or one Slack cannot describe.
+    """
+    here = _slack_conversation(channel)
+    if here is None or here.get("is_ext_shared") or here.get("is_shared") or here.get("is_org_shared"):
+        return None
+    deadline = time.monotonic() + QUICK_RECENT_BUDGET
+    backfills = 0
+    listed = []
+    for record in agent_thread_records(_agent_thread_roots(), answered_only=True)[:QUICK_RECENT_THREADS]:
+        if cancelled is not None and cancelled.is_set():
+            break
+        in_budget = time.monotonic() < deadline
+        if record.opening is None and in_budget and backfills < QUICK_RECENT_BACKFILLS:
+            backfills += 1
+            record = _backfill_record(record)
+        room, name = _thread_room(record.channel, cached_only=time.monotonic() >= deadline)
+        entry = thread_entry(record, room=room, channel_name=name,
+                             link=_quick_thread_link(record.channel, record.thread))
+        entry["this_thread"] = record.channel == channel and record.thread == thread_ts
+        listed.append(entry)
+    return listed
+
+
+OPENING_BACKFILL_INTERVAL = 1.0
+
+
+def _backfill_thread_openings() -> None:
+    """One pass at startup: fill missing openings, and whether legacy threads were answered. Never raises."""
+    checked = filled = 0
+    try:
+        for record in agent_thread_records(_agent_thread_roots()):
+            if _shutting_down.is_set():
+                break
+            needs_answer = not record.answer_checked
+            if not needs_answer and not (record.answered_at and record.opening is None):
+                continue
+            checked += 1
+            if _backfill_record(record, check_answered=needs_answer) != record:
+                filled += 1
+            # A per-item rate limit; shutdown interrupts it.
+            if _shutting_down.wait(OPENING_BACKFILL_INTERVAL):
+                break
+    except Exception as exc:
+        logger.warning(f"Thread opening backfill stopped: {type(exc).__name__}")
+    logger.info(f"Thread opening backfill: {filled} of {checked} threads updated")
+
+
+MY_THREADS_BACKFILLS = 60
+MY_THREADS_BACKFILL_PACE = 0.2
+
+
+def _my_threads_text(query: str | None, limit: int) -> str:
+    """The --my-threads report: answered threads across every root this agent keeps workspaces under."""
+    query = (query or "").strip()
+    limit = max(limit, 0)
+    records = agent_thread_records(_agent_thread_roots(), answered_only=True)
+    matched, unopened, backfills = [], 0, 0
+    for index, record in enumerate(records):
+        # Without a filter only the shown threads need Slack; the rest are only counted.
+        if query or index < limit:
+            if record.opening is None and backfills < MY_THREADS_BACKFILLS:
+                if backfills:
+                    time.sleep(MY_THREADS_BACKFILL_PACE)
+                backfills += 1
+                record = _backfill_record(record)
+            room, name = _thread_room(record.channel)
+            if query and record.opening is None:
+                unopened += 1
+        else:
+            room, name = "unknown", ""
+        if thread_matches(record, name, query):
+            matched.append((record, room, name))
+    entries = []
+    for index, (record, room, name) in enumerate(matched):
+        link = None
+        if index < limit:
+            link = _quick_thread_link(record.channel, record.thread) or _thread_link(record.channel, record.thread, "")
+        entries.append(thread_entry(record, room=room, channel_name=name, link=link))
+    return format_my_threads(entries, query=query, limit=limit, unopened=unopened)
+
+
+_answered_threads: set[tuple[str, str]] = set()
+
+
+def _note_answered(channel: str, thread_ts: str) -> None:
+    """Record once that this agent posted an answer in a thread it has a workspace for. Never raises."""
+    key = (channel, thread_ts)
+    if not channel or not thread_ts or key in _answered_threads:
+        return
+    try:
+        if any(mark_thread_answered(root, channel=channel, thread=thread_ts) for root in _agent_thread_roots()):
+            if len(_answered_threads) >= 5000:
+                _answered_threads.clear()
+            _answered_threads.add(key)
+    except Exception as exc:
+        logger.warning(f"Could not record an answer in {thread_ts}: {type(exc).__name__}")
 
 
 def _own_recent_posts(channel: str, thread_ts: str, cancelled: threading.Event) -> dict | None:
@@ -3498,7 +3819,7 @@ def _audit_quick_turn(channel: str, thread_ts: str, user_id: str, outcome: str, 
 
 def _run_quick_turn(*, lane, channel: str, thread_ts: str, user_id: str, room_policy, prompt: str,
                     message: str, cancelled: threading.Event, lookups: bool = True,
-                    reply_prefix: str = "", peer: bool = False) -> str:
+                    reply_prefix: str = "", peer: bool = False, opening: str | None = None) -> str:
     """Run one read-only quick turn: "answered", "skipped", "stopped" or "handoff" (any failure hands off)."""
     started = time.perf_counter()
     stats = {"PROMPT_CHARS": len(prompt), "TIMEOUT": lane.timeout}
@@ -3516,7 +3837,7 @@ def _run_quick_turn(*, lane, channel: str, thread_ts: str, user_id: str, room_po
         except SafetyError:
             # Only a person's new thread gets one; a peer never enrolls this agent in a thread.
             if not peer:
-                prepare_thread_workspace(root, channel=channel, thread=thread_ts)
+                prepare_thread_workspace(root, channel=channel, thread=thread_ts, opening=opening)
         env = quick_turn_env(os.environ, root=root, user=user_id, channel=channel, thread=thread_ts)
         # Lookups cost Jira and GitHub calls, so a message that may not be for the agent gets none.
         found = _quick_lookups(message, root, env, cancelled) if lookups else {}
@@ -3527,12 +3848,15 @@ def _run_quick_turn(*, lane, channel: str, thread_ts: str, user_id: str, room_po
         own_posts = _own_recent_posts(channel, thread_ts, cancelled) if extra else None
         live_sessions = _quick_live_sessions(channel, thread_ts, cancelled) if extra else None
         linked_threads = _quick_linked_threads(message, channel, cancelled) if extra else None
+        recent_threads = _quick_recent_threads(channel, thread_ts, cancelled) if extra else None
         context = quick_context(snapshot, found, thread_task=thread_task, own_posts=own_posts,
-                                live_sessions=live_sessions, linked_threads=linked_threads)
+                                live_sessions=live_sessions, linked_threads=linked_threads,
+                                recent_threads=recent_threads)
         stats["CONTEXT_CHARS"] = len(context)
         # Dash exactly the parts quick_context leaves out.
         parts = (("snapshot", snapshot), ("lookups", found if lookups else None), ("task", thread_task or None),
-                 ("posts", own_posts), ("sessions", live_sessions), ("linked", linked_threads or None))
+                 ("posts", own_posts), ("sessions", live_sessions), ("linked", linked_threads or None),
+                 ("threads", recent_threads))
         stats["PARTS"] = ",".join(f"{name}={_quick_part_size(part)}" for name, part in parts)
         if cancelled.is_set():
             outcome = "stopped"
@@ -3578,6 +3902,8 @@ def _run_quick_turn(*, lane, channel: str, thread_ts: str, user_id: str, room_po
         for chunk in chunk_message(answer) if answer else []:
             post_response(channel, ("" if posted else reply_prefix) + chunk, thread_ts=thread_ts)
             posted = True
+        if posted and not peer:
+            _note_answered(channel, thread_ts)
         return outcome
     except Exception as exc:
         logger.warning(f"Quick turn failed in {thread_ts}: {type(exc).__name__}")
@@ -3764,6 +4090,24 @@ def _journaled(func):
             _journal_turn.entry = previous
 
     return wrapper
+
+
+def _creation_opening(root: Path, channel: str, thread_ts: str, msg_ts: str, text: str) -> str | None:
+    """The text to record as a new thread workspace's opening: the message when it is the root, else the root's.
+
+    A reply into a thread with no workspace yet reads the root once; a failure leaves it for the backfill.
+    """
+    if not thread_ts or thread_ts == msg_ts:
+        return text
+    if own_thread_workspace(root, channel=channel, thread=thread_ts) is not None:
+        return None
+    try:
+        messages = slack_client.conversations_replies(channel=channel, ts=thread_ts, limit=1).get("messages", [])
+    except Exception as exc:
+        logger.warning(f"Could not read the root of {thread_ts}: {type(exc).__name__}")
+        return None
+    root = next((m for m in messages if m.get("ts") == thread_ts), None)
+    return root.get("text") if root else None
 
 
 def process_message_async(
@@ -3992,6 +4336,10 @@ def process_message_async(
     # If this is a thread reply and we have no saved session AND no live process,
     # fetch the full thread history so Claude has context on what was said before.
     is_thread_reply = thread_ts != msg_ts
+    # A person's message names a thread's opening when its workspace is created here.
+    opening = None if (review or handoff_from or review_notice or peer_turn or forward or restart_resume
+                       or thread_message) else _creation_opening(room_policy.root, channel, thread_ts, msg_ts,
+                                                                 event.get("text", ""))
     thread_context = None
     if not review and not has_existing_session and not has_live_process and is_thread_reply:
         thread_context = _fetch_thread_context(channel, thread_ts, msg_ts)
@@ -4091,7 +4439,7 @@ def process_message_async(
             outcome = _run_quick_turn(lane=lane, channel=channel, thread_ts=thread_ts, user_id=process_user,
                                       room_policy=room_policy, prompt=quick_prompt,
                                       message=event.get("text", ""), cancelled=quick_cancel,
-                                      lookups=not quick_prefix)
+                                      lookups=not quick_prefix, opening=opening)
         finally:
             _register_quick_cancel(thread_ts, quick_cancel, add=False)
         if quick_cancel.is_set():
@@ -4144,6 +4492,8 @@ def process_message_async(
         # Post to Slack
         post_response(channel, text_block, thread_ts=thread_ts)
         texts_posted += 1
+        if not review:
+            _note_answered(channel, thread_ts)
         first_text_sent = True
 
     start = time.time()
@@ -4253,6 +4603,7 @@ def process_message_async(
                         max_duration=max(0.001, turn_deadline - time.monotonic()),
                         record_user=not forward,
                         resume_only=bool(notice),
+                        opening=opening,
                     )
                     handoff_request = _take_handoff(
                         fallback_workspace, user_id=user_id, channel=channel, thread_ts=thread_ts,
@@ -4350,6 +4701,7 @@ def process_message_async(
                         review_pr=review_admission.pr if review else "",
                         review_plan=review_admission.plan if review else None,
                         existing_only=(bool(notice) and not resume_claude) or bool(peer_turn),
+                        opening=opening,
                         resume_session=resume_claude,
                     )
                     if (resume_claude or peer_turn or thread_message) and session.user_id != process_user:
@@ -4567,6 +4919,7 @@ def process_message_async(
                                     on_text=on_text,
                                     max_duration=max(0.001, turn_deadline - time.monotonic()),
                                     resume_only=True,
+                                    opening=opening,
                                 )
                         except _NoLiveSession:
                             note = (PR_WAKE_LIMIT if (thread_message or {}).get("pr_wake") else
@@ -4594,6 +4947,7 @@ def process_message_async(
                                 on_text=on_text,
                                 max_duration=max(0.001, turn_deadline - time.monotonic()),
                                 record_user=not forward,
+                                opening=opening,
                             )
 
                     # Check if the process died without producing a response
@@ -5154,6 +5508,15 @@ def _retire_source_session(thread_ts: str) -> None:
         logger.warning(f"Could not stop source pid={session.proc.pid} after a bundle move: {exc}")
 
 
+def _record_handoff_thread(root: Path, channel: str, thread_ts: str, opening: str) -> None:
+    """Give a handoff's new thread its workspace now, with the opening this agent posted. Never raises."""
+    try:
+        prepare_thread_workspace(root, channel=channel, thread=thread_ts, opening=opening)
+        mark_thread_answered(root, channel=channel, thread=thread_ts)
+    except (SafetyError, OSError, ValueError) as exc:
+        logger.warning(f"Could not record the handoff thread {thread_ts}: {type(exc).__name__}")
+
+
 def _start_handoff(
     request: HandoffRequest, *, user_id: str, channel: str, channel_type: str, source_thread: str,
     source_workspace: ThreadWorkspace | None = None,
@@ -5166,10 +5529,9 @@ def _start_handoff(
     elsewhere = target != channel
     # Never link a thread into another room: there the link would leak a private room.
     source_link = "another room" if elsewhere else _thread_link(channel, source_thread, "an earlier thread")
+    opening_text = new_thread_text(request, source_link=source_link)
     try:
-        new_ts = slack_client.chat_postMessage(
-            channel=target, text=new_thread_text(request, source_link=source_link),
-        )["ts"]
+        new_ts = slack_client.chat_postMessage(channel=target, text=opening_text)["ts"]
     except Exception as exc:
         audit_logger.warning(
             "HANDOFF_FAILED | USER:%s | CHANNEL:%s | THREAD:%s | TO_CHANNEL:%s | REASON:%s",
@@ -5188,6 +5550,8 @@ def _start_handoff(
         "THREAD_HANDOFF | USER:%s | CHANNEL:%s | FROM:%s | TO:%s | TO_CHANNEL:%s",
         user_id, channel, source_thread, new_ts, target,
     )
+    if source_workspace is not None:
+        _record_handoff_thread(source_workspace.root, target, new_ts, opening_text)
     stranded = None
     if request.bundle and source_workspace is not None:
         stranded = _move_handoff_bundle(
@@ -6803,9 +7167,14 @@ def main():
         "--read-link", metavar="SLACK_PERMALINK", dest="read_link",
         help="Print the thread a Slack message link points into, under the same access rule as --history",
     )
+    read_mode.add_argument(
+        "--my-threads", metavar="TEXT", dest="my_threads", nargs="?", const="",
+        help="List the Slack threads this agent was in, newest first, optionally only those whose opening "
+             "message, tickets or channel name contain TEXT",
+    )
     parser.add_argument(
         "--limit", type=int, default=50,
-        help="Max messages to return for --history or --read-link (default 50)",
+        help="Max messages to return for --history or --read-link, or threads for --my-threads (default 50)",
     )
     parser.add_argument(
         "--find-channel", metavar="QUERY",
@@ -6857,6 +7226,8 @@ def main():
         parser.error("--post-daily-status accepts only the run directory")
     if args.read_link and args.thread:
         parser.error("--read-link reads the thread its link points into; --thread does not apply")
+    if args.my_threads is not None and (args.thread or args.list_bundles):
+        parser.error("--my-threads takes no --thread and cannot be combined with --list-bundles")
 
     # CLI modes — send and exit
     if args.post_daily_status is not None:
@@ -7047,6 +7418,13 @@ def main():
         _print_slack_read(args.history, args.read_link, args.thread, args.limit)
         return
 
+    if args.my_threads is not None:
+        blocked = _cli_room_refusal()
+        if blocked:
+            raise SystemExit(f"refused: {blocked}")
+        print(_my_threads_text(args.my_threads, args.limit))
+        return
+
     if args.find_channel:
         print(find_channel(args.find_channel))
         return
@@ -7115,6 +7493,7 @@ def main():
 
     # Start idle session cleanup thread
     threading.Thread(target=_cleanup_idle_sessions, daemon=True).start()
+    threading.Thread(target=_backfill_thread_openings, daemon=True).start()
     threading.Thread(target=_deferred_review_loop, daemon=True).start()
     threading.Thread(target=_reporter_heartbeat, daemon=True).start()
     threading.Thread(target=_docs_fetch_loop, daemon=True).start()

@@ -448,6 +448,151 @@ class RuntimePolicyTest(unittest.TestCase):
         self.assertEqual(12.0, state["updated_at"])
         self.assertEqual(0o600, resumed.state_file.stat().st_mode & 0o777)
 
+    def test_a_new_thread_records_its_opening_once(self):
+        first = prepare_thread_workspace(
+            self.workspace, channel="C1", thread="100.1", now=10.0,
+            opening="<@U0BOT>  Lori at\nBuchanan  " + "x" * 400,
+        )
+        stored = json.loads(first.state_file.read_text())["opening"]
+        self.assertTrue(stored.startswith("Lori at Buchanan xxx"))
+        self.assertEqual(300, len(stored))
+        prepare_thread_workspace(self.workspace, channel="C1", thread="100.1", session_id="S2", opening="a reply")
+        state = json.loads(first.state_file.read_text())
+        self.assertEqual((stored, "S2"), (state["opening"], state["session_id"]), "a rewrite keeps the opening")
+        prepare_thread_workspace(self.workspace, channel="C1", thread="100.1")
+        self.assertEqual(stored, json.loads(first.state_file.read_text())["opening"])
+
+    def test_an_existing_thread_without_an_opening_is_not_given_a_later_message(self):
+        legacy = prepare_thread_workspace(self.workspace, channel="C1", thread="100.1")
+        prepare_thread_workspace(self.workspace, channel="C1", thread="100.1", opening="a later reply")
+        self.assertNotIn("opening", json.loads(legacy.state_file.read_text()))
+        empty = prepare_thread_workspace(self.workspace, channel="C1", thread="100.2", opening=" <@U1> ")
+        self.assertNotIn("opening", json.loads(empty.state_file.read_text()))
+
+    def test_thread_records_skip_unsafe_or_mismatched_workspaces(self):
+        good = prepare_thread_workspace(self.workspace, channel="C1", thread="100.1", now=5.0, opening="CN-12 fix")
+        newer = prepare_thread_workspace(self.workspace, channel="C2", thread="100.2", now=9.0)
+        broken = prepare_thread_workspace(self.workspace, channel="C3", thread="100.3")
+        broken.state_file.write_text("{not json")
+        moved = prepare_thread_workspace(self.workspace, channel="C4", thread="100.4")
+        moved.state_file.write_text(json.dumps({"channel": "C9", "thread": "1.0"}))
+        linked = prepare_thread_workspace(self.workspace, channel="C5", thread="100.5")
+        linked.state_file.unlink()
+        linked.state_file.symlink_to(good.state_file)
+        records = cargo_chief_safety.agent_thread_records([self.workspace, self.workspace])
+        self.assertEqual([("C2", "100.2"), ("C1", "100.1")], [(r.channel, r.thread) for r in records])
+        self.assertEqual((None, ["CN-12"]), (records[0].opening, records[1].tickets))
+        self.assertEqual(newer.state_file, records[0].state_file)
+        self.assertEqual([], cargo_chief_safety.agent_thread_records([self.base / "missing"]))
+
+    def test_thread_records_skip_another_agents_state(self):
+        prepare_thread_workspace(self.workspace, channel="C1", thread="100.1")
+        with mock.patch.object(cargo_chief_safety.os, "getuid", return_value=os.getuid() + 1):
+            self.assertEqual([], cargo_chief_safety.agent_thread_records([self.workspace]))
+            self.assertIsNone(cargo_chief_safety.own_thread_workspace(self.workspace, channel="C1", thread="100.1"))
+        self.assertIsNotNone(cargo_chief_safety.own_thread_workspace(self.workspace, channel="C1", thread="100.1"))
+        self.assertIsNone(cargo_chief_safety.own_thread_workspace(self.workspace, channel="C1", thread="100.9"))
+
+    def test_a_bound_bundle_names_its_ticket(self):
+        workspace = prepare_thread_workspace(self.workspace, channel="C1", thread="100.1")
+        state = json.loads(workspace.state_file.read_text())
+        workspace.state_file.write_text(json.dumps({**state, "bundle": "CN-77-thing"}))
+        self.assertEqual(["CN-77"], cargo_chief_safety.agent_thread_records([self.workspace])[0].tickets)
+
+    def test_a_fetched_opening_is_written_back_atomically_once(self):
+        workspace = prepare_thread_workspace(self.workspace, channel="C1", thread="100.1", session_id="S1")
+        record = cargo_chief_safety.agent_thread_records([self.workspace])[0]
+        self.assertTrue(cargo_chief_safety.record_thread_facts(record, opening="the root  message"))
+        state = json.loads(workspace.state_file.read_text())
+        self.assertEqual(("the root message", "S1"), (state["opening"], state["session_id"]))
+        self.assertEqual(0o600, workspace.state_file.stat().st_mode & 0o777)
+        self.assertFalse(cargo_chief_safety.record_thread_facts(record, opening="another"), "a stored opening is kept")
+        self.assertEqual(["state.json"], [p.name for p in workspace.path.iterdir()])
+
+    def test_a_state_file_changed_during_the_write_back_is_left_alone(self):
+        workspace = prepare_thread_workspace(self.workspace, channel="C1", thread="100.1")
+        record = cargo_chief_safety.agent_thread_records([self.workspace])[0]
+        real = tempfile.mkstemp
+
+        def racing(**kwargs):
+            result = real(**kwargs)
+            state = json.loads(workspace.state_file.read_text())
+            workspace.state_file.write_text(json.dumps({**state, "session_id": "RACED"}))
+            return result
+
+        with mock.patch.object(cargo_chief_safety.tempfile, "mkstemp", side_effect=racing):
+            self.assertFalse(cargo_chief_safety.record_thread_facts(record, opening="root"))
+        state = json.loads(workspace.state_file.read_text())
+        self.assertEqual("RACED", state["session_id"])
+        self.assertNotIn("opening", state)
+        self.assertEqual(["state.json"], [p.name for p in workspace.path.iterdir()])
+
+    def test_secret_shapes_are_masked_in_openings(self):
+        mask = cargo_chief_safety.mask_secret_shapes
+        for secret in ("xoxb-1234-5678-abcdef", "sk-proj-abcdefghij12", "AKIAABCDEFGHIJKLMNOP",
+                       "ghp_abcdefghijklmnop1234", "github_pat_11ABCDEFG0123456789abc",
+                       "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2ln",
+                       "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b",
+                       "Zm9vYmFyYmF6cXV4MTIzNDU2Nzg5"):
+            with self.subTest(secret):
+                self.assertEqual("key [redacted] here", mask(f"key {secret} here"))
+        for kept in ("CN-9891-procurement-sort-order-fix", "snake_case_long_identifier_name_x",
+                     "https://cargochief.slack.com/archives/C0PRIVATE/p1765200000123456", "Lori at Buchanan"):
+            with self.subTest(kept):
+                self.assertEqual(kept, mask(kept))
+        workspace = prepare_thread_workspace(self.workspace, channel="C1", thread="100.9",
+                                             opening="use xoxb-1234-5678-abcdef for it")
+        self.assertEqual("use [redacted] for it", json.loads(workspace.state_file.read_text())["opening"])
+
+    def test_answered_threads_are_marked_once_and_survive_rewrites(self):
+        workspace = prepare_thread_workspace(self.workspace, channel="C1", thread="100.1", now=1.0)
+        record = cargo_chief_safety.agent_thread_records([self.workspace])[0]
+        self.assertEqual((None, False), (record.answered_at, record.answer_checked))
+        self.assertEqual([], cargo_chief_safety.agent_thread_records([self.workspace], answered_only=True))
+        self.assertTrue(cargo_chief_safety.record_thread_facts(record, answered=False))
+        self.assertIsNone(json.loads(workspace.state_file.read_text())["answered_at"])
+        self.assertTrue(cargo_chief_safety.agent_thread_records([self.workspace])[0].answer_checked)
+        self.assertFalse(cargo_chief_safety.record_thread_facts(record, answered=False), "checked once")
+        self.assertTrue(cargo_chief_safety.mark_thread_answered(self.workspace, channel="C1", thread="100.1", now=5.0))
+        self.assertTrue(cargo_chief_safety.mark_thread_answered(self.workspace, channel="C1", thread="100.1", now=9.0))
+        prepare_thread_workspace(self.workspace, channel="C1", thread="100.1", session_id="S2")
+        self.assertEqual(5.0, json.loads(workspace.state_file.read_text())["answered_at"], "kept on rewrite")
+        listed = cargo_chief_safety.agent_thread_records([self.workspace], answered_only=True)
+        self.assertEqual([5.0], [r.answered_at for r in listed])
+        self.assertFalse(cargo_chief_safety.mark_thread_answered(self.workspace, channel="C1", thread="9.9"))
+
+    def test_my_threads_formatting_and_filter(self):
+        record = cargo_chief_safety.ThreadRecord(
+            root=self.workspace, channel="D1", thread="100.1", updated_at=86400.0 + 125,
+            opening="Lori at Buchanan " + "y" * 300, bundle=None)
+        entry = cargo_chief_safety.thread_entry(record, room="dm", channel_name="Kirk", link="https://l/1")
+        self.assertEqual("1970-01-02T00:02Z", entry["updated"])
+        self.assertEqual(203, len(entry["opening"]))
+        bare = cargo_chief_safety.thread_entry(
+            dataclasses.replace(record, channel="C2", thread="100.2", opening=None, bundle="CN-5-x"),
+            room="channel", channel_name="eng-deploys", link=None)
+        entries = [entry, bare]
+        text = cargo_chief_safety.format_my_threads(entries)
+        lines = text.splitlines()
+        self.assertIn("2 threads you were in", lines[0])
+        self.assertTrue(lines[1].startswith("- 1970-01-02T00:02Z | dm Kirk | https://l/1 | - | Lori at Buchanan"))
+        self.assertEqual("- 1970-01-02T00:02Z | channel eng-deploys | C2 (no link) | CN-5 | "
+                         "(opening message unavailable)", lines[2])
+        self.assertIn('1 thread you were in matching "LORI"', cargo_chief_safety.format_my_threads([entry], query="LORI"))
+        self.assertIn("1 thread still has no stored opening and was matched on tickets/channel only; run again "
+                      "shortly.", cargo_chief_safety.format_my_threads([], query="x", unopened=1))
+        self.assertNotIn("still", text)
+        matches = cargo_chief_safety.thread_matches
+        tail = dataclasses.replace(record, opening="y" * 250 + " the Lori thread")
+        self.assertTrue(matches(tail, "", "lori thread"), "the whole stored opening is matched, not the listed 200")
+        self.assertTrue(matches(dataclasses.replace(record, bundle="CN-5-x"), "", "cn-5"))
+        self.assertTrue(matches(record, "eng-deploys", "DEPLOYS"))
+        self.assertFalse(matches(record, "eng-deploys", "nothing"))
+        self.assertTrue(matches(record, "", ""))
+        limited = cargo_chief_safety.format_my_threads(entries, limit=1)
+        self.assertIn("(showing 1)", limited)
+        self.assertEqual(2, len(limited.splitlines()))
+
     def test_thread_workspace_key_includes_channel(self):
         self.assertNotEqual(
             thread_workspace_key("C1", "100.1"),
@@ -1033,6 +1178,9 @@ class PreflightTest(unittest.TestCase):
         self.assertIn("/workspace/work/bundle-claim.txt", appended)
         flat = " ".join(appended.split())
         self.assertIn("Before running worktree_task.sh, run --list-bundles", flat)
+        self.assertIn("Never tell a person you cannot see a thread you were in: find it with "
+                      "/venv/bin/python /home-base/bot.py --my-threads [TEXT], read it with --read-link", flat)
+        self.assertIn("In a room shared outside the workspace, do not read or cite your other threads", flat)
         self.assertIn("Never write code in a bundle whose claim the cap will refuse", flat)
         self.assertIn("Write the claim in a command of its own", flat)
         self.assertLess(flat.index("Before running worktree_task.sh"), flat.index("When a normal worktree_task.sh run"))

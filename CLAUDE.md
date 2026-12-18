@@ -195,17 +195,31 @@ preflight. Keep broadly useful transport improvements separable so they can be p
   message that finds every session busy queues in order instead of getting `SESSIONS_FULL_REPLY`
   (`quick_handed_off`, `_wait_in_work_queue`, `_queued_work_still_admitted`), and `stop` reaches every
   quick turn and queued message in its thread (`_quick_cancels`, `_register_quick_cancel`). Linked Slack
-  threads reach it only through `_quick_linked_threads`, and never for a peer turn. See README
+  threads reach it only through `_quick_linked_threads`, and never for a peer turn. A person's turn also
+  gets `your_recent_threads` (`_quick_recent_threads`: the 25 most recently active answered threads
+  under every root, with their stored opening; room info from the 60-second cache, with room lookups and
+  at most three opening backfills under a 2-second budget) so it can find an earlier session it is asked
+  about; one it cannot find is handed off, never called nonexistent. See README
 - Every agent-facing Slack read (`fetch_channel_history` for `--history`, `read_slack_link` for
   `--read-link`, `_quick_linked_threads`) goes through `slack_read_allowed`: a public channel the bot
-  is a member of, or its own DM. Private channels, group DMs and non-member public channels are refused.
-  A new read path an agent can steer must call it; the harness's reads of the turn's own thread do not.
-  The gate covers the harness's read paths only: work sessions still hold the Slack bot token, so it is
-  not a boundary against an agent calling Slack directly. `--find-channel` lists names and ids
-  (private channels the bot is in included) and reads no content. The quick lane also checks the
-  destination: no linked reads in a room shared outside the workspace or one Slack cannot describe,
-  a linked DM only inside that DM, and `_quick_live_sessions` lists a DM or private session in any
-  other room by state, idle seconds and tickets only, and nothing into a shared or unknown room. See README
+  is a member of, its own DM, or (given a `thread_ts`) any thread this agent was in, which only Slack
+  decides: the bot posted in it, by user id or `bot_id` (`_was_in_thread`, cached either way for 60 s).
+  Never trust a thread workspace here: work sessions can write `state.json`. An agent must always be
+  able to read a thread it was in. Whole-conversation reads of private channels, group DMs and non-member public
+  channels are refused, and a Slack failure refuses. A link is gated on its thread's root
+  (`_permitted_link_root`). A new read path an agent can steer must call it; the harness's reads of the
+  turn's own thread do not. The gate covers the harness's read paths only: work sessions still hold the
+  Slack bot token, so it is not a boundary against an agent calling Slack directly. `--find-channel`
+  lists names and ids (private channels the bot is in included) and reads no content. `--my-threads
+  [TEXT]` lists the threads this agent answered in (`answered_at` in `state.json`, set by
+  `_note_answered` when the harness posts there, preserved by `prepare_thread_workspace`), with the
+  thread's root message as its opening (`_creation_opening`; secrets masked by `mask_secret_shapes`;
+  backfilled from Slack when missing, capped and paced, and at startup by `_backfill_thread_openings`,
+  which also decides `answered_at` for older workspaces). In a work session whose room is shared outside
+  the workspace or unknown, `--my-threads` refuses and `--history`/`--read-link` read only that room
+  (`_cli_room_refusal`). The quick lane also checks the destination: no linked reads, live sessions
+  or `your_recent_threads` in a room shared outside the workspace or one Slack cannot describe; anywhere
+  else a linked DM is read and every session is listed with its link and opening. See README
 - Person turns are journaled for their lifetime (`turn_journal.py`, `_journaled`, applied to
   `process_message_async` by assignment so the source-loading tests get the bare function) and recovered
   at startup (`_recover_interrupted_turns`, `_recover_thread`, gated by `_recovery_admitted`). The
