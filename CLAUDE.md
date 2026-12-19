@@ -286,6 +286,13 @@ preflight. Keep broadly useful transport improvements separable so they can be p
   sites; `bundle_guard.py` counts a pending release as freed (`freeing` in `_check_bundle_binding`).
   It never touches the worktree, and it and `--list-bundles` see only state files this Unix principal
   owns, so an agent never releases another agent's bundle. See README
+- `state.json` carries two keys the status job reads (`daily_status.thread_index`) and
+  `prepare_thread_workspace` preserves: `bundles` (appended on bind by `_write_bundle`, dropped from
+  this agent's other threads on bind and from the source on handoff, kept on release) and
+  `parked_plan` (set by a docs-plan parking in `_write_parked_plan`, cleared by a task parking, moved
+  on handoff by `transfer_bundle`). Their writes go through `_update_state` under `_BUNDLE_LOCK`.
+  `plan_paused` and `validate_parking_claim` share `plan_frontmatter_paused` and `docs_plan_parts_ok`;
+  change them together. See jobs/daily-status/README.md
 - `validate_codex_runtime(protected=...)` is the Codex fallback's sandbox gate: the work-turn call
   passes `_codex_protected()`, the review call `()` (reviews run under `cc_review`), and
   `test_bot_structure` requires the keyword at every call. `CODEX_PROTECTED_HOME_PATHS` copies the

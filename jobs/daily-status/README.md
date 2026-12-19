@@ -28,13 +28,16 @@ Each weekday at 6:00 AM local time, this job posts the agent's status to a team 
    to their thread. The renderer marks any such item that has no thread link.
 
    Threads come from the job's workspace root and every root a room in `model-config.json`
-   configures (an unreadable config scans the job's root only); a thread found under two roots is
-   listed once, from its newest state. Each thread's `state.json` keeps `bundles`, the last 10
-   bundles it was bound to: a release keeps them, and a handoff moves the bundle off the source's
-   list. So a thread whose bundle was released, torn down or rebound mid-session still lists that
-   bundle's transcript directory, and still has the bundle's `TASK.md` read while it exists. A
-   bundle another thread now holds is left to that thread. Transcripts of Codex fallback turns live
-   under Codex's own home and are not listed.
+   configures (an unreadable config scans the job's root only). The roots come from
+   `cargo_chief_safety.agent_thread_roots`, which the bot's own thread listing also uses. A thread
+   found under several roots is listed once: the newest state's fields, `blocked` if any copy is,
+   and every copy's transcript directories, the newest's first. Each thread's `state.json` keeps
+   `bundles`, the last 10 bundles it was bound to: a release keeps them, binding a bundle drops it
+   from every other thread's list, and a handoff moves it off the source's. So a thread whose
+   bundle was released, torn down or rebound mid-session still lists that bundle's transcript
+   directory, and still has the bundle's `TASK.md` read while it exists. A bundle any thread under
+   that root now holds, another agent's included, is left to that thread. Transcripts of Codex
+   fallback turns live under Codex's own home and are not listed.
 2. **Author pass.** `claude -p` gathers facts from records:
    - GitHub, through the App wrapper;
    - Jira, through `jira_service.py`, including the parent epic of each ticket and all of that
@@ -69,11 +72,14 @@ Each weekday at 6:00 AM local time, this job posts the agent's status to a team 
    thread (its current bundle's, a bundle in its history, or the thread workspace's own) has any
    `Status: blocked`, `Status: parked` or `Disposition: parked` line anywhere in its first 1 MiB, or
    the docs plan the thread last parked on (`parked_plan` in `state.json`, set when the harness
-   consumes a docs-plan parking record and cleared by a later `TASK.md` one) still has
-   `readiness: paused`. The plan is read from its docs worktree, or from the shared `docs` clone
-   once that worktree is gone. It adds at most 10, then one line counting the rest. A DM thread is
-   listed without a link. Only this agent's own threads are scanned, under the roots above. Nothing
-   from `TASK.md` or the plan itself reaches the post.
+   consumes a docs-plan parking record, cleared by a later `TASK.md` one, and moved with the bundle
+   on a handoff) still has `readiness: paused`. The plan path follows the parking validator's rule
+   and the same frontmatter check (`plan_frontmatter_paused`). The plan is read from its docs
+   worktree, or from the same path in the shared `docs` clone once that worktree is gone. Every read opens without following a symlink below the
+   root's `worktrees` or `docs`, refuses anything but a regular file (a FIFO never hangs the job),
+   and stops at 1 MiB. It adds at most 10, then one line counting the rest. A DM thread is listed
+   without a link. Only this agent's own threads are scanned, under the roots above. Nothing from
+   `TASK.md` or the plan itself reaches the post.
 
    It writes a `posted` marker, so a launchd re-fire does not post twice.
 

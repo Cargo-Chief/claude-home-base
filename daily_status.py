@@ -44,8 +44,6 @@ MAX_FILE_BYTES = 64 * 1024
 TASK_MAX_BYTES = 1024 * 1024
 PLAN_MAX_BYTES = 1024 * 1024
 PLAN_PATH_MAX = 512
-PLAN_PART_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
-PLAN_PAUSED_RE = re.compile(r"(?m)^readiness:\s*paused\s*$")
 MODEL_CONFIG_FILE = Path(__file__).resolve().parent / "model-config.json"
 CHANNEL_ID_RE = re.compile(r"[CG][A-Z0-9]+")
 CHANNEL_OR_DM_RE = re.compile(r"[CGD][A-Z0-9]+")
@@ -329,18 +327,34 @@ def _normalise_task_line(line: str) -> str:
     return line.strip().lstrip("-*#> ").replace("**", "").lower()
 
 
+def _read_fd(fd: int, limit: int) -> bytes:
+    """Up to limit + 1 bytes from a regular file's descriptor, so a caller can tell it was cut."""
+    chunks, size = [], 0
+    while size <= limit:
+        chunk = os.read(fd, limit + 1 - size)
+        if not chunk:
+            break
+        chunks.append(chunk)
+        size += len(chunk)
+    return b"".join(chunks)
+
+
 def _task_lines(directory: Path) -> list[str]:
-    """The lines of a directory's TASK.md (first TASK_MAX_BYTES), or [] when unreadable."""
-    task = directory / "TASK.md"
+    """The lines of a directory's TASK.md (first TASK_MAX_BYTES), or [] when unreadable or not a regular file."""
     try:
-        if task.is_symlink() or not task.is_file():
+        fd = os.open(directory / "TASK.md", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return []
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
             return []
-        with task.open("rb") as handle:
-            raw = handle.read(TASK_MAX_BYTES + 1)
+        raw = _read_fd(fd, TASK_MAX_BYTES)
         whole = len(raw) <= TASK_MAX_BYTES
         return codecs.getincrementaldecoder("utf-8")().decode(raw[:TASK_MAX_BYTES], final=whole).splitlines()
     except (OSError, ValueError):
         return []
+    finally:
+        os.close(fd)
 
 
 def _task_status(lines: list[str]) -> str:
@@ -379,93 +393,72 @@ def last_turns(audit_log: Path) -> dict[str, float]:
 
 
 def thread_roots(workspace_root: Path, *, config_file: Path | None = None) -> list[Path]:
-    """The job's workspace root plus every root model-config.json configures, deduped by resolved path."""
-    candidates = [Path(workspace_root)]
+    """Every root model-config.json configures plus the job's workspace root, deduped by resolved path."""
     try:
         config = json.loads((config_file or MODEL_CONFIG_FILE).read_text(encoding="utf-8"))
-        candidates += cargo_chief_safety.configured_roots(config)
+        return cargo_chief_safety.agent_thread_roots(config, [Path(workspace_root)])
     except Exception:  # an unreadable config still scans the job's own root
-        pass
-    roots, seen = [], set()
-    for root in candidates:
-        try:
-            key = Path(root).resolve()
-        except (OSError, RuntimeError, ValueError):
-            continue
-        if key not in seen:
-            seen.add(key)
-            roots.append(Path(root))
-    return roots
+        return [Path(workspace_root)]
 
 
-def _read_plan(path: Path, top: Path) -> str | None:
-    """A plan file's text when it and every directory from top down are real, not symlinks; else None."""
-    current = top
+def _read_plan(base: Path, parts: list[str]) -> str | None:
+    """A plan's text, opening each part below base without following a symlink; None when unsafe or unreadable."""
+    fds = []
     try:
-        if current.is_symlink():
-            return None
-        for part in path.relative_to(top).parts[:-1]:
-            current = current / part
-            if current.is_symlink() or not current.is_dir():
-                return None
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
-    except (OSError, ValueError):
-        return None
-    try:
-        info = os.fstat(fd)
+        fds.append(os.open(base, os.O_RDONLY | os.O_DIRECTORY))
+        for part in parts[:-1]:
+            fds.append(os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fds[-1]))
+        fds.append(os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fds[-1]))
+        info = os.fstat(fds[-1])
         if not stat.S_ISREG(info.st_mode) or info.st_size > PLAN_MAX_BYTES:
             return None
-        raw = os.read(fd, PLAN_MAX_BYTES + 1)
+        raw = _read_fd(fds[-1], PLAN_MAX_BYTES)
         if len(raw) > PLAN_MAX_BYTES:
             return None
         return raw.decode("utf-8")
     except (OSError, ValueError):
         return None
     finally:
-        os.close(fd)
+        for fd in fds:
+            os.close(fd)
 
 
 def plan_paused(root: Path, relative: object) -> bool:
     """Whether a thread's recorded docs-plan parking record still has readiness: paused.
 
-    `relative` comes from state.json, which work sessions can write, so it must be exactly
-    worktrees/<slug>/docs/plans/<name>.md. The worktree copy is read when it is a regular file,
-    else the shared docs clone's copy of the same plan.
+    `relative` comes from state.json, which work sessions can write. It must follow the parking
+    validator's rule, worktrees/<slug>/docs/plans/<one or more parts>.md, with no empty, "." or ".."
+    part. The worktree copy is read when it is a regular file, else <root>/docs/plans/<same tail>.
     """
-    if not isinstance(relative, str) or not relative or len(relative) > PLAN_PATH_MAX or "\\" in relative:
+    if (not isinstance(relative, str) or not relative or len(relative) > PLAN_PATH_MAX
+            or "\\" in relative or "\0" in relative or relative.startswith("/")):
         return False
     parts = relative.split("/")
-    if (len(parts) != 5 or parts[0] != "worktrees" or parts[2] != "docs" or parts[3] != "plans"
-            or not parts[4].endswith(".md")
-            or not all(PLAN_PART_RE.fullmatch(part) and ".." not in part for part in (parts[1], parts[4]))):
+    if parts[0] != "worktrees" or any(part in ("", ".", "..") for part in parts):
+        return False
+    if not cargo_chief_safety.docs_plan_parts_ok(parts[1:]):
         return False
     root = Path(root)
-    slug, name = parts[1], parts[4]
-    text = _read_plan(root / "worktrees" / slug / "docs" / "plans" / name, root / "worktrees")
+    # The validator resolves worktrees/ itself, so a symlinked worktrees directory is followed; nothing below it is.
+    text = _read_plan(root / "worktrees", parts[1:])
     if text is None:
-        text = _read_plan(root / "docs" / "plans" / name, root / "docs")
-    if text is None or not text.startswith("---\n"):
-        return False
-    frontmatter = text.split("---", 2)
-    return len(frontmatter) == 3 and bool(PLAN_PAUSED_RE.search(frontmatter[1]))
+        text = _read_plan(root, ["docs", "plans", *parts[4:]])
+    return text is not None and cargo_chief_safety.plan_frontmatter_paused(text)
 
 
 def _transcript_dir(path: Path) -> str:
     return "~/.claude/projects/" + re.sub(r"[^A-Za-z0-9-]", "-", str(path))
 
 
-def _thread_entry(record, held: dict[Path, dict[str, int]], index: int, turns: dict[str, float], now: float):
-    """(updated, entry) for one thread record, or None when it cannot be listed."""
+def _thread_entry(record, bound: dict[str, str], turns: dict[str, float], now: float):
+    """(updated, entry) for one thread record, or None when it cannot be listed.
+
+    `bound` maps every thread workspace key under the record's root, any principal's, to its bound bundle.
+    """
     permalink = thread_permalink(record.channel, record.thread)
     if not permalink:
         return None
-    # state.json holds a bundle name; resolve it the way bot.py does, else use the thread workspace.
-    try:
-        bundle_path = cargo_chief_safety._validated_bundle_path(record.root, record.bundle)
-    except (SafetyError, OSError, RuntimeError, ValueError):
-        bundle_path = None
     workspace = record.state_file.parent
-    cwd = bundle_path or workspace
     try:
         updated = float(record.updated_at or record.state_file.stat().st_mtime)
         updated_text = time.strftime("%Y-%m-%d %H:%M", time.localtime(updated))
@@ -473,32 +466,35 @@ def _thread_entry(record, held: dict[Path, dict[str, int]], index: int, turns: d
         return None
     if not math.isfinite(updated):
         return None
-    # Current bundle first, then history newest first; a bundle another thread now holds is its, not ours.
-    names = []
-    others = {name for name, holder in held.get(record.root, {}).items() if holder != index}
+
+    def validated(name):
+        try:
+            return cargo_chief_safety._validated_bundle_path(record.root, name)
+        except (SafetyError, OSError, RuntimeError, ValueError):
+            return None
+
+    # Current bundle first, then history newest first; a history bundle another thread now binds is its, not ours.
     current = record.bundle if isinstance(record.bundle, str) else None
+    others = {name for key, name in bound.items() if key != workspace.name}
+    names = []
     for name in ([current] if current else []) + list(reversed(record.bundles)):
         if not cargo_chief_safety.BUNDLE_NAME.fullmatch(name) or name in names:
             continue
         if name != current and name in others:
             continue
         names.append(name)
-    lines = _task_lines(cwd)
-    # A parking record may sit in a bundle's TASK.md, the thread workspace's own, or a paused docs plan.
-    blocked = _task_blocked(lines)
+    bundle_path = validated(current) if current in names else None
+    cwd = bundle_path or workspace
+    # TASK.md directories in order: current bundle, live history bundles, then the thread workspace.
+    task_dirs = [bundle_path] if bundle_path else []
     for name in names:
-        if blocked:
-            break
-        try:
-            path = cargo_chief_safety._validated_bundle_path(record.root, name)
-        except (SafetyError, OSError, RuntimeError, ValueError):
-            continue
-        if path != bundle_path:
-            blocked = _task_blocked(_task_lines(path))
-    if bundle_path and not blocked:
-        blocked = _task_blocked(_task_lines(workspace))
-    if not blocked and record.parked_plan:
-        blocked = plan_paused(record.root, record.parked_plan)
+        path = bundle_path if name == current else validated(name)
+        if path and path not in task_dirs:
+            task_dirs.append(path)
+    task_dirs.append(workspace)
+    lines = _task_lines(cwd)
+    blocked = (any(_task_blocked(lines if path == cwd else _task_lines(path)) for path in task_dirs)
+               or plan_paused(record.root, record.parked_plan))
     transcripts = []
     for path in [cwd, workspace] + [record.root / "worktrees" / name for name in names]:
         directory = _transcript_dir(path)
@@ -517,36 +513,54 @@ def _thread_entry(record, held: dict[Path, dict[str, int]], index: int, turns: d
     }
 
 
+def _merge_entries(newer: dict, older: dict) -> dict:
+    """One thread listed under several roots: the newest entry's fields, blocked if either is, every transcript dir."""
+    transcripts = list(newer["transcript_dirs"])
+    transcripts += [path for path in older["transcript_dirs"] if path not in transcripts]
+    return {**newer, "blocked": newer["blocked"] or older["blocked"], "transcript_dirs": transcripts}
+
+
+def _bound_bundles(root: Path) -> dict[str, str]:
+    try:
+        return cargo_chief_safety._bound_bundles(root)
+    except (OSError, ValueError):
+        return {}
+
+
 def thread_index(
     workspace_root: Path, *, audit_log: Path | None = None, now: float | None = None,
     roots: list[Path] | None = None,
 ) -> list[dict]:
     """Every live Slack thread workspace of this principal, newest first, with its permalink.
 
-    Threads come from every root in `roots` (default `thread_roots(workspace_root)`). The status job
-    hands this to the author pass so items can link the thread they live in; transcripts alone carry
-    no thread id. `active` means the audit log shows a turn in that thread within
-    ACTIVE_WINDOW_SECONDS of `now`.
+    Threads come from every root in `roots` (default `thread_roots(workspace_root)`); a thread found
+    under several roots is listed once (`_merge_entries`). The status job hands this to the author
+    pass so items can link the thread they live in; transcripts alone carry no thread id. `active`
+    means the audit log shows a turn in that thread within ACTIVE_WINDOW_SECONDS of `now`.
     """
     now = time.time() if now is None else now
     turns = last_turns(audit_log or DEFAULT_AUDIT_LOG)
     records = cargo_chief_safety.agent_thread_records(thread_roots(workspace_root) if roots is None else roots)
-    held: dict[Path, dict[str, int]] = {}
-    for index, record in enumerate(records):
-        if isinstance(record.bundle, str) and cargo_chief_safety.BUNDLE_NAME.fullmatch(record.bundle):
-            held.setdefault(record.root, {}).setdefault(record.bundle, index)
+    bound: dict[Path, dict[str, str]] = {}
     threads: dict[str, tuple[float, dict]] = {}
-    for index, record in enumerate(records):
+    for record in records:
+        if record.root not in bound:
+            bound[record.root] = _bound_bundles(record.root)
         try:
-            listed = _thread_entry(record, held, index, turns, now)
+            listed = _thread_entry(record, bound[record.root], turns, now)
         except Exception as exc:  # one bad thread state never hides the rest
             print(f"daily status: thread skipped: {type(exc).__name__}", file=sys.stderr)
             continue
         if listed is None:
             continue
         permalink = listed[1]["permalink"]
-        if permalink not in threads or listed[0] > threads[permalink][0]:
-            threads[permalink] = listed
+        if permalink in threads:
+            (old_at, old), (new_at, new) = threads[permalink], listed
+            if new_at > old_at:
+                listed = (new_at, _merge_entries(new, old))
+            else:
+                listed = (old_at, _merge_entries(old, new))
+        threads[permalink] = listed
     ordered = sorted(threads.values(), key=lambda pair: pair[0], reverse=True)
     return [entry for _, entry in ordered]
 

@@ -19,7 +19,8 @@ Work from the workspace root ROOT_PLACEHOLDER. Use only read-only commands.
    `assignee = currentUser() AND (updated >= "SINCE_PLACEHOLDER" OR statusCategory = "In Progress")`.
 3. **Open work.** Every `ROOT_PLACEHOLDER/worktrees/*/TASK.md`: what each bundle is for and its status.
 4. **Your Slack threads.** `RUN_DIR_PLACEHOLDER/threads.json` lists every live thread you work in,
-   newest first. Each entry has:
+   newest first. Threads from every room you work in are listed, support rooms included, and the
+   no-customer-detail rule below applies to all of them. Each entry has:
    - `permalink`: the Slack link to the thread;
    - `updated`: when you last worked in it;
    - `last_turn`: when the thread last ran a turn, from the harness audit log, or empty;
