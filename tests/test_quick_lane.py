@@ -32,6 +32,8 @@ from cargo_chief_safety import (
 	work_snapshot,
 )
 
+from notify_marker import apply_notify_marker
+
 BOT = Path(__file__).parents[1] / "bot.py"
 LANE = QuickLaneConfig(model="claude-opus-5-5", effort="medium")
 
@@ -448,6 +450,7 @@ class RunQuickTurnTest(unittest.TestCase):
 				{"thread_link": "https://x/9", "opening": "Lori at Buchanan", "this_thread": False}],
 			stop_process_tree=lambda proc: self.stopped.append(proc.pid),
 			chunk_message=lambda text: [text[i:i + 10] for i in range(0, len(text), 10)],
+			apply_notify_marker=apply_notify_marker,
 			post_response=self.post,
 		)
 		self.ns["subprocess"] = mock.MagicMock(Popen=popen, PIPE=subprocess.PIPE, DEVNULL=subprocess.DEVNULL,
@@ -476,6 +479,12 @@ class RunQuickTurnTest(unittest.TestCase):
 		prompt = self.proc.prompts[0]
 		self.assertTrue(prompt.startswith("envelope\n\nCARGO_CHIEF_QUICK_CONTEXT"))
 		self.assertIn('"CN-1": {}', prompt)
+
+	def test_a_leading_notify_marker_never_reaches_slack(self):
+		self.proc = FakeProc(result("[[notify]] It is on dev; docs mention [[notify]] too."))
+		self.assertEqual("answered", self.run_turn())
+		self.assertEqual("It is on dev; docs mention [[notify]] too.", "".join(self.posts))
+		self.assertNotIn("<@", "".join(self.posts))
 
 	def test_the_prompt_is_sent_once_across_polls(self):
 		self.proc = FakeProc(result("ok"), hang=2)

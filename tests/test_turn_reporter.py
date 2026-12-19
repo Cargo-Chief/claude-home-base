@@ -125,6 +125,41 @@ class TurnReporterTest(unittest.TestCase):
         self.assertEqual("[[notify]] Done: PR merged and verified on dev.", slack.posts[-1])
         self.assertEqual([], slack.notices, "a marked final reply is still the reply")
 
+    def test_a_leading_marker_with_a_question_posts_at_once_and_answers(self):
+        for text in ("[[notify]] ❓ Merge now or wait?", "❓ [[notify]] Merge now or wait?"):
+            with self.subTest(text=text):
+                turn, slack, _ = reporter()
+                self.assertTrue(is_for_human(text))
+                turn.text(text)
+                self.assertEqual([text], slack.posts, "posted at once, not held for the next tool call")
+                turn.tool_used()
+                turn.finish()
+                self.assertTrue(turn.answered)
+                self.assertEqual([], slack.notices)
+        self.assertTrue(is_for_human("[[notify]] 💬 Done: merged."))
+
+    def test_the_marker_never_reaches_the_status_line_or_progress_notice(self):
+        turn, slack, clock = reporter()
+        turn.text("[[notify]] Waiting on the c4 build")
+        clock.now += 10
+        turn.tick()
+        clock.now += PROGRESS_POST_INTERVAL
+        turn.tick()
+        lines = slack.status_posts + [line for _, line in slack.updates] + slack.notices
+        self.assertTrue(lines)
+        self.assertTrue(any("Waiting on the c4 build" in line for line in lines))
+        self.assertFalse(any("[[notify]]" in line or "notify" in line for line in lines))
+        self.assertEqual("Done", step_line("[[notify]]\nDone"))
+
+    def test_a_quoted_marker_mid_text_is_not_a_mention(self):
+        quoted = "The reviewer asked why replies start with [[notify]] here."
+        self.assertFalse(mentions_someone(quoted))
+        self.assertFalse(mentions_someone("Docs: use `[[notify]]` to page the person."))
+        turn, slack, _ = reporter()
+        turn.text(quoted)
+        turn.tool_used()
+        self.assertEqual([], slack.posts, "quoted narration folds into the status line")
+
     def test_only_a_person_mention_counts(self):
         self.assertTrue(mentions_someone("<@W0ENTERPRISE> heads up"))
         self.assertFalse(mentions_someone("asked Lisa about dev, &lt;@U0BPEER01&gt; quoted"))
