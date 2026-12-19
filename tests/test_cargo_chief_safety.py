@@ -1463,6 +1463,11 @@ class PreflightTest(unittest.TestCase):
             with self.assertRaisesRegex(SafetyError, "cannot be read"):
                 validate_codex_runtime(home=home, env={}, protected=protected)
 
+            self._profile(home, f'"{home}/.cache" = "write"')
+            with mock.patch.dict(sys.modules, {"tomllib": None}):
+                with self.assertRaisesRegex(SafetyError, r"Python 3\.11\+"):
+                    validate_codex_runtime(home=home, env={}, protected=protected)
+
     def test_codex_protected_paths_include_the_kit_exceptions(self):
         with tempfile.TemporaryDirectory() as temp:
             home = Path(temp) / "home"

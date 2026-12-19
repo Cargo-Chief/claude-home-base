@@ -1586,6 +1586,11 @@ def codex_profile_unprotected(profile: Path, protected: Iterable[Path]) -> list[
     """
     try:
         import tomllib
+    except ImportError as exc:
+        raise SafetyError(
+            "Codex fallback needs Python 3.11+ (tomllib); rebuild the home-base venv on a newer Python"
+        ) from exc
+    try:
         data = tomllib.loads(profile.read_text())
         name = data["default_permissions"]
         table = data["permissions"][name]
