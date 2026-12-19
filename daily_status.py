@@ -6,6 +6,7 @@ draft's hash. Only the harness renders and posts, so mentions and links are neve
 
 from __future__ import annotations
 
+import codecs
 import hashlib
 import json
 import math
@@ -17,6 +18,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Mapping
 
+import cargo_chief_safety
+from cargo_chief_safety import SafetyError
 from openai_fallback import is_claude_limit_notice
 from thread_handoff import slack_escape
 
@@ -56,6 +59,11 @@ SLACK_WORKSPACE_URL = "https://cargochief.slack.com"
 THREAD_WORK_DIR = ("work", "home-base")
 THREAD_TS_RE = re.compile(r"(\d{10})\.(\d{6})")
 THREAD_URL_RE = re.compile(r"https://cargochief\.slack\.com/archives/")
+# Matched against normalised TASK.md lines; the parking contract writes Status: blocked and Disposition: parked.
+BLOCKED_LINE_RE = re.compile(r"^(?:status:\s*(?:blocked|parked)|disposition:\s*parked)\b")
+TASK_STATUS_LINES = 200
+BACKSTOP_BLOCKED_TEXT = "Marked blocked in its task notes; not in today's summary"
+DM_THREAD_URL_RE = re.compile(r"https://cargochief\.slack\.com/archives/D")
 # "Working on now" means a thread ran a turn this recently; anything older posts as idle.
 ACTIVE_WINDOW_SECONDS = 24 * 3600
 # One line per turn, Claude or Codex; bundle and stop bookkeeping never writes these.
@@ -202,6 +210,30 @@ def sort_by_activity(sections: dict[str, list[dict]], threads: list[dict]) -> di
     return out
 
 
+def ensure_blocked_threads(sections: dict[str, list[dict]], threads: list[dict]) -> dict[str, list[dict]]:
+    """Add a fixed Blocked item for each blocked or parked thread the draft left out of Blocked and Waiting on.
+
+    At most MAX_ITEMS are added, then one count line. A DM thread is never linked in the public post.
+    """
+    covered = {url for key in THREAD_LINK_SECTIONS for item in sections[key] for url in item["links"]}
+    missing = []
+    for thread in threads:
+        permalink = thread["permalink"]
+        if permalink in covered or not thread.get("blocked"):
+            continue
+        covered.add(permalink)
+        missing.append(permalink)
+    if not missing:
+        return sections
+    added = [
+        {"text": BACKSTOP_BLOCKED_TEXT, "links": [] if DM_THREAD_URL_RE.match(url) else [url]}
+        for url in missing[:MAX_ITEMS]
+    ]
+    if len(missing) > MAX_ITEMS:
+        added.append({"text": f"{len(missing) - MAX_ITEMS} more blocked threads not listed", "links": []})
+    return {**sections, "blocked": list(sections["blocked"]) + added}
+
+
 def render(covers: str, sections: dict[str, list[dict]], mention_user: str) -> str:
     lines = [f"*Daily status* (covers {slack_escape(covers.strip())})"]
     for key, title in SECTIONS:
@@ -263,11 +295,17 @@ def build_post(
     if not cleared:
         return "withheld", WITHHELD_TEXT
     workspace_root = run_dir.parent.parent.parent  # run_dir is <root>/work/daily-status/<date>
+    threads = None
     try:
         threads = thread_index(workspace_root, audit_log=audit_log, now=now)
         sections = sort_by_activity(sections, threads)
     except Exception as exc:  # the post must still go out; it then shows the draft's own sorting
         print(f"daily status: activity check skipped: {type(exc).__name__}", file=sys.stderr)
+    if threads is not None:
+        try:
+            sections = ensure_blocked_threads(sections, threads)
+        except Exception as exc:  # a failed backstop still posts the draft
+            print(f"daily status: blocked check skipped: {type(exc).__name__}", file=sys.stderr)
     return "posted", render(draft["covers"], sections, mention_user)
 
 
@@ -278,17 +316,34 @@ def thread_permalink(channel: str, thread: str) -> str | None:
     return f"{SLACK_WORKSPACE_URL}/archives/{channel}/p{match[1]}{match[2]}"
 
 
-def _task_status(directory: Path) -> str:
+def _normalise_task_line(line: str) -> str:
+    """A TASK.md line without list, heading, quote or bold markup, lowercased."""
+    return line.strip().lstrip("-*#> ").replace("**", "").lower()
+
+
+def _task_lines(directory: Path) -> list[str]:
+    """The lines of a directory's TASK.md (first MAX_FILE_BYTES), or [] when unreadable."""
     task = directory / "TASK.md"
     try:
         if task.is_symlink() or not task.is_file():
-            return ""
-        for line in task.read_text(encoding="utf-8", errors="replace").splitlines()[:80]:
-            if line.lower().lstrip("*# -").startswith("status:"):
-                return line.strip()[:160]
-    except OSError:
-        return ""
+            return []
+        with task.open("rb") as handle:
+            raw = handle.read(MAX_FILE_BYTES + 1)
+        whole = len(raw) <= MAX_FILE_BYTES
+        return codecs.getincrementaldecoder("utf-8")().decode(raw[:MAX_FILE_BYTES], final=whole).splitlines()
+    except (OSError, ValueError):
+        return []
+
+
+def _task_status(lines: list[str]) -> str:
+    for line in lines[:TASK_STATUS_LINES]:
+        if _normalise_task_line(line).startswith("status:"):
+            return line.strip()[:160]
     return ""
+
+
+def _task_blocked(lines: list[str]) -> bool:
+    return any(BLOCKED_LINE_RE.match(_normalise_task_line(line)) for line in lines)
 
 
 def last_turns(audit_log: Path) -> dict[str, float]:
@@ -326,40 +381,38 @@ def thread_index(
     """
     now = time.time() if now is None else now
     turns = last_turns(audit_log or DEFAULT_AUDIT_LOG)
-    base = workspace_root.joinpath(*THREAD_WORK_DIR)
     threads = []
-    if not base.is_dir():
-        return threads
-    for state_file in base.glob("*/state.json"):
-        try:
-            if state_file.is_symlink() or state_file.parent.is_symlink():
-                continue
-            state = json.loads(state_file.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            continue
-        if not isinstance(state, dict):
-            continue
-        permalink = thread_permalink(str(state.get("channel", "")), str(state.get("thread", "")))
+    for record in cargo_chief_safety.agent_thread_records([workspace_root]):
+        permalink = thread_permalink(record.channel, record.thread)
         if not permalink:
             continue
-        bundle = state.get("bundle")
-        bundle_path = Path(bundle) if isinstance(bundle, str) and bundle else None
-        cwd = bundle_path or state_file.parent
+        # state.json holds a bundle name; resolve it the way bot.py does, else use the thread workspace.
         try:
-            updated = float(state.get("updated_at") or state_file.stat().st_mtime)
+            bundle_path = cargo_chief_safety._validated_bundle_path(record.root, record.bundle)
+        except (SafetyError, OSError, RuntimeError, ValueError):
+            bundle_path = None
+        cwd = bundle_path or record.state_file.parent
+        try:
+            updated = float(record.updated_at or record.state_file.stat().st_mtime)
             updated_text = time.strftime("%Y-%m-%d %H:%M", time.localtime(updated))
         except (TypeError, ValueError, OverflowError, OSError):
             continue
         if not math.isfinite(updated):
             continue
         turn = turns.get(permalink)
+        lines = _task_lines(cwd)
+        # A parking record may sit in the bundle's TASK.md or the thread workspace's own.
+        blocked = _task_blocked(lines)
+        if bundle_path and not blocked:
+            blocked = _task_blocked(_task_lines(record.state_file.parent))
         threads.append((updated, {
             "permalink": permalink,
             "updated": updated_text,
             "last_turn": time.strftime("%Y-%m-%d %H:%M", time.localtime(turn)) if turn else "",
             "active": turn is not None and now - turn <= ACTIVE_WINDOW_SECONDS,
             "bundle": bundle_path.name if bundle_path else "",
-            "task_status": _task_status(bundle_path) if bundle_path else _task_status(state_file.parent),
+            "task_status": _task_status(lines),
+            "blocked": blocked,
             "transcript_dir": "~/.claude/projects/" + re.sub(r"[^A-Za-z0-9-]", "-", str(cwd)),
         }))
     threads.sort(key=lambda pair: pair[0], reverse=True)
