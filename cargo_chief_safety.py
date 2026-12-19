@@ -708,7 +708,7 @@ def _read_state_file(path: Path) -> tuple[dict, os.stat_result] | None:
         if total > STATE_MAX_BYTES:
             return None
         state = json.loads(b"".join(chunks).decode("utf-8"))
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         return None
     finally:
         os.close(fd)

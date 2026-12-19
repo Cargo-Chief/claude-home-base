@@ -945,6 +945,12 @@ class RuntimePolicyTest(unittest.TestCase):
         self.assertTrue(workspace.state_file.is_symlink())
         self.assertEqual([], list(workspace.path.glob(".state.json.*")))
 
+    def test_a_deeply_nested_state_file_reads_as_invalid(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state_file = Path(directory) / "state.json"
+            state_file.write_text("[" * 200000, encoding="utf-8")
+            self.assertIsNone(cargo_chief_safety._read_state_file(state_file))
+
     def test_a_state_write_is_atomic_private_and_leaves_no_temp_files(self):
         workspace = prepare_thread_workspace(self.workspace, channel="C1", thread="atomic")
         workspace.state_file.chmod(0o644)
