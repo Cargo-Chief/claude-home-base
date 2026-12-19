@@ -586,6 +586,7 @@ def prepare_thread_workspace(
         bundle = None
         stored_opening = thread_opening_text(opening)
         answered: dict = {}
+        kept: dict = {}
         try:
             prior = json.loads(state_file.read_text(encoding="utf-8"))
             if prior.get("channel") != channel or prior.get("thread") != thread:
@@ -594,6 +595,11 @@ def prepare_thread_workspace(
             bundle = prior.get("bundle")
             stored_opening = prior.get("opening")
             answered = {key: prior[key] for key in ("answered_at",) if key in prior}
+            history = _bundle_history(prior)
+            if history:
+                kept["bundles"] = history
+            if isinstance(prior.get("parked_plan"), str):
+                kept["parked_plan"] = prior["parked_plan"]
         except FileNotFoundError:
             pass
         except json.JSONDecodeError as exc:
@@ -613,6 +619,7 @@ def prepare_thread_workspace(
         if stored_opening:
             state["opening"] = stored_opening
         state.update(answered)
+        state.update(kept)
         write_private_json(state_file, state)
     return ThreadWorkspace(
         key=key,
@@ -637,6 +644,8 @@ def prepare_thread_workspace(
 
 BUNDLE_NAME = re.compile(r"CN-\d+-[a-z0-9][a-z0-9-]*")
 TICKET_KEY = re.compile(r"\bCN-\d+\b")
+# Bundles a thread has been bound to, newest last; a release keeps them so status can still read them.
+BUNDLE_HISTORY_MAX = 10
 # Every bundle binding reads all threads' mappings and then writes one; this serializes them.
 _BUNDLE_LOCK = threading.Lock()
 
@@ -676,12 +685,52 @@ def ticket_keys(text: str) -> frozenset[str]:
     return frozenset(TICKET_KEY.findall(text or ""))
 
 
+STATE_MAX_BYTES = 1024 * 1024
+
+
+def _read_state_file(path: Path) -> tuple[dict, os.stat_result] | None:
+    """A thread state and the fstat it was read under; None for a symlink, non-file, oversize, unreadable or non-dict."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return None
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_size > STATE_MAX_BYTES:
+            return None
+        chunks, total = [], 0
+        while total <= STATE_MAX_BYTES:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        if total > STATE_MAX_BYTES:
+            return None
+        state = json.loads(b"".join(chunks).decode("utf-8"))
+    except (OSError, ValueError, RecursionError):
+        return None
+    finally:
+        os.close(fd)
+    return (state, info) if isinstance(state, dict) else None
+
+
+def _read_state_json(path: Path) -> dict | None:
+    """A thread state read without following a symlink or blocking on a FIFO; None when unsafe or invalid."""
+    read = _read_state_file(path)
+    return None if read is None else read[0]
+
+
 def _bound_states(root: Path) -> dict[str, dict]:
     """Every thread workspace key with a valid bound bundle, mapped to that thread's state."""
     bound: dict[str, dict] = {}
     for state_file in _thread_work_root(root).glob("*/state.json"):
         try:
-            state = json.loads(state_file.read_text(encoding="utf-8"))
+            if state_file.parent.is_symlink():
+                continue
+            state = _read_state_json(state_file)
+            if state is None:
+                continue
             _validated_bundle_path(root, state.get("bundle"))
         except (OSError, ValueError, AttributeError, SafetyError):
             continue
@@ -769,6 +818,8 @@ class ThreadRecord:
     bundle: str | None
     answered_at: float | None = None
     answer_checked: bool = False
+    bundles: tuple[str, ...] = ()
+    parked_plan: str | None = None
 
     @property
     def state_file(self) -> Path:
@@ -780,6 +831,26 @@ class ThreadRecord:
         if self.bundle and BUNDLE_NAME.fullmatch(self.bundle):
             keys.add(_bundle_ticket(self.bundle))
         return sorted(keys)
+
+
+def _owned_thread_state(path: Path) -> dict | None:
+    """The state of a thread workspace directory this agent owns, or None when symlinked, foreign or mismatched."""
+    state_file = path / "state.json"
+    try:
+        if (path.is_symlink() or not path.is_dir() or state_file.is_symlink() or not state_file.is_file()
+                or not _owned_by_this_agent(state_file)):
+            return None
+    except OSError:
+        return None
+    state = _read_state_json(state_file)
+    if state is None:
+        return None
+    channel, thread = state.get("channel"), state.get("thread")
+    if not isinstance(channel, str) or not isinstance(thread, str) or not channel or not thread:
+        return None
+    if path.name != thread_workspace_key(channel, thread):
+        return None
+    return state
 
 
 def agent_thread_records(roots: Iterable[Path], *, answered_only: bool = False) -> list[ThreadRecord]:
@@ -799,21 +870,10 @@ def agent_thread_records(roots: Iterable[Path], *, answered_only: bool = False) 
         except OSError:
             continue
         for path in paths:
-            state_file = path / "state.json"
-            try:
-                if (path.is_symlink() or not path.is_dir() or state_file.is_symlink() or not state_file.is_file()
-                        or not _owned_by_this_agent(state_file)):
-                    continue
-                state = json.loads(state_file.read_text(encoding="utf-8"))
-            except (OSError, ValueError):
+            state = _owned_thread_state(path)
+            if state is None:
                 continue
-            if not isinstance(state, dict):
-                continue
-            channel, thread = state.get("channel"), state.get("thread")
-            if not isinstance(channel, str) or not isinstance(thread, str) or not channel or not thread:
-                continue
-            if path.name != thread_workspace_key(channel, thread):
-                continue
+            channel, thread = state["channel"], state["thread"]
             try:
                 updated_at = float(state.get("updated_at") or 0)
                 answered_at = float(state["answered_at"]) if state.get("answered_at") else None
@@ -822,11 +882,14 @@ def agent_thread_records(roots: Iterable[Path], *, answered_only: bool = False) 
             if answered_only and answered_at is None:
                 continue
             opening, bundle = state.get("opening"), state.get("bundle")
+            parked_plan = state.get("parked_plan")
             records.append(ThreadRecord(
                 root=Path(root).resolve(), channel=channel, thread=thread, updated_at=updated_at,
                 opening=opening if isinstance(opening, str) and opening else None,
                 bundle=bundle if isinstance(bundle, str) else None,
                 answered_at=answered_at, answer_checked="answered_at" in state,
+                bundles=tuple(_bundle_history(state)),
+                parked_plan=parked_plan if isinstance(parked_plan, str) and parked_plan else None,
             ))
     return sorted(records, key=lambda record: record.updated_at, reverse=True)
 
@@ -994,14 +1057,132 @@ def _check_bundle_binding(
     return candidate
 
 
-def _write_bundle(workspace: ThreadWorkspace, bundle: str | None) -> None:
-    state = json.loads(workspace.state_file.read_text(encoding="utf-8"))
-    if bundle is None:
-        state.pop("bundle", None)
-    else:
-        state["bundle"] = bundle
-    state["updated_at"] = time.time()
-    write_private_json(workspace.state_file, state)
+def _bundle_history(state: object) -> list[str]:
+    """A state's well-formed bundle history, newest last, deduped and capped."""
+    raw = state.get("bundles") if isinstance(state, dict) else None
+    if not isinstance(raw, list):
+        return []
+    names: list[str] = []
+    for name in raw:
+        if isinstance(name, str) and BUNDLE_NAME.fullmatch(name):
+            if name in names:
+                names.remove(name)
+            names.append(name)
+    return names[-BUNDLE_HISTORY_MAX:]
+
+
+def _update_state(state_file: Path, change: Callable[[dict], bool]) -> dict:
+    """Read-modify-write one thread state; the caller holds _BUNDLE_LOCK. Returns the state as read.
+
+    ``change`` edits the state in place and returns False to write nothing. A read error raises.
+    """
+    if not _BUNDLE_LOCK.locked():
+        raise RuntimeError("thread state updates must hold _BUNDLE_LOCK")
+    if state_file.parent.is_symlink():
+        raise SafetyError("thread workspace is a symlink")
+    read = _read_state_file(state_file)
+    if read is None:
+        raise SafetyError("thread workspace metadata is invalid")
+    state, before = read
+    prior = json.loads(json.dumps(state))
+    if change(state):
+        _replace_state(state_file, state, before)
+    return prior
+
+
+def _replace_state(state_file: Path, state: dict, before: os.stat_result) -> None:
+    """Atomically replace a state file with a private copy; refuses when it is no longer the file read as ``before``."""
+    data = json.dumps(state).encode("utf-8")
+    fd, temp = tempfile.mkstemp(dir=state_file.parent, prefix=".state.json.")
+    try:
+        try:
+            view = memoryview(data)
+            while view:
+                view = view[os.write(fd, view):]
+            os.fchmod(fd, 0o600)
+        finally:
+            os.close(fd)
+        now = os.lstat(state_file)
+        if not stat.S_ISREG(now.st_mode) or now.st_ino != before.st_ino or now.st_dev != before.st_dev:
+            raise SafetyError("thread workspace metadata changed while it was being updated")
+        os.replace(temp, state_file)
+        temp = None
+    finally:
+        if temp is not None:
+            try:
+                os.unlink(temp)
+            except FileNotFoundError:
+                pass
+
+
+def _restore_keys(state_file: Path, prior: dict, keys: Iterable[str]) -> None:
+    """Put back ``keys`` exactly as ``prior`` had them (absent stays absent)."""
+
+    def change(state: dict) -> bool:
+        for key in keys:
+            if key in prior:
+                state[key] = prior[key]
+            else:
+                state.pop(key, None)
+        return True
+
+    _update_state(state_file, change)
+
+
+def _drop_from_other_histories(workspace: ThreadWorkspace, bundle: str) -> None:
+    """Drop bundle from every other owned thread's history: binding it moves the work here."""
+    try:
+        paths = list(_thread_work_root(workspace.root).iterdir())
+    except OSError:
+        return
+    for path in paths:
+        if path.name == workspace.key:
+            continue
+        state = _owned_thread_state(path)
+        if state is None or bundle not in _bundle_history(state):
+            continue
+
+        def change(current: dict) -> bool:
+            history = _bundle_history(current)
+            if bundle not in history:
+                return False
+            history.remove(bundle)
+            if history:
+                current["bundles"] = history
+            else:
+                current.pop("bundles", None)
+            return True
+
+        try:
+            _update_state(path / "state.json", change)
+        except (OSError, ValueError, SafetyError):
+            continue
+
+
+def _write_bundle(
+    workspace: ThreadWorkspace, bundle: str | None, *, parked_plan: str | None = None, drop_others: bool = True,
+) -> None:
+    """Bind or unbind a thread's bundle under _BUNDLE_LOCK.
+
+    Binding appends it to this thread's history, drops it from other threads' histories unless
+    ``drop_others`` is False and, when given, sets ``parked_plan`` in the same write.
+    """
+
+    def change(state: dict) -> bool:
+        if bundle is None:
+            state.pop("bundle", None)
+        else:
+            state["bundle"] = bundle
+            history = [name for name in _bundle_history(state) if name != bundle] + [bundle]
+            state["bundles"] = history[-BUNDLE_HISTORY_MAX:]
+            if parked_plan is not None:
+                state["parked_plan"] = parked_plan
+        state["updated_at"] = time.time()
+        return True
+
+    _update_state(workspace.state_file, change)
+    if bundle is not None and drop_others:
+        _drop_from_other_histories(workspace, bundle)
 
 
 TASK_THREAD_HEAD_LINES = 40
@@ -1235,15 +1416,38 @@ def transfer_bundle(
             source.root, bundle, max_live_bundles=max_live_bundles,
             replacing=target.key, releasing=source.key,
         )
-        released = resolve_thread_bundle(source) == candidate
-        if released:
-            _write_bundle(source, None)
+        moved_plan = f"worktrees/{bundle}/"
+        carried: list[str] = []
+
+        def unbind(state: dict) -> bool:
+            # A handoff moves the work: the bundle, its history entry and a plan parked inside it.
+            changed = False
+            if state.get("bundle") == bundle:
+                state.pop("bundle")
+                state["updated_at"] = time.time()
+                changed = True
+            history = _bundle_history(state)
+            if bundle in history:
+                history.remove(bundle)
+                if history:
+                    state["bundles"] = history
+                else:
+                    state.pop("bundles", None)
+                changed = True
+            plan = state.get("parked_plan")
+            if isinstance(plan, str) and plan.startswith(moved_plan):
+                carried.append(state.pop("parked_plan"))
+                changed = True
+            return changed
+
+        prior = _update_state(source.state_file, unbind)
         try:
-            _write_bundle(target, bundle)
+            _write_bundle(target, bundle, parked_plan=carried[0] if carried else None, drop_others=False)
         except BaseException:
-            if released:
-                _write_bundle(source, bundle)
+            _restore_keys(source.state_file, prior, ("bundle", "bundles", "parked_plan", "updated_at"))
             raise
+        # Outside the rollback: the target is bound, so restoring the source now would bind both.
+        _drop_from_other_histories(target, bundle)
     return candidate
 
 
@@ -1251,6 +1455,26 @@ def _read_parking_target(path: Path) -> str:
     if not path.is_file() or path.is_symlink() or path.stat().st_size > 1024 * 1024:
         raise SafetyError("parking target is missing or unsafe")
     return path.read_text(encoding="utf-8")
+
+
+_PLAN_PAUSED = re.compile(r"(?m)^readiness:\s*paused\s*$")
+
+
+def docs_plan_parts_ok(parts: Iterable[str]) -> bool:
+    """A docs plan below worktrees/: <slug>/docs/plans/<one or more parts>.md. The status job uses it too."""
+    parts = list(parts)
+    return len(parts) >= 4 and parts[1] == "docs" and parts[2] == "plans" and Path(parts[-1]).suffix == ".md"
+
+
+def plan_frontmatter_paused(text: str) -> bool:
+    """Whether a plan opens with a --- frontmatter block (closed by a line that is exactly ---) saying readiness: paused."""
+    lines = text.split("\n")
+    if lines[0].rstrip("\r") != "---":
+        return False
+    for end, line in enumerate(lines[1:], start=1):
+        if line.rstrip("\r") == "---":
+            return bool(_PLAN_PAUSED.search("\n".join(lines[1:end])))
+    return False
 
 
 def validate_parking_claim(workspace: ThreadWorkspace) -> ParkingRecord | None:
@@ -1287,9 +1511,9 @@ def validate_parking_claim(workspace: ThreadWorkspace) -> ParkingRecord | None:
         relative = resolved.relative_to(worktrees.resolve())
     except ValueError as exc:
         raise SafetyError("parking target is outside an allowed durable record") from exc
-    parts = relative.parts
-    if len(parts) < 4 or parts[1] != "docs" or parts[2] != "plans" or resolved.suffix != ".md":
+    if not docs_plan_parts_ok(relative.parts):
         raise SafetyError("docs parking target must be a plan in a docs worktree")
+    parts = relative.parts
     docs_worktree = worktrees / parts[0] / "docs"
     try:
         top = Path(_git(docs_worktree, "rev-parse", "--show-toplevel")).resolve()
@@ -1301,10 +1525,7 @@ def validate_parking_claim(workspace: ThreadWorkspace) -> ParkingRecord | None:
     if top != docs_worktree.resolve() or common != (workspace.root / "docs" / ".git").resolve():
         raise SafetyError("docs parking target is not in the workspace docs worktree")
     content = _read_parking_target(target)
-    frontmatter = content.split("---", 2) if content.startswith("---\n") else []
-    if len(frontmatter) != 3 or not re.search(
-        r"(?m)^readiness:\s*paused\s*$", frontmatter[1]
-    ):
+    if not plan_frontmatter_paused(content):
         raise SafetyError("docs plan parking record must have readiness: paused")
     return ParkingRecord("docs-plan", resolved)
 
@@ -1315,12 +1536,37 @@ def consume_parking_claim(workspace: ThreadWorkspace) -> ParkingRecord | None:
     if not claim.exists():
         return None
     try:
-        return validate_parking_claim(workspace)
+        record = validate_parking_claim(workspace)
     finally:
         try:
             claim.unlink()
         except FileNotFoundError:
             pass
+    if record is not None:
+        _write_parked_plan(workspace, record)
+    return record
+
+
+def _write_parked_plan(workspace: ThreadWorkspace, record: ParkingRecord) -> None:
+    """Remember a docs-plan parking record as worktrees/<path> for the status job; a task record clears it."""
+    plan = None
+    try:
+        if record.kind == "docs-plan":
+            plan = "worktrees/" + record.path.relative_to((workspace.root / "worktrees").resolve()).as_posix()
+
+        def change(state: dict) -> bool:
+            if state.get("parked_plan") == plan:
+                return False
+            if plan is None:
+                state.pop("parked_plan", None)
+            else:
+                state["parked_plan"] = plan
+            return True
+
+        with _BUNDLE_LOCK:
+            _update_state(workspace.state_file, change)
+    except (OSError, ValueError, RuntimeError, SafetyError) as exc:
+        raise SafetyError("parking record could not be saved") from exc
 
 
 def private_escalation_status(
@@ -2055,6 +2301,17 @@ def configured_roots(config: object) -> list[Path]:
         except (SafetyError, TypeError, ValueError, AttributeError):
             continue
     return sorted(roots)
+
+
+def agent_thread_roots(config: object, extra_roots: Iterable[Path] = ()) -> list[Path]:
+    """Every root this agent keeps thread workspaces under: configured rooms' roots plus extras, deduped."""
+    unique: dict[Path, Path] = {}
+    for root in [*configured_roots(config), *(Path(root) for root in extra_roots)]:
+        try:
+            unique.setdefault(root.resolve(), root)
+        except (OSError, RuntimeError, ValueError):
+            continue
+    return list(unique.values())
 
 
 def docs_fetch_command(root: Path, python: str) -> list[str]:

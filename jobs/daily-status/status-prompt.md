@@ -19,17 +19,22 @@ Work from the workspace root ROOT_PLACEHOLDER. Use only read-only commands.
    `assignee = currentUser() AND (updated >= "SINCE_PLACEHOLDER" OR statusCategory = "In Progress")`.
 3. **Open work.** Every `ROOT_PLACEHOLDER/worktrees/*/TASK.md`: what each bundle is for and its status.
 4. **Your Slack threads.** `RUN_DIR_PLACEHOLDER/threads.json` lists every live thread you work in,
-   newest first. Each entry has:
+   newest first. Threads from every room you work in are listed, support rooms included, and the
+   no-customer-detail rule below applies to all of them. Each entry has:
    - `permalink`: the Slack link to the thread;
    - `updated`: when you last worked in it;
    - `last_turn`: when the thread last ran a turn, from the harness audit log, or empty;
    - `active`: true when that turn is recent enough to count as work in progress;
    - `bundle`: the ticket worktree bound to it, if any;
    - `task_status`: its `TASK.md` status line;
-   - `transcript_dir`: where that thread's Claude transcripts are.
+   - `blocked`: true when the harness found a parking record for it (a blocked or parked `TASK.md`
+     line, or a docs plan still `readiness: paused`). Such a thread goes under Blocked, or under
+     Waiting on when it waits on the operator;
+   - `transcript_dirs`: every directory holding that thread's Claude transcripts, the current one
+     first. Its work can span a thread workspace and several bundles, so read every one.
 
-   Read the transcripts of the threads updated in the window, and of any thread whose status is
-   blocked or parked. Use them only to find what is blocked, parked, or waiting on a person. A
+   Read the transcripts of the threads updated in the window, and of any thread that is `blocked`
+   or whose status is blocked or parked. Use them only to find what is blocked, parked, or waiting on a person. A
    `TASK.md` with `Status: blocked` and `Disposition: parked` is waiting on someone by definition.
    So is a thread whose last question to a person is one the work cannot continue without, such
    as how or by whom a change gets tested, and that no later turn answered or went on to do the
