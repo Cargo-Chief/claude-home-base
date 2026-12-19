@@ -26,10 +26,14 @@ Work from the workspace root ROOT_PLACEHOLDER. Use only read-only commands.
    - `active`: true when that turn is recent enough to count as work in progress;
    - `bundle`: the ticket worktree bound to it, if any;
    - `task_status`: its `TASK.md` status line;
-   - `transcript_dir`: where that thread's Claude transcripts are.
+   - `blocked`: true when the harness found a parking record for it (a blocked or parked `TASK.md`
+     line, or a docs plan still `readiness: paused`). Such a thread goes under Blocked, or under
+     Waiting on when it waits on the operator;
+   - `transcript_dirs`: every directory holding that thread's Claude transcripts, the current one
+     first. Its work can span a thread workspace and several bundles, so read every one.
 
-   Read the transcripts of the threads updated in the window, and of any thread whose status is
-   blocked or parked. Use them only to find what is blocked, parked, or waiting on a person. A
+   Read the transcripts of the threads updated in the window, and of any thread that is `blocked`
+   or whose status is blocked or parked. Use them only to find what is blocked, parked, or waiting on a person. A
    `TASK.md` with `Status: blocked` and `Disposition: parked` is waiting on someone by definition.
    So is a thread whose last question to a person is one the work cannot continue without, such
    as how or by whom a change gets tested, and that no later turn answered or went on to do the

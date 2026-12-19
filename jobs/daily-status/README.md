@@ -23,9 +23,18 @@ Each weekday at 6:00 AM local time, this job posts the agent's status to a team 
 1. `daily-status.sh` runs as the agent's own principal, from the agent's home-base clone. It works
    out the window and creates `work/daily-status/<date>/`.
    It writes `threads.json` (`daily_status.py threads`), which lists the agent's live Slack thread
-   workspaces with their permalinks, bundles and `TASK.md` status lines. Transcripts carry no thread
-   ID, so this is how blocked and waiting items get a link to their thread. The renderer marks any
-   such item that has no thread link.
+   workspaces with their permalinks, bundles, `TASK.md` status lines, `blocked` flag and transcript
+   directories. Transcripts carry no thread ID, so this is how blocked and waiting items get a link
+   to their thread. The renderer marks any such item that has no thread link.
+
+   Threads come from the job's workspace root and every root a room in `model-config.json`
+   configures (an unreadable config scans the job's root only); a thread found under two roots is
+   listed once, from its newest state. Each thread's `state.json` keeps `bundles`, the last 10
+   bundles it was bound to: a release keeps them, and a handoff moves the bundle off the source's
+   list. So a thread whose bundle was released, torn down or rebound mid-session still lists that
+   bundle's transcript directory, and still has the bundle's `TASK.md` read while it exists. A
+   bundle another thread now holds is left to that thread. Transcripts of Codex fallback turns live
+   under Codex's own home and are not listed.
 2. **Author pass.** `claude -p` gathers facts from records:
    - GitHub, through the App wrapper;
    - Jira, through `jira_service.py`, including the parent epic of each ticket and all of that
@@ -56,12 +65,15 @@ Each weekday at 6:00 AM local time, this job posts the agent's status to a team 
    post still goes out with the draft's own sorting, and the reason goes to the job log.
 
    The harness also adds a fixed "Blocked" item, linking the thread, for every blocked or parked
-   thread that no Blocked or Waiting on item links. Blocked or parked means the thread's `TASK.md`
-   (its bundle's, or the thread workspace's own) has any `Status: blocked`, `Status: parked` or
-   `Disposition: parked` line. It adds at most 10, then one line counting the rest. A DM thread is
-   listed without a link. Only this agent's own threads under the job's workspace root are scanned:
-   threads in a room configured with a different workspace root are not checked and can still be
-   missing from the post. Nothing from `TASK.md` itself reaches the post.
+   thread that no Blocked or Waiting on item links. Blocked or parked means a `TASK.md` of the
+   thread (its current bundle's, a bundle in its history, or the thread workspace's own) has any
+   `Status: blocked`, `Status: parked` or `Disposition: parked` line anywhere in its first 1 MiB, or
+   the docs plan the thread last parked on (`parked_plan` in `state.json`, set when the harness
+   consumes a docs-plan parking record and cleared by a later `TASK.md` one) still has
+   `readiness: paused`. The plan is read from its docs worktree, or from the shared `docs` clone
+   once that worktree is gone. It adds at most 10, then one line counting the rest. A DM thread is
+   listed without a link. Only this agent's own threads are scanned, under the roots above. Nothing
+   from `TASK.md` or the plan itself reaches the post.
 
    It writes a `posted` marker, so a launchd re-fire does not post twice.
 

@@ -25,8 +25,10 @@ from daily_status import (  # noqa: E402
     build_post,
     configured_team_status,
     post_request_is_exact,
+    plan_paused,
     thread_index,
     thread_permalink,
+    thread_roots,
     validate_run_dir,
 )
 
@@ -37,11 +39,11 @@ def _draft(**sections):
     return {"schema": "daily-status/v3", "date": "2026-11-26", "covers": "Wed Nov 25", "sections": base}
 
 
-def _thread(root, channel, thread, *, updated_at=1, bundle=None, task=None, name=None):
+def _thread(root, channel, thread, *, updated_at=1, bundle=None, task=None, name=None, **extra):
     """A thread workspace under <root>/work/home-base, named by its thread key unless `name` is given."""
     path = root / "work" / "home-base" / (name or cargo_chief_safety.thread_workspace_key(channel, thread))
     path.mkdir(parents=True)
-    state = {"channel": channel, "thread": thread}
+    state = {"channel": channel, "thread": thread, **extra}
     if updated_at is not None:
         state["updated_at"] = updated_at
     if bundle is not None:
@@ -58,6 +60,10 @@ class _RunDirCase(unittest.TestCase):
         self.root = Path(self.tmp.name).resolve()
         self.run = self.root / "work" / "daily-status" / "2026-11-26"
         self.run.mkdir(parents=True)
+        # Never read a real model-config.json beside daily_status.py.
+        patcher = mock.patch.object(daily_status, "MODEL_CONFIG_FILE", self.root / "no-model-config.json")
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -215,7 +221,7 @@ class DailyStatusTest(_RunDirCase):
         self.assertEqual(threads[0]["task_status"], "Status: blocked")
         self.assertEqual([t["blocked"] for t in threads], [True, False])
         expected = "~/.claude/projects/" + re.sub(r"[^A-Za-z0-9-]", "-", str(bundle.resolve()))
-        self.assertEqual(threads[0]["transcript_dir"], expected)
+        self.assertEqual(threads[0]["transcript_dirs"][0], expected)
         self.assertIsNone(thread_permalink("C1", "not-a-ts"))
         self.assertEqual([t["active"] for t in threads], [False, False], "no audit turns, no activity")
         self.assertEqual(thread_index(self.root / "missing", audit_log=self.root / "no-audit.log"), [])
@@ -245,7 +251,11 @@ class DailyStatusTest(_RunDirCase):
             self.assertEqual(thread["task_status"], f"Status: thread {name}", name)
             self.assertFalse(thread["blocked"], name)
             expected = "~/.claude/projects/" + re.sub(r"[^A-Za-z0-9-]", "-", str(dirs[name]))
-            self.assertEqual(thread["transcript_dir"], expected, name)
+            # A well-formed bundle name is listed for its transcripts even when the bundle is unusable.
+            named = [str(self.root / "worktrees" / cases[name])] if name in ("a", "b") else []
+            self.assertEqual(thread["transcript_dirs"], [expected] + [
+                "~/.claude/projects/" + re.sub(r"[^A-Za-z0-9-]", "-", path) for path in named
+            ], name)
 
     def test_task_status_finds_bold_spellings_within_200_lines(self):
         _thread(self.root, "C0BTN8L6G7P", "1764000000.000001", task="# T\n" + "x\n" * 150 + "**Status**: blocked here\n")
@@ -539,6 +549,154 @@ class BlockedBackstopTest(_RunDirCase):
         self.assertLess(blocked.index(BACKSTOP_BLOCKED_TEXT), blocked.index("2 more blocked"))
         for n in (10, 11):
             self.assertNotIn(thread_permalink("C0BTN8L6G7P", f"17640000{n:02d}.000001"), text, "least recent left out")
+
+
+def _mangled(path):
+    return "~/.claude/projects/" + re.sub(r"[^A-Za-z0-9-]", "-", str(path))
+
+
+def _room(root):
+    return {
+        "root": str(root), "permission_mode": "auto", "autonomous_overlay": "agent-kit/modes/autonomous.md",
+        "private_escalation_channel": "D1", "backend": "claude", "model": "claude-opus-5-5",
+        "effort": "high", "fallback": {"backend": "codex", "model": "gpt-6-sol", "effort": "high"},
+    }
+
+
+class ParkedThreadCoverageTest(_RunDirCase):
+    """Parking records the status job must still see: large TASK.md, bundle history, docs plans, other roots."""
+
+    TS = "1764000000.000001"
+
+    def _bundle(self, name, task="# T\n\nStatus: in progress\n"):
+        path = self.root / "worktrees" / name
+        path.mkdir(parents=True)
+        (path / "TASK.md").write_text(task)
+        return path
+
+    def _index(self, **kwargs):
+        return thread_index(self.root, audit_log=self.root / "no-audit.log", **kwargs)
+
+    def _plan(self, base, name="2026-12-01-CN-1-x-plan.md", readiness="paused"):
+        plans = base / "docs" / "plans"
+        plans.mkdir(parents=True, exist_ok=True)
+        (plans / name).write_text(f"---\nstatus: draft\nreadiness: {readiness}\n---\n# Plan\n")
+        return plans / name
+
+    def test_parking_line_past_64_kib_is_found(self):
+        filler = "x" * 100 + "\n"
+        _thread(self.root, "C0BTN8L6G7P", self.TS, task="# T\n" + filler * 700 + "Status: blocked\n")
+        [thread] = self._index()
+        self.assertTrue(thread["blocked"])
+
+    def test_released_bundle_is_still_read_from_history(self):
+        old = self._bundle("CN-7-old", "Status: blocked\nDisposition: parked\n")
+        workspace = _thread(self.root, "C0BTN8L6G7P", self.TS, bundles=["CN-7-old"])
+        [thread] = self._index()
+        self.assertTrue(thread["blocked"])
+        self.assertEqual(thread["bundle"], "")
+        self.assertEqual(thread["transcript_dirs"], [_mangled(workspace), _mangled(old)])
+
+    def test_torn_down_bundle_is_skipped_but_its_transcripts_are_listed(self):
+        current = self._bundle("CN-8-now")
+        workspace = _thread(self.root, "C0BTN8L6G7P", self.TS, bundle="CN-8-now",
+                            bundles=["CN-8-gone", "#bad", 7, "CN-8-now"])
+        [thread] = self._index()
+        self.assertFalse(thread["blocked"])
+        self.assertEqual(thread["transcript_dirs"], [
+            _mangled(current), _mangled(workspace), _mangled(self.root / "worktrees" / "CN-8-gone"),
+        ])
+
+    def test_bundle_another_thread_now_holds_is_not_shown_under_this_one(self):
+        moved = self._bundle("CN-9-moved", "Status: blocked\n")
+        _thread(self.root, "C0BTN8L6G7P", self.TS, updated_at=2, bundles=["CN-9-moved"])
+        _thread(self.root, "C0BTN8L6G7P", "1764000001.000001", updated_at=1, bundle="CN-9-moved")
+        source, target = self._index()
+        self.assertFalse(source["blocked"])
+        self.assertNotIn(_mangled(moved), source["transcript_dirs"])
+        self.assertTrue(target["blocked"])
+
+    def test_bad_history_value_never_raises(self):
+        for n, value in enumerate(("CN-1-x", {"a": 1}, None, ["../../etc"], [["CN-1-x"]])):
+            _thread(self.root, "C0BTN8L6G7P", f"176400000{n}.000001", bundles=value, parked_plan=value)
+        self.assertEqual(len(self._index()), 5)
+
+    def test_paused_docs_plan_in_the_worktree_blocks(self):
+        self._plan(self.root / "worktrees" / "CN-1-docs")
+        _thread(self.root, "C0BTN8L6G7P", self.TS,
+                parked_plan="worktrees/CN-1-docs/docs/plans/2026-12-01-CN-1-x-plan.md")
+        [thread] = self._index()
+        self.assertTrue(thread["blocked"])
+
+    def test_shared_docs_copy_is_read_once_the_worktree_is_gone(self):
+        self._plan(self.root)
+        relative = "worktrees/CN-1-docs/docs/plans/2026-12-01-CN-1-x-plan.md"
+        self.assertTrue(plan_paused(self.root, relative))
+        self._plan(self.root, readiness="shipped")
+        self.assertFalse(plan_paused(self.root, relative))
+
+    def test_worktree_copy_wins_over_the_shared_copy(self):
+        self._plan(self.root, readiness="paused")
+        self._plan(self.root / "worktrees" / "CN-1-docs", readiness="in-progress")
+        self.assertFalse(plan_paused(self.root, "worktrees/CN-1-docs/docs/plans/2026-12-01-CN-1-x-plan.md"))
+
+    def test_unpaused_missing_or_unsafe_plans_do_not_block(self):
+        self._plan(self.root / "worktrees" / "CN-1-docs", readiness="in-progress")
+        self._plan(self.root / "worktrees" / "CN-2-docs", name="paused.md")
+        outside = self._plan(self.root / "elsewhere", name="link.md")
+        linked = self.root / "worktrees" / "CN-3-docs" / "docs" / "plans"
+        linked.mkdir(parents=True)
+        (linked / "link.md").symlink_to(outside)
+        big = self.root / "worktrees" / "CN-4-docs" / "docs" / "plans"
+        big.mkdir(parents=True)
+        (big / "big.md").write_text("---\nreadiness: paused\n---\n" + "x" * (1024 * 1024))
+        for relative in (
+            "worktrees/CN-1-docs/docs/plans/2026-12-01-CN-1-x-plan.md",
+            "worktrees/CN-9-docs/docs/plans/missing.md",
+            "worktrees/CN-2-docs/docs/plans/../plans/paused.md",
+            "worktrees/../worktrees/CN-2-docs/docs/plans/paused.md",
+            str(self.root / "worktrees" / "CN-2-docs" / "docs" / "plans" / "paused.md"),
+            "worktrees/CN-2-docs/docs/plans/sub/paused.md",
+            "worktrees/CN-2-docs/docs/plans/paused.txt",
+            "worktrees/CN-3-docs/docs/plans/link.md",
+            "worktrees/CN-4-docs/docs/plans/big.md",
+            "",
+            None,
+            7,
+        ):
+            with self.subTest(relative=relative):
+                self.assertFalse(plan_paused(self.root, relative))
+        self.assertTrue(plan_paused(self.root, "worktrees/CN-2-docs/docs/plans/paused.md"))
+
+    def test_second_configured_root_threads_are_listed(self):
+        other = self.root / "other-root"
+        _thread(self.root, "C0BTN8L6G7P", self.TS, updated_at=1)
+        _thread(other, "C0BTN8L6G7P", "1764000001.000001", updated_at=2, task="Status: blocked\n")
+        # The same thread under both roots is listed once, from its newest state.
+        _thread(other, "C0BTN8L6G7P", self.TS, updated_at=5)
+        config = self.root / "model-config.json"
+        config.write_text(json.dumps({
+            "models": ["claude-opus-5-5"],
+            "channels": {"C1": _room(other), "C2": _room(self.root)},
+        }))
+        self.assertEqual(thread_roots(self.root, config_file=config), [self.root, other])
+        with mock.patch.object(daily_status, "MODEL_CONFIG_FILE", config):
+            threads = self._index()
+        self.assertEqual([(t["permalink"], t["blocked"]) for t in threads], [
+            (thread_permalink("C0BTN8L6G7P", self.TS), False),
+            (thread_permalink("C0BTN8L6G7P", "1764000001.000001"), True),
+        ])
+        key = cargo_chief_safety.thread_workspace_key("C0BTN8L6G7P", self.TS)
+        self.assertEqual(threads[0]["transcript_dirs"], [_mangled(other.resolve() / "work" / "home-base" / key)])
+
+    def test_bad_model_config_scans_only_the_workspace_root(self):
+        config = self.root / "model-config.json"
+        for raw in ("not json", "[]", json.dumps({"channels": {"C1": {"root": "/x"}}})):
+            config.write_text(raw)
+            self.assertEqual(thread_roots(self.root, config_file=config), [self.root])
+        self.assertEqual(thread_roots(self.root, config_file=self.root / "missing.json"), [self.root])
+        with mock.patch.object(cargo_chief_safety, "configured_roots", side_effect=RuntimeError("boom")):
+            self.assertEqual(thread_roots(self.root, config_file=config), [self.root])
 
 
 if __name__ == "__main__":

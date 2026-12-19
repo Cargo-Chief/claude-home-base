@@ -586,6 +586,7 @@ def prepare_thread_workspace(
         bundle = None
         stored_opening = thread_opening_text(opening)
         answered: dict = {}
+        kept: dict = {}
         try:
             prior = json.loads(state_file.read_text(encoding="utf-8"))
             if prior.get("channel") != channel or prior.get("thread") != thread:
@@ -594,6 +595,10 @@ def prepare_thread_workspace(
             bundle = prior.get("bundle")
             stored_opening = prior.get("opening")
             answered = {key: prior[key] for key in ("answered_at",) if key in prior}
+            if _bundle_history(prior):
+                kept["bundles"] = _bundle_history(prior)
+            if isinstance(prior.get("parked_plan"), str):
+                kept["parked_plan"] = prior["parked_plan"]
         except FileNotFoundError:
             pass
         except json.JSONDecodeError as exc:
@@ -613,6 +618,7 @@ def prepare_thread_workspace(
         if stored_opening:
             state["opening"] = stored_opening
         state.update(answered)
+        state.update(kept)
         write_private_json(state_file, state)
     return ThreadWorkspace(
         key=key,
@@ -637,6 +643,8 @@ def prepare_thread_workspace(
 
 BUNDLE_NAME = re.compile(r"CN-\d+-[a-z0-9][a-z0-9-]*")
 TICKET_KEY = re.compile(r"\bCN-\d+\b")
+# Bundles a thread has been bound to, newest last; a release keeps them so status can still read them.
+BUNDLE_HISTORY_MAX = 10
 # Every bundle binding reads all threads' mappings and then writes one; this serializes them.
 _BUNDLE_LOCK = threading.Lock()
 
@@ -769,6 +777,8 @@ class ThreadRecord:
     bundle: str | None
     answered_at: float | None = None
     answer_checked: bool = False
+    bundles: tuple[str, ...] = ()
+    parked_plan: str | None = None
 
     @property
     def state_file(self) -> Path:
@@ -822,11 +832,14 @@ def agent_thread_records(roots: Iterable[Path], *, answered_only: bool = False) 
             if answered_only and answered_at is None:
                 continue
             opening, bundle = state.get("opening"), state.get("bundle")
+            parked_plan = state.get("parked_plan")
             records.append(ThreadRecord(
                 root=Path(root).resolve(), channel=channel, thread=thread, updated_at=updated_at,
                 opening=opening if isinstance(opening, str) and opening else None,
                 bundle=bundle if isinstance(bundle, str) else None,
                 answered_at=answered_at, answer_checked="answered_at" in state,
+                bundles=tuple(_bundle_history(state)),
+                parked_plan=parked_plan if isinstance(parked_plan, str) and parked_plan else None,
             ))
     return sorted(records, key=lambda record: record.updated_at, reverse=True)
 
@@ -994,13 +1007,54 @@ def _check_bundle_binding(
     return candidate
 
 
+def _bundle_history(state: object) -> list[str]:
+    """A state's well-formed bundle history, newest last, deduped and capped."""
+    raw = state.get("bundles") if isinstance(state, dict) else None
+    if not isinstance(raw, list):
+        return []
+    names: list[str] = []
+    for name in raw:
+        if isinstance(name, str) and BUNDLE_NAME.fullmatch(name):
+            if name in names:
+                names.remove(name)
+            names.append(name)
+    return names[-BUNDLE_HISTORY_MAX:]
+
+
 def _write_bundle(workspace: ThreadWorkspace, bundle: str | None) -> None:
+    """Bind or unbind a thread's bundle; binding also appends it to the thread's history."""
     state = json.loads(workspace.state_file.read_text(encoding="utf-8"))
     if bundle is None:
         state.pop("bundle", None)
     else:
         state["bundle"] = bundle
+        history = [name for name in _bundle_history(state) if name != bundle] + [bundle]
+        state["bundles"] = history[-BUNDLE_HISTORY_MAX:]
     state["updated_at"] = time.time()
+    write_private_json(workspace.state_file, state)
+
+
+def _read_bundle_history(workspace: ThreadWorkspace) -> list[str]:
+    try:
+        return _bundle_history(json.loads(workspace.state_file.read_text(encoding="utf-8")))
+    except (OSError, ValueError):
+        return []
+
+
+def _set_bundle_history(workspace: ThreadWorkspace, history: list[str]) -> None:
+    """Replace a thread's bundle history; nothing is written when it is unchanged."""
+    try:
+        state = json.loads(workspace.state_file.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return
+    if not isinstance(state, dict):
+        return
+    if _bundle_history(state) == history and ("bundles" in state or not history):
+        return
+    if history:
+        state["bundles"] = list(history)
+    else:
+        state.pop("bundles", None)
     write_private_json(workspace.state_file, state)
 
 
@@ -1236,13 +1290,17 @@ def transfer_bundle(
             replacing=target.key, releasing=source.key,
         )
         released = resolve_thread_bundle(source) == candidate
+        history = _read_bundle_history(source)
         if released:
             _write_bundle(source, None)
+        # A handoff moves the work, so the source's history drops it too.
+        _set_bundle_history(source, [name for name in history if name != bundle])
         try:
             _write_bundle(target, bundle)
         except BaseException:
             if released:
                 _write_bundle(source, bundle)
+            _set_bundle_history(source, history)
             raise
     return candidate
 
@@ -1315,12 +1373,37 @@ def consume_parking_claim(workspace: ThreadWorkspace) -> ParkingRecord | None:
     if not claim.exists():
         return None
     try:
-        return validate_parking_claim(workspace)
+        record = validate_parking_claim(workspace)
     finally:
         try:
             claim.unlink()
         except FileNotFoundError:
             pass
+    if record is not None:
+        _write_parked_plan(workspace, record)
+    return record
+
+
+def _write_parked_plan(workspace: ThreadWorkspace, record: ParkingRecord) -> None:
+    """Remember a docs-plan parking record (root-relative) for the status job; a task record clears it."""
+    plan = None
+    if record.kind == "docs-plan":
+        try:
+            plan = record.path.relative_to(workspace.root.resolve()).as_posix()
+        except ValueError:
+            return
+    with _BUNDLE_LOCK:
+        try:
+            state = json.loads(workspace.state_file.read_text(encoding="utf-8"))
+            if not isinstance(state, dict) or state.get("parked_plan") == plan:
+                return
+            if plan is None:
+                state.pop("parked_plan", None)
+            else:
+                state["parked_plan"] = plan
+            write_private_json(workspace.state_file, state)
+        except (OSError, ValueError):
+            return
 
 
 def private_escalation_status(
