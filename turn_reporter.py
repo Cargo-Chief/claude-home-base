@@ -16,6 +16,8 @@ import threading
 import time
 from typing import Callable, Iterable
 
+from notify_marker import NOTIFY_MARKER
+
 logger = logging.getLogger(__name__)
 
 # A text block starting with one of these is for a person and is always posted as a message.
@@ -40,7 +42,8 @@ def is_for_human(text: str) -> bool:
 
 
 def mentions_someone(text: str) -> bool:
-    return MENTION.search(text) is not None
+    """Narration that mentions or pages someone is posted, never folded into the status line."""
+    return MENTION.search(text) is not None or NOTIFY_MARKER in text
 
 
 def plain(text: str) -> str:

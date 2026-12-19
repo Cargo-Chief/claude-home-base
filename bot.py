@@ -199,6 +199,7 @@ from pr_waits import (
     wake_items_text,
     wake_turn_text,
 )
+from notify_marker import apply_notify_marker, ends_with_open_question
 from process_control import close_process_tree, stop_process_tree
 from slack_transport import NoUnfurlMixin, RecentEvents
 from openai_fallback import (
@@ -1410,9 +1411,9 @@ def _spawn_claude_process(
     return proc, workspace
 
 
-# Context utilization goes in the turn's status line every N tokens; the thread
-# gets one message when it crosses CTX_WARN_FRACTION, re-armed below CTX_REARM_FRACTION
-# (bot-side only — the notice never enters Claude's context).
+# Each new N-token step of context goes in the turn's status line and as a small note in the
+# thread; from CTX_WARN_FRACTION the note is the warning instead, once, re-armed below
+# CTX_REARM_FRACTION (bot-side only — the notice never enters Claude's context).
 CTX_NOTIFY_STEP = 100_000
 CTX_WINDOW = 1_000_000
 CTX_WARN_FRACTION = 0.8
@@ -1420,21 +1421,26 @@ CTX_REARM_FRACTION = 0.7
 
 
 def _post_context_notice(session: LiveSession, ctx: int) -> None:
-    """Note context use in the status line; warn in the thread once when it runs high."""
+    """Note context use in the status line and the thread; warn once instead when it runs high."""
     try:
         if session.reporter and session.reporter.active:
             session.reporter.set_note(f"context {ctx / CTX_WINDOW:.0%}")
-        if session.ctx_warned or ctx < CTX_WARN_FRACTION * CTX_WINDOW:
+        warn = ctx >= CTX_WARN_FRACTION * CTX_WINDOW
+        if warn and session.ctx_warned:
             return
-        note = (f"context window at {ctx / CTX_WINDOW:.0%}; the session compacts itself near the limit, "
-                f"and a new thread for the next task starts fresh")
+        if warn:
+            note = (f"context window at {ctx / CTX_WINDOW:.0%}; the session compacts itself near the limit, "
+                    f"and a new thread for the next task starts fresh")
+        else:
+            note = f"context window: ~{ctx / 1000:.0f}k of {CTX_WINDOW // 1000}k tokens ({ctx / CTX_WINDOW:.0%})"
         slack_client.chat_postMessage(
             channel=session.channel, thread_ts=session.thread_ts,
             text=note,
             blocks=[{"type": "context", "elements": [
                 {"type": "mrkdwn", "text": f":brain: _{note}_"}]}],
         )
-        session.ctx_warned = True
+        if warn:
+            session.ctx_warned = True
     except Exception as e:
         logger.warning(f"Failed to post context notice: {e}")
 
@@ -2294,6 +2300,23 @@ def post_response(channel: str, message: str, thread_ts: str | None = None) -> s
         if parent_ts is None:
             parent_ts = result["ts"]
     return parent_ts
+
+
+NOTIFY_WAITING_TEXT = "<@{user}> waiting on your answer above"
+
+
+def _notify_if_waiting(channel: str, thread_ts: str, *, target: str | None, marker_seen: bool,
+                       last_text: str, stopped: bool) -> bool:
+    """A work turn that ended on a question without the notify marker mentions its person once."""
+    if stopped or not target or marker_seen or not last_text or not ends_with_open_question(last_text):
+        return False
+    try:
+        slack_client.chat_postMessage(channel=channel, thread_ts=thread_ts,
+                                      text=NOTIFY_WAITING_TEXT.format(user=target))
+    except Exception as e:
+        logger.warning(f"Failed to post the waiting mention in thread {thread_ts}: {e}")
+        return False
+    return True
 
 
 # ---------------------------------------------------------------------------
@@ -4469,10 +4492,20 @@ def process_message_async(
 
     # Agent text this call posted to the thread; a hard-limit stop reads it as visible progress.
     texts_posted = 0
+    # A work turn's [[notify]] marker mentions its person, only when a named approver; elsewhere it is dropped.
+    notify_target = None
+    if not (review or peer_turn):
+        try:
+            notify_target = process_user if AuthorityPolicy.from_env().can_approve(process_user) else None
+        except SafetyError:
+            notify_target = None
+    notify_marker_seen = False
+    last_text_posted = ""
 
     def on_text(text_block: str):
         """Called for each text block Claude produces — post it to Slack immediately."""
         nonlocal first_text_sent, skip_detected, fallback_requested, texts_posted
+        nonlocal notify_marker_seen, last_text_posted
 
         # Usage-limit notices are synthesized by the CLI, not the model; the reader records only those.
         # Suppress them and replay the same authenticated turn through the
@@ -4489,12 +4522,19 @@ def process_message_async(
             skip_detected = True
             return
 
+        text_block, marked = apply_notify_marker(text_block, notify_target)
+        if marked:
+            notify_marker_seen = True
+        if not text_block.strip():
+            return
+
         all_texts.append(text_block)
 
         # Auto-upload any file paths mentioned
         _auto_upload_files(text_block, channel, thread_ts=thread_ts)
 
         # Post to Slack
+        last_text_posted = text_block
         post_response(channel, text_block, thread_ts=thread_ts)
         texts_posted += 1
         if not review:
@@ -4626,6 +4666,9 @@ def process_message_async(
                         forwarded=bool(forward),
                     )
                 session = None
+                # A stopped Codex turn posts none of its text, so there is no question to point at.
+                _notify_if_waiting(channel, thread_ts, target=notify_target, marker_seen=notify_marker_seen,
+                                   last_text=last_text_posted, stopped=False)
             else:
                 # Preserve same-thread steering while a turn is active. A request for
                 # another thread waits for bounded turn capacity instead of being
@@ -4973,6 +5016,9 @@ def process_message_async(
 
                     # Take the claim before turn_lock releases, so the next turn can neither discard nor supply it.
                     handoff_workspace = fallback_workspace if fallback_requested and not review else session.workspace
+                    with _live_sessions_lock:
+                        turn_stopped = thread_ts in _handoff_stops
+                    turn_stopped = turn_stopped or bool(session.reporter and session.reporter.stopped)
                     if handoff_workspace:
                         with _live_sessions_lock:
                             stopped = thread_ts in _handoff_stops
@@ -4993,6 +5039,8 @@ def process_message_async(
                             review=review, chained=harness_chained or bool(restart_resume),
                             forwarded=bool(forward), stopped=stopped, senders=len(session.turn_senders),
                         )
+                    _notify_if_waiting(channel, thread_ts, target=notify_target, marker_seen=notify_marker_seen,
+                                       last_text=last_text_posted, stopped=turn_stopped)
 
         except _ReviewBusy:
             _clear_eyes(reaction_channel, reaction_msg_ts)

@@ -537,19 +537,26 @@ def track_all(slack, session, readings):
 
 
 class ContextNoticeTest(unittest.TestCase):
-    def test_thread_gets_one_message_at_eighty_percent_and_status_line_gets_every_step(self):
+    def test_each_step_gets_a_note_and_eighty_percent_gets_the_warning_once(self):
         slack = FakeSlack()
         reporter = FakeReporter(active=True)
         session = FakeSession([], reporter=reporter)
         track_all(slack, session, (150_000, 450_000, 750_000, 810_000, 910_000, 960_000))
-        self.assertEqual(1, len(slack.posts))
-        self.assertIn("81%", slack.posts[0])
+        self.assertEqual([
+            "context window: ~150k of 1000k tokens (15%)",
+            "context window: ~450k of 1000k tokens (45%)",
+            "context window: ~750k of 1000k tokens (75%)",
+        ], slack.posts[:3])
+        self.assertEqual(4, len(slack.posts))
+        self.assertTrue(slack.posts[3].startswith("context window at 81%;"))
         self.assertEqual(["context 15%", "context 45%", "context 75%", "context 81%", "context 91%"], reporter.notes)
 
-    def test_no_message_below_the_warning_line(self):
+    def test_below_the_warning_line_each_new_step_gets_one_note(self):
         slack = FakeSlack()
-        track_all(slack, FakeSession([]), (150_000, 450_000, 790_000))
-        self.assertEqual([], slack.posts)
+        track_all(slack, FakeSession([]), (150_000, 160_000, 450_000, 790_000))
+        self.assertEqual(3, len(slack.posts))
+        self.assertFalse(any(post.startswith("context window at") for post in slack.posts))
+        self.assertFalse(any("<@" in post or "[[notify]]" in post for post in slack.posts))
 
     def test_a_failed_warning_is_retried_at_the_next_step(self):
         slack = FakeSlack(fail_first=True)

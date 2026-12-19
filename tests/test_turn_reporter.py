@@ -113,6 +113,18 @@ class TurnReporterTest(unittest.TestCase):
         self.assertEqual(["Deployed to dev.", "<@U0KIRK> please verify."], slack.posts)
         self.assertEqual([], slack.notices, "a reply with a mention is still a reply")
 
+    def test_narration_with_the_notify_marker_is_posted_at_the_next_tool_call(self):
+        turn, slack, _ = reporter()
+        turn.text("[[notify]] blocked: dev deploy needs your approval.")
+        turn.tool_used()
+        self.assertEqual(["[[notify]] blocked: dev deploy needs your approval."], slack.posts)
+        turn.text("Waiting")
+        turn.tool_used()
+        turn.text("[[notify]] Done: PR merged and verified on dev.")
+        turn.finish()
+        self.assertEqual("[[notify]] Done: PR merged and verified on dev.", slack.posts[-1])
+        self.assertEqual([], slack.notices, "a marked final reply is still the reply")
+
     def test_only_a_person_mention_counts(self):
         self.assertTrue(mentions_someone("<@W0ENTERPRISE> heads up"))
         self.assertFalse(mentions_someone("asked Lisa about dev, &lt;@U0BPEER01&gt; quoted"))

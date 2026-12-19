@@ -286,6 +286,15 @@ preflight. Keep broadly useful transport improvements separable so they can be p
   sites; `bundle_guard.py` counts a pending release as freed (`freeing` in `_check_bundle_binding`).
   It never touches the worktree, and it and `--list-bundles` see only state files this Unix principal
   owns, so an agent never releases another agent's bundle. See README
+- The notify marker (`notify_marker.py`, `[[notify]]`) is how an agent pages its person in a
+  mentions-only room. The coupled pieces: `on_text` in `process_message_async` (shared by the Claude
+  and Codex paths) applies `apply_notify_marker` before posting, mentioning `process_user` only on a
+  work turn and only when a named approver, and stripping it on review and peer turns; the
+  `_notify_if_waiting` safety net at both turn-end sites (after the Codex turn, and after the Claude
+  turn's `_take_pr_wait`); and the marker line in `cargo_chief_safety._build_harness_prompt`, which
+  also feeds the Codex prompt. `turn_reporter.mentions_someone` counts the marker as a mention, so
+  marked narration is posted at the next tool call like any mention, never folded into the status
+  line. Context notices never carry it
 - `validate_codex_runtime(protected=...)` is the Codex fallback's sandbox gate: the work-turn call
   passes `_codex_protected()`, the review call `()` (reviews run under `cc_review`), and
   `test_bot_structure` requires the keyword at every call. `CODEX_PROTECTED_HOME_PATHS` copies the
