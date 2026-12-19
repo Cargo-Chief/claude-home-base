@@ -685,12 +685,52 @@ def ticket_keys(text: str) -> frozenset[str]:
     return frozenset(TICKET_KEY.findall(text or ""))
 
 
+STATE_MAX_BYTES = 1024 * 1024
+
+
+def _read_state_file(path: Path) -> tuple[dict, os.stat_result] | None:
+    """A thread state and the fstat it was read under; None for a symlink, non-file, oversize, unreadable or non-dict."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return None
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_size > STATE_MAX_BYTES:
+            return None
+        chunks, total = [], 0
+        while total <= STATE_MAX_BYTES:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        if total > STATE_MAX_BYTES:
+            return None
+        state = json.loads(b"".join(chunks).decode("utf-8"))
+    except (OSError, ValueError):
+        return None
+    finally:
+        os.close(fd)
+    return (state, info) if isinstance(state, dict) else None
+
+
+def _read_state_json(path: Path) -> dict | None:
+    """A thread state read without following a symlink or blocking on a FIFO; None when unsafe or invalid."""
+    read = _read_state_file(path)
+    return None if read is None else read[0]
+
+
 def _bound_states(root: Path) -> dict[str, dict]:
     """Every thread workspace key with a valid bound bundle, mapped to that thread's state."""
     bound: dict[str, dict] = {}
     for state_file in _thread_work_root(root).glob("*/state.json"):
         try:
-            state = json.loads(state_file.read_text(encoding="utf-8"))
+            if state_file.parent.is_symlink():
+                continue
+            state = _read_state_json(state_file)
+            if state is None:
+                continue
             _validated_bundle_path(root, state.get("bundle"))
         except (OSError, ValueError, AttributeError, SafetyError):
             continue
@@ -800,10 +840,10 @@ def _owned_thread_state(path: Path) -> dict | None:
         if (path.is_symlink() or not path.is_dir() or state_file.is_symlink() or not state_file.is_file()
                 or not _owned_by_this_agent(state_file)):
             return None
-        state = json.loads(state_file.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+    except OSError:
         return None
-    if not isinstance(state, dict):
+    state = _read_state_json(state_file)
+    if state is None:
         return None
     channel, thread = state.get("channel"), state.get("thread")
     if not isinstance(channel, str) or not isinstance(thread, str) or not channel or not thread:
@@ -1038,13 +1078,41 @@ def _update_state(state_file: Path, change: Callable[[dict], bool]) -> dict:
     """
     if not _BUNDLE_LOCK.locked():
         raise RuntimeError("thread state updates must hold _BUNDLE_LOCK")
-    raw = state_file.read_text(encoding="utf-8")
-    state, prior = json.loads(raw), json.loads(raw)
-    if not isinstance(state, dict):
+    if state_file.parent.is_symlink():
+        raise SafetyError("thread workspace is a symlink")
+    read = _read_state_file(state_file)
+    if read is None:
         raise SafetyError("thread workspace metadata is invalid")
+    state, before = read
+    prior = json.loads(json.dumps(state))
     if change(state):
-        write_private_json(state_file, state)
+        _replace_state(state_file, state, before)
     return prior
+
+
+def _replace_state(state_file: Path, state: dict, before: os.stat_result) -> None:
+    """Atomically replace a state file with a private copy; refuses when it is no longer the file read as ``before``."""
+    data = json.dumps(state).encode("utf-8")
+    fd, temp = tempfile.mkstemp(dir=state_file.parent, prefix=".state.json.")
+    try:
+        try:
+            view = memoryview(data)
+            while view:
+                view = view[os.write(fd, view):]
+            os.fchmod(fd, 0o600)
+        finally:
+            os.close(fd)
+        now = os.lstat(state_file)
+        if not stat.S_ISREG(now.st_mode) or now.st_ino != before.st_ino or now.st_dev != before.st_dev:
+            raise SafetyError("thread workspace metadata changed while it was being updated")
+        os.replace(temp, state_file)
+        temp = None
+    finally:
+        if temp is not None:
+            try:
+                os.unlink(temp)
+            except FileNotFoundError:
+                pass
 
 
 def _restore_keys(state_file: Path, prior: dict, keys: Iterable[str]) -> None:
@@ -1091,11 +1159,13 @@ def _drop_from_other_histories(workspace: ThreadWorkspace, bundle: str) -> None:
             continue
 
 
-def _write_bundle(workspace: ThreadWorkspace, bundle: str | None, *, parked_plan: str | None = None) -> None:
+def _write_bundle(
+    workspace: ThreadWorkspace, bundle: str | None, *, parked_plan: str | None = None, drop_others: bool = True,
+) -> None:
     """Bind or unbind a thread's bundle under _BUNDLE_LOCK.
 
-    Binding appends it to this thread's history, drops it from other threads' histories and, when
-    given, sets ``parked_plan`` in the same write.
+    Binding appends it to this thread's history, drops it from other threads' histories unless
+    ``drop_others`` is False and, when given, sets ``parked_plan`` in the same write.
     """
 
     def change(state: dict) -> bool:
@@ -1111,7 +1181,7 @@ def _write_bundle(workspace: ThreadWorkspace, bundle: str | None, *, parked_plan
         return True
 
     _update_state(workspace.state_file, change)
-    if bundle is not None:
+    if bundle is not None and drop_others:
         _drop_from_other_histories(workspace, bundle)
 
 
@@ -1372,10 +1442,12 @@ def transfer_bundle(
 
         prior = _update_state(source.state_file, unbind)
         try:
-            _write_bundle(target, bundle, parked_plan=carried[0] if carried else None)
+            _write_bundle(target, bundle, parked_plan=carried[0] if carried else None, drop_others=False)
         except BaseException:
             _restore_keys(source.state_file, prior, ("bundle", "bundles", "parked_plan", "updated_at"))
             raise
+        # Outside the rollback: the target is bound, so restoring the source now would bind both.
+        _drop_from_other_histories(target, bundle)
     return candidate
 
 

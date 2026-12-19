@@ -669,6 +669,43 @@ class ParkedThreadCoverageTest(_RunDirCase):
                 self.assertFalse(plan_paused(self.root, relative))
         self.assertTrue(plan_paused(self.root, "worktrees/CN-2-docs/docs/plans/paused.md"))
 
+    def _index_in_thread(self, fifo=None):
+        result = []
+        worker = threading.Thread(target=lambda: result.append(self._index()), daemon=True)
+        worker.start()
+        worker.join(10)
+        hung = worker.is_alive()
+        if hung and fifo is not None:
+            os.close(os.open(fifo, os.O_WRONLY | os.O_NONBLOCK))  # release the blocked reader
+            worker.join(5)
+        return hung, result
+
+    def test_a_fifo_state_under_a_root_does_not_hang_the_index(self):
+        self._bundle("CN-1-mine")
+        _thread(self.root, "C0BTN8L6G7P", self.TS, bundle="CN-1-mine")
+        fifo = self.root / "work" / "home-base" / "fifo" / "state.json"
+        fifo.parent.mkdir()
+        os.mkfifo(fifo)
+        hung, result = self._index_in_thread(fifo)
+        self.assertFalse(hung, "the index hung on a FIFO state.json")
+        self.assertEqual(["CN-1-mine"], [entry["bundle"] for entry in result[0]])
+
+    def test_a_state_symlinked_outside_the_root_is_not_read(self):
+        self._bundle("CN-1-shared")
+        _thread(self.root, "C0BTN8L6G7P", self.TS, bundles=["CN-1-shared"])
+        outside_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(outside_dir.cleanup)
+        outside = Path(outside_dir.name) / "state.json"
+        outside.write_text(json.dumps({"channel": "C9", "thread": "1.2", "bundle": "CN-1-shared"}))
+        link = self.root / "work" / "home-base" / "link" / "state.json"
+        link.parent.mkdir()
+        link.symlink_to(outside)
+        hung, result = self._index_in_thread()
+        self.assertFalse(hung)
+        [entry] = result[0]
+        # Read through the link, the outside state would claim the bundle and drop it from this thread.
+        self.assertIn(daily_status._transcript_dir(self.root / "worktrees" / "CN-1-shared"), entry["transcript_dirs"])
+
     def test_second_configured_root_threads_are_listed(self):
         other = self.root / "other-root"
         _thread(self.root, "C0BTN8L6G7P", self.TS, updated_at=1)

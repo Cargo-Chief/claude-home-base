@@ -909,6 +909,61 @@ class RuntimePolicyTest(unittest.TestCase):
             with self.assertRaisesRegex(SafetyError, "title must name CN-2"):
                 transfer_bundle(source, target, "CN-2-mine", title=title, max_live_bundles=3)
 
+    def test_a_failed_drop_after_the_target_bind_leaves_only_the_target_bound(self):
+        source = prepare_thread_workspace(self.workspace, channel="C1", thread="source")
+        target = prepare_thread_workspace(self.workspace, channel="C1", thread="target")
+        self._make_bundle("CN-9-moved")
+        source.bundle_claim_file.write_text("CN-9-moved")
+        consume_bundle_claim(source, max_live_bundles=3)
+
+        class Interrupted(BaseException):
+            pass
+
+        with mock.patch.object(cargo_chief_safety, "_drop_from_other_histories", side_effect=Interrupted()):
+            with self.assertRaises(Interrupted):
+                transfer_bundle(source, target, "CN-9-moved", title="CN-9 moved", max_live_bundles=3)
+        self.assertEqual({target.key: "CN-9-moved"}, cargo_chief_safety._bound_bundles(self.workspace))
+
+    def test_update_state_refuses_a_state_file_swapped_for_a_symlink(self):
+        workspace = prepare_thread_workspace(self.workspace, channel="C1", thread="swap")
+        outside = self.base / "outside.json"
+        outside.write_text('{"keep": true}')
+
+        def swap(state):
+            workspace.state_file.unlink()
+            workspace.state_file.symlink_to(outside)
+            state["changed"] = True
+            return True
+
+        with cargo_chief_safety._BUNDLE_LOCK:
+            with self.assertRaises(SafetyError):
+                cargo_chief_safety._update_state(workspace.state_file, swap)
+            # A state file that is already a symlink is refused at the read.
+            with self.assertRaises(SafetyError):
+                cargo_chief_safety._update_state(workspace.state_file, lambda state: True)
+        self.assertEqual('{"keep": true}', outside.read_text())
+        self.assertTrue(workspace.state_file.is_symlink())
+        self.assertEqual([], list(workspace.path.glob(".state.json.*")))
+
+    def test_a_state_write_is_atomic_private_and_leaves_no_temp_files(self):
+        workspace = prepare_thread_workspace(self.workspace, channel="C1", thread="atomic")
+        workspace.state_file.chmod(0o644)
+        inode = workspace.state_file.stat().st_ino
+        with cargo_chief_safety._BUNDLE_LOCK:
+            cargo_chief_safety._update_state(workspace.state_file, lambda state: state.update(x=1) or True)
+        info = workspace.state_file.stat()
+        self.assertEqual(0o600, info.st_mode & 0o777)
+        self.assertNotEqual(inode, info.st_ino, "the state file is replaced, not rewritten in place")
+        self.assertEqual(1, json.loads(workspace.state_file.read_text())["x"])
+        self.assertEqual([], list(workspace.path.glob(".state.json.*")))
+
+        before = workspace.state_file.read_text()
+        with mock.patch("os.replace", side_effect=OSError("disk full")), cargo_chief_safety._BUNDLE_LOCK:
+            with self.assertRaises(OSError):
+                cargo_chief_safety._update_state(workspace.state_file, lambda state: state.update(x=2) or True)
+        self.assertEqual(before, workspace.state_file.read_text())
+        self.assertEqual([], list(workspace.path.glob(".state.json.*")))
+
     def test_a_failed_target_write_restores_the_source_binding(self):
         source = prepare_thread_workspace(self.workspace, channel="C1", thread="source")
         target = prepare_thread_workspace(self.workspace, channel="C1", thread="target")
@@ -1153,7 +1208,7 @@ class RuntimePolicyTest(unittest.TestCase):
         workspace = prepare_thread_workspace(self.workspace, channel="C1", thread="unsaved")
         plan = self._docs_plan("save-plan")
         workspace.parking_claim_file.write_text(str(plan))
-        with mock.patch("cargo_chief_safety.write_private_json", side_effect=OSError("disk full")):
+        with mock.patch("cargo_chief_safety._replace_state", side_effect=OSError("disk full")):
             with self.assertRaisesRegex(SafetyError, "^parking record could not be saved$"):
                 consume_parking_claim(workspace)
         self.assertFalse(workspace.parking_claim_file.exists())
@@ -1172,24 +1227,24 @@ class RuntimePolicyTest(unittest.TestCase):
         source.state_file.write_text(json.dumps(state))
         before = source.state_file.read_text()
 
-        real = cargo_chief_safety.write_private_json
+        real = cargo_chief_safety._replace_state
         writes = []
 
-        def counting(path, value, **kwargs):
+        def counting(path, value, before):
             writes.append(Path(path))
             if Path(path) == target.state_file:
                 raise OSError("disk full")
-            real(path, value, **kwargs)
+            real(path, value, before)
 
-        with mock.patch("cargo_chief_safety.write_private_json", side_effect=counting):
+        with mock.patch("cargo_chief_safety._replace_state", side_effect=counting):
             with self.assertRaises(OSError):
                 transfer_bundle(source, target, "CN-7-moved", title="CN-7 moved", max_live_bundles=3)
         self.assertEqual(json.loads(before), json.loads(source.state_file.read_text()))
         self.assertNotIn("bundle", json.loads(target.state_file.read_text()))
 
         writes.clear()
-        with mock.patch("cargo_chief_safety.write_private_json", side_effect=lambda *a, **k: (
-                writes.append(Path(a[0])), real(*a, **k))):
+        with mock.patch("cargo_chief_safety._replace_state", side_effect=lambda *a: (
+                writes.append(Path(a[0])), real(*a))):
             transfer_bundle(source, target, "CN-7-moved", title="CN-7 moved", max_live_bundles=3)
         self.assertEqual(1, writes.count(source.state_file), "one read-modify-write of the source")
         moved = json.loads(source.state_file.read_text())
@@ -1221,16 +1276,14 @@ class RuntimePolicyTest(unittest.TestCase):
         self._make_bundle("CN-7-moved")
         source.bundle_claim_file.write_text("CN-7-moved")
         consume_bundle_claim(source, max_live_bundles=3)
-        real = Path.read_text
+        real = cargo_chief_safety._read_state_file
 
-        def failing(path, *args, **kwargs):
-            if path == source.state_file:
-                raise PermissionError("denied")
-            return real(path, *args, **kwargs)
+        def failing(path):
+            return None if path == source.state_file else real(path)
 
         with mock.patch.object(cargo_chief_safety, "resolve_thread_bundle", return_value=None), \
-                mock.patch.object(Path, "read_text", failing):
-            with self.assertRaises(PermissionError):
+                mock.patch.object(cargo_chief_safety, "_read_state_file", failing):
+            with self.assertRaisesRegex(SafetyError, "metadata is invalid"):
                 transfer_bundle(source, target, "CN-7-moved", title="CN-7 moved", max_live_bundles=3)
         self.assertNotIn("bundle", json.loads(target.state_file.read_text()))
 
@@ -1300,10 +1353,22 @@ class RuntimePolicyTest(unittest.TestCase):
         self.assertEqual([first, second], roots)
         with mock.patch.object(cargo_chief_safety, "configured_roots", return_value=[]):
             self.assertEqual([first], cargo_chief_safety.agent_thread_roots({}, [first]))
-        bot = (Path(__file__).resolve().parents[1] / "bot.py").read_text(encoding="utf-8")
-        self.assertIn("return agent_thread_roots(_load_model_config(), ", bot)
-        daily = (Path(__file__).resolve().parents[1] / "daily_status.py").read_text(encoding="utf-8")
-        self.assertIn("cargo_chief_safety.agent_thread_roots(config, [Path(workspace_root)])", daily)
+
+        import daily_status
+
+        def room(root):
+            return {
+                "root": str(root), "permission_mode": "auto", "autonomous_overlay": "agent-kit/modes/autonomous.md",
+                "private_escalation_channel": "D1", "backend": "claude", "model": "claude-opus-5-5",
+                "effort": "high", "fallback": {"backend": "codex", "model": "gpt-6-sol", "effort": "high"},
+            }
+
+        config = self.workspace / "model-config.json"
+        config.write_text(json.dumps({
+            "models": ["claude-opus-5-5"],
+            "channels": {"C1": room(second), "C2": room(self.workspace), "C3": room(second)},
+        }))
+        self.assertEqual([self.workspace, second], daily_status.thread_roots(self.workspace, config_file=config))
 
     def test_resume_reads_the_bundle_history_once(self):
         workspace = prepare_thread_workspace(self.workspace, channel="C1", thread="once")

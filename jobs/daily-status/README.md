@@ -33,11 +33,15 @@ Each weekday at 6:00 AM local time, this job posts the agent's status to a team 
    found under several roots is listed once: the newest state's fields, `blocked` if any copy is,
    and every copy's transcript directories, the newest's first. Each thread's `state.json` keeps
    `bundles`, the last 10 bundles it was bound to: a release keeps them, binding a bundle drops it
-   from every other thread's list, and a handoff moves it off the source's. So a thread whose
-   bundle was released, torn down or rebound mid-session still lists that bundle's transcript
-   directory, and still has the bundle's `TASK.md` read while it exists. A bundle any thread under
-   that root now holds, another agent's included, is left to that thread. Transcripts of Codex
-   fallback turns live under Codex's own home and are not listed.
+   from this agent's own other threads' lists (not another agent's), and a handoff moves it off the
+   source's. So a thread whose bundle was released, torn down or rebound mid-session still lists
+   that bundle's transcript directory, and still has the bundle's `TASK.md` read while it exists. A
+   bundle any thread under that root now holds, another agent's included, is left to that thread.
+   Known limit: a bundle another agent later binds, parks and releases stays in this agent's old
+   thread's list, so its `TASK.md` can still mark that thread blocked; agents normally run on
+   separate roots. State files are read with no-follow, non-blocking opens (a symlink or FIFO is
+   skipped) and rewritten atomically through a temporary file. Transcripts of Codex fallback turns
+   live under Codex's own home and are not listed.
 2. **Author pass.** `claude -p` gathers facts from records:
    - GitHub, through the App wrapper;
    - Jira, through `jira_service.py`, including the parent epic of each ticket and all of that
@@ -77,7 +81,8 @@ Each weekday at 6:00 AM local time, this job posts the agent's status to a team 
    and the same frontmatter check (`plan_frontmatter_paused`). The plan is read from its docs
    worktree, or from the same path in the shared `docs` clone once that worktree is gone. Every read opens without following a symlink below the
    root's `worktrees` or `docs`, refuses anything but a regular file (a FIFO never hangs the job),
-   and stops at 1 MiB. It adds at most 10, then one line counting the rest. A DM thread is listed
+   and stops at 1 MiB: `TASK.md` is read up to 1 MiB, and a plan over 1 MiB is not read at all, so
+   it counts as not paused (the parking check refuses such a plan too). It adds at most 10, then one line counting the rest. A DM thread is listed
    without a link. Only this agent's own threads are scanned, under the roots above. Nothing from
    `TASK.md` or the plan itself reaches the post.
 

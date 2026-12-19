@@ -290,7 +290,8 @@ preflight. Keep broadly useful transport improvements separable so they can be p
   `prepare_thread_workspace` preserves: `bundles` (appended on bind by `_write_bundle`, dropped from
   this agent's other threads on bind and from the source on handoff, kept on release) and
   `parked_plan` (set by a docs-plan parking in `_write_parked_plan`, cleared by a task parking, moved
-  on handoff by `transfer_bundle`). Their writes go through `_update_state` under `_BUNDLE_LOCK`.
+  on handoff by `transfer_bundle`). Their writes go through `_update_state` under `_BUNDLE_LOCK`,
+  which reads with `_read_state_file` (no-follow, non-blocking) and replaces the file atomically.
   `plan_paused` and `validate_parking_claim` share `plan_frontmatter_paused` and `docs_plan_parts_ok`;
   change them together. See jobs/daily-status/README.md
 - `validate_codex_runtime(protected=...)` is the Codex fallback's sandbox gate: the work-turn call
