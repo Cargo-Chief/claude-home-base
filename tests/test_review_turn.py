@@ -36,6 +36,7 @@ from cargo_chief_safety import (
     prepare_thread_workspace,
     review_turn_env,
 )
+from notify_marker import apply_notify_marker
 from review_requests import (
     BUSY_REPLY,
     CAP_REPLY,
@@ -124,6 +125,7 @@ def load(**overrides):
         "_thread_turn_running": lambda thread: False,
         "_thread_uses_openai": lambda thread: False,
         "_openai_turn_lock": lambda thread: threading.Lock(),
+        "apply_notify_marker": apply_notify_marker,
     })
     namespace.update(overrides)
     exec(compile(ast.Module(body=wanted, type_ignores=[]), str(BOT), "exec"), namespace)

@@ -349,6 +349,52 @@ class BotTurnStructureTest(unittest.TestCase):
         self.assertIn("session is not None and text_block in session.limit_notices", process)
         self.assertNotIn("is_claude_limit_notice(text_block)", process)
 
+    def test_notify_marker_is_applied_before_posting_and_checked_at_both_turn_ends(self):
+        process = ast.unparse(self._function("process_message_async"))
+        # Review, peer and forwarded turns strip the marker; the turn's own authority policy decides.
+        self.assertIn("notify_target = process_user if not (review or peer_turn or forward) and "
+                      "authority.can_approve(process_user) else None", process)
+        self.assertNotIn("AuthorityPolicy.from_env().can_approve(process_user)", process)
+        marker = process.index("apply_notify_marker(text_block, notify_target)")
+        self.assertLess(process.index("text_block.strip() == 'SKIP'"), marker)
+        self.assertLess(marker, process.index("all_texts.append(text_block)"))
+        self.assertLess(marker, process.index("_auto_upload_files(text_block"))
+        self.assertLess(marker, process.index("post_response(channel, text_block"))
+        # One check after the Codex turn and one after the Claude turn.
+        self.assertEqual(2, process.count("_notify_if_waiting("))
+        self.assertLess(process.index("_run_openai_fallback("), process.index("_notify_if_waiting("))
+        self.assertLess(process.rindex("_take_pr_wait("), process.rindex("_notify_if_waiting("))
+        waiting = ast.unparse(self._function("_notify_if_waiting"))
+        self.assertIn("ends_with_open_question(last_text)", waiting)
+        self.assertIn("last_marked", waiting)
+        # The last block is recorded only once its post went through.
+        posted = process.index("post_response(channel, text_block")
+        self.assertLess(posted, process.index("last_text_posted = text_block"))
+        self.assertLess(process.index("_note_answered(channel, thread_ts)", posted), process.index("last_text_marked = marked"))
+        self.assertNotIn("notify_marker_seen", process)
+
+    def test_the_safety_net_and_hard_limit_mention_run_only_on_a_persons_turn(self):
+        process = ast.unparse(self._function("process_message_async"))
+        self.assertIn("person_turn = not (review or peer_turn or review_notice or thread_message or handoff_from "
+                      "or forward)", process)
+        for call in re.finditer(r"_notify_if_waiting\(", process):
+            guard = process.rindex("if person_turn:", 0, call.start())
+            self.assertEqual("", process[guard + len("if person_turn:"):call.start()].strip(),
+                             "the call sits directly under the guard")
+        self.assertIn("if limit_outcome in ('no_progress', 'exhausted') and notify_target and person_turn else ''", process)
+
+    def test_the_quick_lane_strips_a_leading_marker_before_posting(self):
+        quick = ast.unparse(self._function("_run_quick_turn"))
+        stripped = quick.index("apply_notify_marker(answer, None)")
+        self.assertLess(stripped, quick.index("chunk_message(answer)"))
+
+    def test_harness_prompt_names_the_notify_marker(self):
+        from cargo_chief_safety import _build_harness_prompt
+        from notify_marker import NOTIFY_MARKER
+        source = inspect.getsource(_build_harness_prompt)
+        self.assertIn("{NOTIFY_MARKER}", source)
+        self.assertEqual("[[notify]]", NOTIFY_MARKER)
+
     def test_heartbeat_uses_the_guarded_pass(self):
         heartbeat = ast.unparse(self._function("_reporter_heartbeat"))
         self.assertIn("tick_all(", heartbeat)
