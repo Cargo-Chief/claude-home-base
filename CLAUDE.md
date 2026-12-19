@@ -294,10 +294,12 @@ preflight. Keep broadly useful transport improvements separable so they can be p
     `apply_notify_marker` before posting. `notify_target` is `process_user` when the turn's `authority`
     names them an approver, and `None` (marker stripped, no mention) on review, peer and forwarded
     turns; harness turns run for the thread's person (`review_notice`, `thread_message` and so
-    `pr_wake`, `handoff_from`, `restart_resume`) still convert it. A marker-only block is not posted;
+    `pr_wake`, `handoff_from`, `restart_resume`) still convert it. A marker-only block (repeats and ❓/💬
+    included) is dropped, never posted as a bare mention;
   - the `_notify_if_waiting` safety net at both turn-end sites (after the Codex turn, and after the
-    Claude turn's `_take_pr_wait`), only under `person_turn` (none of the turn kinds above, nor
-    `forward`). It reads `last_text_posted` and `last_text_marked`, set after `post_response` and
+    Claude turn's `_take_pr_wait`), only under `person_turn`: not review, peer, `review_notice`,
+    `thread_message`, `handoff_from` or `forward`, while `restart_resume` (a restart or hard-limit
+    continuation of the person's own work) counts. It reads `last_text_posted` and `last_text_marked`, set after `post_response` and
     `_note_answered`, and fires only when that last block is an unmarked open question
     (`ends_with_open_question`: code fences are never a question);
   - the hard-limit `no_progress` and `exhausted` stops, prefixed with the mention under the same `person_turn` rule;
@@ -309,7 +311,8 @@ preflight. Keep broadly useful transport improvements separable so they can be p
   - the marker line in `cargo_chief_safety._build_harness_prompt`, which also feeds the Codex prompt.
 
   Context notes never carry it; they post once per thread per 100k step through `_ctx_posted_level`
-  (high-water per thread, reset below half by a compaction, capped at `MAX_SESSIONS`). See README
+  (high-water per thread, reset below half by a compaction, capped at `MAX_SESSIONS`), and the 80%
+  warning once per thread through `_ctx_warned_threads` (re-armed below 70%). See README
 - `validate_codex_runtime(protected=...)` is the Codex fallback's sandbox gate: the work-turn call
   passes `_codex_protected()`, the review call `()` (reviews run under `cc_review`), and
   `test_bot_structure` requires the keyword at every call. `CODEX_PROTECTED_HOME_PATHS` copies the

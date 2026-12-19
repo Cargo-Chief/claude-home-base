@@ -96,6 +96,7 @@ def load_functions(**overrides):
         "_live_sessions_lock": threading.Lock(),
         "_live_sessions": {},
         "_ctx_posted_level": {},
+        "_ctx_warned_threads": set(),
         "_ctx_posted_lock": threading.Lock(),
         "MAX_SESSIONS": 200,
         "slack_client": None,
@@ -590,6 +591,14 @@ class ContextNoticeTest(unittest.TestCase):
                           "context window: ~250k of 1000k tokens (25%)",
                           "context window: ~310k of 1000k tokens (31%)"], slack.posts)
         self.assertEqual(["context 26%", "context 31%"], reporter.notes, "the status line still notes each step")
+
+    def test_a_resumed_session_does_not_repeat_the_warning(self):
+        slack = FakeSlack()
+        track = load_functions(slack_client=slack)["_track_context"]
+        track_all(slack, FakeSession([]), (810_000,), track)
+        track_all(slack, FakeSession([]), (820_000,), track)
+        self.assertEqual(1, len(slack.posts))
+        self.assertIn("context window at 81%", slack.posts[0])
 
     def test_hovering_around_a_step_does_not_repost(self):
         slack = FakeSlack()

@@ -376,7 +376,7 @@ class BotTurnStructureTest(unittest.TestCase):
     def test_the_safety_net_and_hard_limit_mention_run_only_on_a_persons_turn(self):
         process = ast.unparse(self._function("process_message_async"))
         self.assertIn("person_turn = not (review or peer_turn or review_notice or thread_message or handoff_from "
-                      "or restart_resume or forward)", process)
+                      "or forward)", process)
         for call in re.finditer(r"_notify_if_waiting\(", process):
             guard = process.rindex("if person_turn:", 0, call.start())
             self.assertEqual("", process[guard + len("if person_turn:"):call.start()].strip(),

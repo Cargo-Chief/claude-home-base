@@ -1421,6 +1421,8 @@ CTX_WARN_FRACTION = 0.8
 CTX_REARM_FRACTION = 0.7
 # Highest context step announced in each thread; outlives a resumed LiveSession.
 _ctx_posted_level: dict[str, int] = {}
+# Threads that got the high-context warning, until context drops below the re-arm line.
+_ctx_warned_threads: set[str] = set()
 _ctx_posted_lock = threading.Lock()
 
 
@@ -1430,9 +1432,10 @@ def _post_context_notice(session: LiveSession, ctx: int) -> None:
         if session.reporter and session.reporter.active:
             session.reporter.set_note(f"context {ctx / CTX_WINDOW:.0%}")
         level = ctx // CTX_NOTIFY_STEP
-        warn = ctx >= CTX_WARN_FRACTION * CTX_WINDOW and not session.ctx_warned
         with _ctx_posted_lock:
             posted = _ctx_posted_level.get(session.thread_ts, 0)
+            warned = session.ctx_warned or session.thread_ts in _ctx_warned_threads
+        warn = ctx >= CTX_WARN_FRACTION * CTX_WINDOW and not warned
         if not warn and level <= posted:
             return
         if warn:
@@ -1447,10 +1450,13 @@ def _post_context_notice(session: LiveSession, ctx: int) -> None:
         if warn:
             session.ctx_warned = True
         with _ctx_posted_lock:
+            if warn:
+                _ctx_warned_threads.add(session.thread_ts)
             _ctx_posted_level[session.thread_ts] = max(level, _ctx_posted_level.get(session.thread_ts, 0))
             if len(_ctx_posted_level) > MAX_SESSIONS:
                 for key in sorted(_ctx_posted_level.keys())[:-MAX_SESSIONS]:
                     del _ctx_posted_level[key]
+                    _ctx_warned_threads.discard(key)
     except Exception as e:
         logger.warning(f"Failed to post context notice: {e}")
 
@@ -1607,6 +1613,8 @@ def _track_context(session: LiveSession, data: dict) -> None:
         session.ctx_notified_level = level
     if ctx < CTX_REARM_FRACTION * CTX_WINDOW:
         session.ctx_warned = False
+        with _ctx_posted_lock:
+            _ctx_warned_threads.discard(session.thread_ts)
 
 
 def _deliver_text(session: LiveSession, text: str) -> None:
@@ -3943,7 +3951,12 @@ def _run_quick_turn(*, lane, channel: str, thread_ts: str, user_id: str, room_po
             outcome = "leaked"
             return "handoff"
         # The quick lane never mentions anyone; a raw leading marker is dropped, not posted.
-        answer = apply_notify_marker(answer, None)[0] if answer else answer
+        if answer:
+            answer = apply_notify_marker(answer, None)[0]
+            if not answer.strip() and not posted:
+                # Only a marker: nothing to post, so the normal path answers instead.
+                outcome = "empty"
+                return "handoff"
         for chunk in chunk_message(answer) if answer else []:
             post_response(channel, ("" if posted else reply_prefix) + chunk, thread_ts=thread_ts)
             posted = True
@@ -4512,9 +4525,9 @@ def process_message_async(
     # A leading [[notify]] mentions the thread's person when a named approver; review, peer and forwarded
     # turns drop it (on a forward, process_user is the private replier, not the thread's person).
     notify_target = process_user if not (review or peer_turn or forward) and authority.can_approve(process_user) else None
-    # Only a turn a person started gets the "waiting on your answer" safety net and the hard-limit mention.
-    person_turn = not (review or peer_turn or review_notice or thread_message or handoff_from or restart_resume
-                       or forward)
+    # Only a person's own work gets the "waiting on your answer" safety net and the hard-limit mention;
+    # a restart or hard-limit continuation of it still is.
+    person_turn = not (review or peer_turn or review_notice or thread_message or handoff_from or forward)
     # The last block posted, and whether it carried a converted marker; read by the safety net.
     last_text_posted = ""
     last_text_marked = False

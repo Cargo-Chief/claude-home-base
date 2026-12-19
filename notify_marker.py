@@ -11,7 +11,9 @@ import re
 NOTIFY_MARKER = "[[notify]]"
 
 # The block's leading marker, optionally after the question or message marker.
-_LEADING = re.compile(r"\s*(?:(?:❓|💬)\s*)?" + re.escape(NOTIFY_MARKER))
+_LEADING = re.compile(r"\s*(?:(?:❓|💬)\ufe0f?\s*)?" + re.escape(NOTIFY_MARKER))
+# Further markers straight after the leading one are the same marker repeated.
+_REPEATS = re.compile(r"(?:[ \t]*" + re.escape(NOTIFY_MARKER) + r")+")
 # Trailing characters that can follow a question mark without ending the question.
 _TRAILING = " \t*_~\"'”’»"
 _QUESTION_ENDINGS = ("?", "?)", "?]")
@@ -37,6 +39,12 @@ def apply_notify_marker(text: str, mention_id: str | None) -> tuple[str, bool]:
         return text, False
     start, end = span
     before, after = text[:start], text[end:]
+    repeats = _REPEATS.match(after)
+    if repeats:
+        after = after[repeats.end():]
+    if not (before + after).strip(" \t\n❓💬\ufe0f"):
+        # A block that is only the marker carries nothing to read; it is dropped, never a bare ping.
+        return "", True
     if not mention_id:
         return before + after.lstrip(" \t"), True
     mention = f"<@{mention_id}>"

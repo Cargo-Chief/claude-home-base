@@ -18,7 +18,7 @@ class ApplyNotifyMarkerTest(unittest.TestCase):
         text, found = apply_notify_marker("[[notify]] Done. The doc says [[notify]] pages you.", "U1")
         self.assertTrue(found)
         self.assertEqual("<@U1> Done. The doc says [[notify]] pages you.", text)
-        self.assertEqual(("<@U1> [[notify]] hi", True), apply_notify_marker("[[notify]][[notify]] hi", "U1"))
+        self.assertEqual(("<@U1> hi `[[notify]]`", True), apply_notify_marker("[[notify]] hi `[[notify]]`", "U1"))
 
     def test_a_marker_mid_text_is_quoted_content_and_untouched(self):
         for text in ("Done. [[notify]] Ready", "Summary\n[[notify]] next line",
@@ -57,6 +57,24 @@ class ApplyNotifyMarkerTest(unittest.TestCase):
         text, found = apply_notify_marker(" [[notify]] ", None)
         self.assertTrue(found)
         self.assertEqual("", text.strip())
+
+
+class MarkerEdgeCaseTest(unittest.TestCase):
+    def test_a_marker_only_block_is_dropped_even_with_a_target(self):
+        self.assertEqual(("", True), apply_notify_marker("[[notify]]", "U1"))
+        self.assertEqual(("", True), apply_notify_marker("  ❓ [[notify]] \n", "U1"))
+
+    def test_repeated_leading_markers_leave_no_raw_marker(self):
+        self.assertEqual(("<@U1> Done.", True), apply_notify_marker("[[notify]] [[notify]] Done.", "U1"))
+        self.assertEqual(("Done.", True), apply_notify_marker("[[notify]][[notify]] Done.", None))
+
+    def test_a_marker_after_an_emoji_with_a_variation_selector_counts(self):
+        self.assertEqual(("❓\ufe0f <@U1> Merge now?", True),
+                         apply_notify_marker("❓\ufe0f [[notify]] Merge now?", "U1"))
+
+    def test_a_quoted_marker_after_text_is_kept(self):
+        self.assertEqual(("<@U1> see `[[notify]]` docs", True),
+                         apply_notify_marker("[[notify]] see `[[notify]]` docs", "U1"))
 
 
 class EndsWithOpenQuestionTest(unittest.TestCase):
