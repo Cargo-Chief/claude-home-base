@@ -17,6 +17,7 @@ from session_lifecycle import BackgroundAgents, PendingTools, is_unanswered_resu
 BOT = Path(__file__).parents[1] / "bot.py"
 FUNCTIONS = (
     "_reader_loop", "_deliver_text", "_stop_unread_process", "_post_context_notice", "_track_context",
+    "_context_blocks",
     "_owner_turn_busy", "_finish_turn", "_take_review_marker", "_pause_review_turn", "_stop_review",
 )
 
@@ -94,6 +95,10 @@ def load_functions(**overrides):
         "format_delegation_audit": lambda *args, **kwargs: "",
         "_live_sessions_lock": threading.Lock(),
         "_live_sessions": {},
+        "_ctx_posted_level": {},
+        "_ctx_warned_threads": set(),
+        "_ctx_posted_lock": threading.Lock(),
+        "MAX_SESSIONS": 200,
         "slack_client": None,
         "stop_process_tree": _fake_stop_process_tree,
         "governed_delegate_active": lambda pid_file: False,
@@ -530,26 +535,34 @@ def usage_event(tokens):
     return {"type": "assistant", "message": {"usage": {"cache_read_input_tokens": tokens}, "content": []}}
 
 
-def track_all(slack, session, readings):
-    track = load_functions(slack_client=slack)["_track_context"]
+def track_all(slack, session, readings, track=None):
+    track = track or load_functions(slack_client=slack)["_track_context"]
     for tokens in readings:
         track(session, usage_event(tokens))
 
 
 class ContextNoticeTest(unittest.TestCase):
-    def test_thread_gets_one_message_at_eighty_percent_and_status_line_gets_every_step(self):
+    def test_each_step_gets_a_note_and_eighty_percent_gets_the_warning_once(self):
         slack = FakeSlack()
         reporter = FakeReporter(active=True)
         session = FakeSession([], reporter=reporter)
         track_all(slack, session, (150_000, 450_000, 750_000, 810_000, 910_000, 960_000))
-        self.assertEqual(1, len(slack.posts))
-        self.assertIn("81%", slack.posts[0])
+        self.assertEqual([
+            "context window: ~150k of 1000k tokens (15%)",
+            "context window: ~450k of 1000k tokens (45%)",
+            "context window: ~750k of 1000k tokens (75%)",
+        ], slack.posts[:3])
+        self.assertEqual(5, len(slack.posts))
+        self.assertTrue(slack.posts[3].startswith("context window at 81%;"))
+        self.assertEqual("context window: ~910k of 1000k tokens (91%)", slack.posts[4])
         self.assertEqual(["context 15%", "context 45%", "context 75%", "context 81%", "context 91%"], reporter.notes)
 
-    def test_no_message_below_the_warning_line(self):
+    def test_below_the_warning_line_each_new_step_gets_one_note(self):
         slack = FakeSlack()
-        track_all(slack, FakeSession([]), (150_000, 450_000, 790_000))
-        self.assertEqual([], slack.posts)
+        track_all(slack, FakeSession([]), (150_000, 160_000, 450_000, 790_000))
+        self.assertEqual(3, len(slack.posts))
+        self.assertFalse(any(post.startswith("context window at") for post in slack.posts))
+        self.assertFalse(any("<@" in post or "[[notify]]" in post for post in slack.posts))
 
     def test_a_failed_warning_is_retried_at_the_next_step(self):
         slack = FakeSlack(fail_first=True)
@@ -566,6 +579,43 @@ class ContextNoticeTest(unittest.TestCase):
         slack = FakeSlack()
         track_all(slack, FakeSession([]), (850_000, 120_000, 820_000))
         self.assertEqual(2, len(slack.posts))
+
+    def test_a_resumed_session_does_not_repost_steps_the_thread_already_saw(self):
+        slack = FakeSlack()
+        track = load_functions(slack_client=slack)["_track_context"]
+        track_all(slack, FakeSession([]), (150_000, 250_000), track)
+        reporter = FakeReporter(active=True)
+        resumed = FakeSession([], reporter=reporter)
+        track_all(slack, resumed, (260_000, 310_000), track)
+        self.assertEqual(["context window: ~150k of 1000k tokens (15%)",
+                          "context window: ~250k of 1000k tokens (25%)",
+                          "context window: ~310k of 1000k tokens (31%)"], slack.posts)
+        self.assertEqual(["context 26%", "context 31%"], reporter.notes, "the status line still notes each step")
+
+    def test_a_resumed_session_does_not_repeat_the_warning(self):
+        slack = FakeSlack()
+        track = load_functions(slack_client=slack)["_track_context"]
+        track_all(slack, FakeSession([]), (810_000,), track)
+        track_all(slack, FakeSession([]), (820_000,), track)
+        self.assertEqual(1, len(slack.posts))
+        self.assertIn("context window at 81%", slack.posts[0])
+
+    def test_hovering_around_a_step_does_not_repost(self):
+        slack = FakeSlack()
+        track_all(slack, FakeSession([]), (301_000, 299_000, 302_000, 298_000, 305_000))
+        self.assertEqual(["context window: ~301k of 1000k tokens (30%)"], slack.posts)
+
+    def test_dropping_below_half_the_high_water_mark_re_arms_the_steps(self):
+        slack = FakeSlack()
+        track_all(slack, FakeSession([]), (450_000, 190_000, 250_000))
+        self.assertEqual(["context window: ~450k of 1000k tokens (45%)",
+                          "context window: ~250k of 1000k tokens (25%)"], slack.posts)
+
+    def test_a_drop_above_half_keeps_the_high_water_mark(self):
+        slack = FakeSlack()
+        track_all(slack, FakeSession([]), (450_000, 250_000, 350_000, 460_000, 510_000))
+        self.assertEqual(["context window: ~450k of 1000k tokens (45%)",
+                          "context window: ~510k of 1000k tokens (51%)"], slack.posts)
 
 
 if __name__ == "__main__":

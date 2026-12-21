@@ -1562,6 +1562,7 @@ class PreflightTest(unittest.TestCase):
         self.assertNotIn("--channel D1", appended)
         self.assertIn("Delegate with the Agent tool", appended)
         self.assertIn(SLACK_REPORTING_PROMPT, appended)
+        self.assertIn("Start a message with [[notify]]", appended)
         self.assertIn("agent identity", appended)
         self.assertTrue(appended.endswith("\n\nroom prompt"))
         self.assertEqual(["--resume", "session-1"], command[-2:])
@@ -1586,6 +1587,8 @@ class PreflightTest(unittest.TestCase):
         self.assertIn("for work already asked of you", prompt)
         self.assertIn("main or master", prompt)
         self.assertIn("a hold someone placed in this thread still waits for a person", prompt)
+        self.assertIn("Start a message with [[notify]]", prompt)
+        self.assertIn("Never use it for progress updates", prompt)
 
     def test_harness_prompt_declares_the_unit_the_launcher_accepts(self):
         # The prompt tells the agent which budget_unit to write into a delegation request,

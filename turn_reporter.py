@@ -16,6 +16,8 @@ import threading
 import time
 from typing import Callable, Iterable
 
+from notify_marker import has_leading_marker, strip_leading_marker
+
 logger = logging.getLogger(__name__)
 
 # A text block starting with one of these is for a person and is always posted as a message.
@@ -36,11 +38,18 @@ Action = Callable[[], None]
 
 
 def is_for_human(text: str) -> bool:
-    return text.lstrip().startswith(HUMAN_MARKERS)
+    """Starts with ❓ or 💬, before or after a leading notify marker."""
+    return text.lstrip().startswith(HUMAN_MARKERS) or strip_leading_marker(text).lstrip().startswith(HUMAN_MARKERS)
+
+
+def is_question(text: str) -> bool:
+    """Starts with ❓, before or after a leading notify marker."""
+    return strip_leading_marker(text).lstrip().startswith(QUESTION_MARKER)
 
 
 def mentions_someone(text: str) -> bool:
-    return MENTION.search(text) is not None
+    """Narration that mentions or pages someone is posted, never folded into the status line."""
+    return MENTION.search(text) is not None or has_leading_marker(text)
 
 
 def plain(text: str) -> str:
@@ -50,8 +59,8 @@ def plain(text: str) -> str:
 
 
 def step_line(text: str) -> str:
-    """The first non-empty line of a narration block, trimmed for a status line."""
-    for line in text.splitlines():
+    """The first non-empty line of a narration block, trimmed for a status line; never the notify marker."""
+    for line in strip_leading_marker(text).splitlines():
         line = plain(line).strip()
         if line:
             return line if len(line) <= STEP_MAX_CHARS else line[: STEP_MAX_CHARS - 1] + "…"
@@ -139,7 +148,7 @@ class TurnReporter:
             if is_for_human(text):
                 actions.append(lambda: self._post(text))
                 self.last_post = now
-                self.answered = self.answered or text.lstrip().startswith(QUESTION_MARKER)
+                self.answered = self.answered or is_question(text)
             else:
                 self.tail.append(text)
                 line = step_line(text)
