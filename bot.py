@@ -121,6 +121,7 @@ from cargo_chief_safety import (
     codex_protected_paths,
     write_private_json,
     agent_thread_records,
+    agent_thread_roots,
     format_my_threads,
     own_thread_workspace,
     record_thread_facts,
@@ -688,17 +689,8 @@ def _is_own_post(message: dict) -> bool:
 
 def _agent_thread_roots() -> list[Path]:
     """Every root this agent keeps thread workspaces under: the configured rooms' roots and CARGO_CHIEF_ROOT."""
-    roots = list(configured_roots(_load_model_config()))
     env_root = os.environ.get("CARGO_CHIEF_ROOT", "")
-    if env_root:
-        roots.append(Path(env_root))
-    unique: dict[Path, Path] = {}
-    for root in roots:
-        try:
-            unique.setdefault(root.resolve(), root)
-        except OSError:
-            continue
-    return list(unique.values())
+    return agent_thread_roots(_load_model_config(), [Path(env_root)] if env_root else [])
 
 
 def _bot_posted_in_thread(channel: str, thread_ts: str) -> bool:

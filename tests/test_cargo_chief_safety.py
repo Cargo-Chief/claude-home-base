@@ -909,6 +909,67 @@ class RuntimePolicyTest(unittest.TestCase):
             with self.assertRaisesRegex(SafetyError, "title must name CN-2"):
                 transfer_bundle(source, target, "CN-2-mine", title=title, max_live_bundles=3)
 
+    def test_a_failed_drop_after_the_target_bind_leaves_only_the_target_bound(self):
+        source = prepare_thread_workspace(self.workspace, channel="C1", thread="source")
+        target = prepare_thread_workspace(self.workspace, channel="C1", thread="target")
+        self._make_bundle("CN-9-moved")
+        source.bundle_claim_file.write_text("CN-9-moved")
+        consume_bundle_claim(source, max_live_bundles=3)
+
+        class Interrupted(BaseException):
+            pass
+
+        with mock.patch.object(cargo_chief_safety, "_drop_from_other_histories", side_effect=Interrupted()):
+            with self.assertRaises(Interrupted):
+                transfer_bundle(source, target, "CN-9-moved", title="CN-9 moved", max_live_bundles=3)
+        self.assertEqual({target.key: "CN-9-moved"}, cargo_chief_safety._bound_bundles(self.workspace))
+
+    def test_update_state_refuses_a_state_file_swapped_for_a_symlink(self):
+        workspace = prepare_thread_workspace(self.workspace, channel="C1", thread="swap")
+        outside = self.base / "outside.json"
+        outside.write_text('{"keep": true}')
+
+        def swap(state):
+            workspace.state_file.unlink()
+            workspace.state_file.symlink_to(outside)
+            state["changed"] = True
+            return True
+
+        with cargo_chief_safety._BUNDLE_LOCK:
+            with self.assertRaises(SafetyError):
+                cargo_chief_safety._update_state(workspace.state_file, swap)
+            # A state file that is already a symlink is refused at the read.
+            with self.assertRaises(SafetyError):
+                cargo_chief_safety._update_state(workspace.state_file, lambda state: True)
+        self.assertEqual('{"keep": true}', outside.read_text())
+        self.assertTrue(workspace.state_file.is_symlink())
+        self.assertEqual([], list(workspace.path.glob(".state.json.*")))
+
+    def test_a_deeply_nested_state_file_reads_as_invalid(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state_file = Path(directory) / "state.json"
+            state_file.write_text("[" * 200000, encoding="utf-8")
+            self.assertIsNone(cargo_chief_safety._read_state_file(state_file))
+
+    def test_a_state_write_is_atomic_private_and_leaves_no_temp_files(self):
+        workspace = prepare_thread_workspace(self.workspace, channel="C1", thread="atomic")
+        workspace.state_file.chmod(0o644)
+        inode = workspace.state_file.stat().st_ino
+        with cargo_chief_safety._BUNDLE_LOCK:
+            cargo_chief_safety._update_state(workspace.state_file, lambda state: state.update(x=1) or True)
+        info = workspace.state_file.stat()
+        self.assertEqual(0o600, info.st_mode & 0o777)
+        self.assertNotEqual(inode, info.st_ino, "the state file is replaced, not rewritten in place")
+        self.assertEqual(1, json.loads(workspace.state_file.read_text())["x"])
+        self.assertEqual([], list(workspace.path.glob(".state.json.*")))
+
+        before = workspace.state_file.read_text()
+        with mock.patch("os.replace", side_effect=OSError("disk full")), cargo_chief_safety._BUNDLE_LOCK:
+            with self.assertRaises(OSError):
+                cargo_chief_safety._update_state(workspace.state_file, lambda state: state.update(x=2) or True)
+        self.assertEqual(before, workspace.state_file.read_text())
+        self.assertEqual([], list(workspace.path.glob(".state.json.*")))
+
     def test_a_failed_target_write_restores_the_source_binding(self):
         source = prepare_thread_workspace(self.workspace, channel="C1", thread="source")
         target = prepare_thread_workspace(self.workspace, channel="C1", thread="target")
@@ -917,16 +978,88 @@ class RuntimePolicyTest(unittest.TestCase):
         consume_bundle_claim(source, max_live_bundles=3)
         real = cargo_chief_safety._write_bundle
 
-        def failing(workspace, name):
+        def failing(workspace, name, **kwargs):
             if workspace.key == target.key:
                 raise OSError("disk full")
-            real(workspace, name)
+            real(workspace, name, **kwargs)
 
         with mock.patch("cargo_chief_safety._write_bundle", side_effect=failing):
             with self.assertRaises(OSError):
                 transfer_bundle(source, target, "CN-3-kept", title="CN-3 kept", max_live_bundles=3)
         self.assertEqual(bundle, resolve_thread_bundle(source))
         self.assertIsNone(resolve_thread_bundle(target))
+        self.assertEqual(["CN-3-kept"], json.loads(source.state_file.read_text())["bundles"])
+
+    def _history(self, workspace):
+        return json.loads(workspace.state_file.read_text()).get("bundles")
+
+    def test_bundle_history_survives_a_release_and_is_capped(self):
+        holder = prepare_thread_workspace(self.workspace, channel="C1", thread="holder")
+        for n in range(12):
+            self._make_bundle(f"CN-{n}-b")
+            holder.bundle_claim_file.write_text(f"CN-{n}-b")
+            consume_bundle_claim(holder, max_live_bundles=3)
+        self.assertEqual([f"CN-{n}-b" for n in range(2, 12)], self._history(holder))
+        holder.bundle_claim_file.write_text("CN-5-b")
+        consume_bundle_claim(holder, max_live_bundles=3)
+        self.assertEqual("CN-5-b", self._history(holder)[-1])
+        self.assertEqual(10, len(self._history(holder)))
+
+        bundle_release_file(holder.bundle_claim_file).write_text("CN-5-b")
+        consume_bundle_release(holder, busy=lambda channel, thread: False)
+        self.assertIsNone(resolve_thread_bundle(holder))
+        self.assertEqual("CN-5-b", self._history(holder)[-1])
+        [record] = cargo_chief_safety.agent_thread_records([self.workspace])
+        self.assertIsNone(record.bundle)
+        self.assertEqual("CN-5-b", record.bundles[-1])
+
+    def test_a_handoff_drops_the_bundle_from_the_source_history(self):
+        source = prepare_thread_workspace(self.workspace, channel="C1", thread="source")
+        target = prepare_thread_workspace(self.workspace, channel="C1", thread="target")
+        self._make_bundle("CN-1-earlier")
+        self._make_bundle("CN-7-moved")
+        for name in ("CN-1-earlier", "CN-7-moved"):
+            source.bundle_claim_file.write_text(name)
+            consume_bundle_claim(source, max_live_bundles=3)
+        transfer_bundle(source, target, "CN-7-moved", title="CN-7 moved", max_live_bundles=3)
+        self.assertEqual(["CN-1-earlier"], self._history(source))
+        self.assertEqual(["CN-7-moved"], self._history(target))
+
+        source.bundle_claim_file.write_text("CN-1-earlier")
+        consume_bundle_claim(source, max_live_bundles=3)
+        other = prepare_thread_workspace(self.workspace, channel="C1", thread="other")
+        real = cargo_chief_safety._write_bundle
+
+        def failing(workspace, name, **kwargs):
+            if workspace.key == other.key:
+                raise OSError("disk full")
+            real(workspace, name, **kwargs)
+
+        with mock.patch("cargo_chief_safety._write_bundle", side_effect=failing):
+            with self.assertRaises(OSError):
+                transfer_bundle(source, other, "CN-1-earlier", title="CN-1 earlier", max_live_bundles=3)
+        self.assertEqual(["CN-1-earlier"], self._history(source))
+        self.assertIsNone(self._history(other))
+
+    def test_resume_keeps_bundle_history_and_parked_plan(self):
+        workspace = prepare_thread_workspace(self.workspace, channel="C1", thread="keep")
+        state = json.loads(workspace.state_file.read_text())
+        state.update(bundles=["CN-1-a", "../escape", 7, "CN-2-b"], parked_plan="worktrees/x/docs/plans/p.md")
+        workspace.state_file.write_text(json.dumps(state))
+        prepare_thread_workspace(self.workspace, channel="C1", thread="keep", session_id="S2")
+        state = json.loads(workspace.state_file.read_text())
+        self.assertEqual(["CN-1-a", "CN-2-b"], state["bundles"])
+        self.assertEqual("worktrees/x/docs/plans/p.md", state["parked_plan"])
+        [record] = cargo_chief_safety.agent_thread_records([self.workspace])
+        self.assertEqual(("CN-1-a", "CN-2-b"), record.bundles)
+        self.assertEqual("worktrees/x/docs/plans/p.md", record.parked_plan)
+
+        state.update(bundles="CN-1-a", parked_plan=["x"])
+        workspace.state_file.write_text(json.dumps(state))
+        prepare_thread_workspace(self.workspace, channel="C1", thread="keep")
+        state = json.loads(workspace.state_file.read_text())
+        self.assertNotIn("bundles", state)
+        self.assertNotIn("parked_plan", state)
 
     def test_handoff_prompt_names_the_bundle_field_and_forbids_opening_threads_directly(self):
         prompt = handoff_prompt(Path("/w/handoff-claim.json"))
@@ -1014,11 +1147,244 @@ class RuntimePolicyTest(unittest.TestCase):
         record = consume_parking_claim(workspace)
         self.assertEqual("docs-plan", record.kind)
         self.assertEqual(plan.resolve(), record.path)
+        recorded = "worktrees/park-plan/docs/plans/parked.md"
+        self.assertEqual(recorded, json.loads(workspace.state_file.read_text())["parked_plan"])
+        self.assertEqual(recorded, cargo_chief_safety.agent_thread_records([self.workspace])[0].parked_plan)
 
         plan.write_text("---\nreadiness: in-progress\n---\n")
         workspace.parking_claim_file.write_text(str(plan))
         with self.assertRaisesRegex(SafetyError, "readiness: paused"):
             consume_parking_claim(workspace)
+        self.assertEqual(recorded, json.loads(workspace.state_file.read_text())["parked_plan"])
+
+        task = workspace.path / "TASK.md"
+        task.write_text("Status: blocked\nDisposition: parked\n")
+        workspace.parking_claim_file.write_text(str(task))
+        self.assertEqual("task", consume_parking_claim(workspace).kind)
+        self.assertNotIn("parked_plan", json.loads(workspace.state_file.read_text()))
+
+    def _docs_plan(self, slug, text="---\nreadiness: paused\n---\nParked.\n", name="parked.md"):
+        """A plan in a real git worktree of the workspace docs repo at worktrees/<slug>/docs."""
+        docs = self.workspace / "docs"
+        if not (docs / ".git").exists():
+            subprocess.run(["git", "init", "-b", "master", str(docs)], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(docs), "config", "user.email", "test@example.com"], check=True)
+            subprocess.run(["git", "-C", str(docs), "config", "user.name", "Test"], check=True)
+            (docs / "README.md").write_text("docs\n")
+            subprocess.run(["git", "-C", str(docs), "add", "README.md"], check=True)
+            subprocess.run(["git", "-C", str(docs), "commit", "-m", "fixture"], check=True, capture_output=True)
+        docs_worktree = self.workspace / "worktrees" / slug / "docs"
+        docs_worktree.parent.mkdir(parents=True, exist_ok=True)
+        subprocess.run(
+            ["git", "-C", str(docs), "worktree", "add", "-b", slug, str(docs_worktree)],
+            check=True, capture_output=True,
+        )
+        plan = docs_worktree / "plans" / name
+        plan.parent.mkdir(parents=True, exist_ok=True)
+        plan.write_bytes(text.encode("utf-8"))
+        return plan
+
+    def test_parking_validator_reads_frontmatter_by_whole_lines(self):
+        workspace = prepare_thread_workspace(self.workspace, channel="C1", thread="crlf")
+        for slug, text in (
+            ("crlf-plan", "---\r\nreadiness: paused\r\n---\r\nParked.\r\n"),
+            ("dash-plan", "---\ntitle: a---b\nreadiness: paused\n---\nParked.\n"),
+        ):
+            with self.subTest(slug=slug):
+                plan = self._docs_plan(slug, text)
+                workspace.parking_claim_file.write_text(str(plan))
+                self.assertEqual("docs-plan", consume_parking_claim(workspace).kind)
+        plan = self._docs_plan("late-plan", "---\nreadiness: draft\n---\nreadiness: paused\n")
+        workspace.parking_claim_file.write_text(str(plan))
+        with self.assertRaisesRegex(SafetyError, "docs plan parking record must have readiness: paused"):
+            consume_parking_claim(workspace)
+
+    def test_parked_plan_is_kept_under_a_symlinked_worktrees_directory(self):
+        real = self.workspace / "real-worktrees"
+        real.mkdir()
+        (self.workspace / "worktrees").symlink_to(real)
+        plan = self._docs_plan("link-plan", name="nested/deeper.md")
+        workspace = prepare_thread_workspace(self.workspace, channel="C1", thread="linked")
+        workspace.parking_claim_file.write_text(str(plan))
+        self.assertEqual("docs-plan", consume_parking_claim(workspace).kind)
+        self.assertEqual("worktrees/link-plan/docs/plans/nested/deeper.md",
+                         json.loads(workspace.state_file.read_text())["parked_plan"])
+
+    def test_a_parking_record_that_cannot_be_saved_is_refused(self):
+        workspace = prepare_thread_workspace(self.workspace, channel="C1", thread="unsaved")
+        plan = self._docs_plan("save-plan")
+        workspace.parking_claim_file.write_text(str(plan))
+        with mock.patch("cargo_chief_safety._replace_state", side_effect=OSError("disk full")):
+            with self.assertRaisesRegex(SafetyError, "^parking record could not be saved$"):
+                consume_parking_claim(workspace)
+        self.assertFalse(workspace.parking_claim_file.exists())
+        self.assertNotIn("parked_plan", json.loads(workspace.state_file.read_text()))
+
+    def test_transfer_writes_the_source_once_and_rolls_back_exactly(self):
+        source = prepare_thread_workspace(self.workspace, channel="C1", thread="source")
+        target = prepare_thread_workspace(self.workspace, channel="C1", thread="target")
+        self._make_bundle("CN-1-earlier")
+        self._make_bundle("CN-7-moved")
+        for name in ("CN-7-moved", "CN-1-earlier", "CN-7-moved"):
+            source.bundle_claim_file.write_text(name)
+            consume_bundle_claim(source, max_live_bundles=3)
+        state = json.loads(source.state_file.read_text())
+        state["parked_plan"] = "worktrees/CN-7-moved/docs/plans/p.md"
+        source.state_file.write_text(json.dumps(state))
+        before = source.state_file.read_text()
+
+        real = cargo_chief_safety._replace_state
+        writes = []
+
+        def counting(path, value, before):
+            writes.append(Path(path))
+            if Path(path) == target.state_file:
+                raise OSError("disk full")
+            real(path, value, before)
+
+        with mock.patch("cargo_chief_safety._replace_state", side_effect=counting):
+            with self.assertRaises(OSError):
+                transfer_bundle(source, target, "CN-7-moved", title="CN-7 moved", max_live_bundles=3)
+        self.assertEqual(json.loads(before), json.loads(source.state_file.read_text()))
+        self.assertNotIn("bundle", json.loads(target.state_file.read_text()))
+
+        writes.clear()
+        with mock.patch("cargo_chief_safety._replace_state", side_effect=lambda *a: (
+                writes.append(Path(a[0])), real(*a))):
+            transfer_bundle(source, target, "CN-7-moved", title="CN-7 moved", max_live_bundles=3)
+        self.assertEqual(1, writes.count(source.state_file), "one read-modify-write of the source")
+        moved = json.loads(source.state_file.read_text())
+        self.assertNotIn("bundle", moved)
+        self.assertEqual(["CN-1-earlier"], moved["bundles"])
+        self.assertNotIn("parked_plan", moved)
+        landed = json.loads(target.state_file.read_text())
+        self.assertEqual("CN-7-moved", landed["bundle"])
+        self.assertEqual("worktrees/CN-7-moved/docs/plans/p.md", landed["parked_plan"])
+
+    def test_transfer_keeps_a_plan_parked_in_another_bundle(self):
+        source = prepare_thread_workspace(self.workspace, channel="C1", thread="source")
+        target = prepare_thread_workspace(self.workspace, channel="C1", thread="target")
+        self._make_bundle("CN-7-moved")
+        source.bundle_claim_file.write_text("CN-7-moved")
+        consume_bundle_claim(source, max_live_bundles=3)
+        for plan in ("worktrees/CN-7-moved-docs/docs/plans/p.md", "worktrees/CN-7-moved"):
+            state = json.loads(source.state_file.read_text())
+            state["parked_plan"] = plan
+            source.state_file.write_text(json.dumps(state))
+            transfer_bundle(source, target, "CN-7-moved", title="CN-7 moved", max_live_bundles=3)
+            self.assertEqual(plan, json.loads(source.state_file.read_text())["parked_plan"])
+            self.assertNotIn("parked_plan", json.loads(target.state_file.read_text()))
+            transfer_bundle(target, source, "CN-7-moved", title="CN-7 moved", max_live_bundles=3)
+
+    def test_transfer_propagates_a_source_read_error(self):
+        source = prepare_thread_workspace(self.workspace, channel="C1", thread="source")
+        target = prepare_thread_workspace(self.workspace, channel="C1", thread="target")
+        self._make_bundle("CN-7-moved")
+        source.bundle_claim_file.write_text("CN-7-moved")
+        consume_bundle_claim(source, max_live_bundles=3)
+        real = cargo_chief_safety._read_state_file
+
+        def failing(path):
+            return None if path == source.state_file else real(path)
+
+        with mock.patch.object(cargo_chief_safety, "resolve_thread_bundle", return_value=None), \
+                mock.patch.object(cargo_chief_safety, "_read_state_file", failing):
+            with self.assertRaisesRegex(SafetyError, "metadata is invalid"):
+                transfer_bundle(source, target, "CN-7-moved", title="CN-7 moved", max_live_bundles=3)
+        self.assertNotIn("bundle", json.loads(target.state_file.read_text()))
+
+    def test_binding_moves_the_bundle_out_of_other_threads_histories(self):
+        first = prepare_thread_workspace(self.workspace, channel="C1", thread="first")
+        second = prepare_thread_workspace(self.workspace, channel="C1", thread="second")
+        self._make_bundle("CN-4-shared")
+        self._make_bundle("CN-5-kept")
+        for name in ("CN-5-kept", "CN-4-shared"):
+            first.bundle_claim_file.write_text(name)
+            consume_bundle_claim(first, max_live_bundles=3)
+        bundle_release_file(first.bundle_claim_file).write_text("CN-4-shared")
+        consume_bundle_release(first, busy=lambda channel, thread: False)
+        self.assertEqual(["CN-5-kept", "CN-4-shared"], self._history(first))
+
+        # Other threads' files that must be skipped, never raised on.
+        work = first.path.parent
+        corrupt = work / thread_workspace_key("C1", "corrupt")
+        corrupt.mkdir()
+        (corrupt / "state.json").write_text("{not json")
+        elsewhere = self.workspace / "elsewhere"
+        elsewhere.mkdir()
+        (elsewhere / "state.json").write_text(json.dumps(
+            {"channel": "C1", "thread": "linked", "bundles": ["CN-4-shared"]}))
+        (work / thread_workspace_key("C1", "linked")).symlink_to(elsewhere)
+        foreign = prepare_thread_workspace(self.workspace, channel="C1", thread="foreign")
+        state = json.loads(foreign.state_file.read_text())
+        state["bundles"] = ["CN-4-shared"]
+        foreign.state_file.write_text(json.dumps(state))
+        before_foreign = foreign.state_file.read_text()
+
+        real = cargo_chief_safety._owned_by_this_agent
+        with mock.patch.object(cargo_chief_safety, "_owned_by_this_agent",
+                               side_effect=lambda path: path.parent.name != foreign.key and real(path)):
+            second.bundle_claim_file.write_text("CN-4-shared")
+            consume_bundle_claim(second, max_live_bundles=3)
+        self.assertEqual(["CN-5-kept"], self._history(first))
+        self.assertEqual(["CN-4-shared"], self._history(second))
+        self.assertEqual(before_foreign, foreign.state_file.read_text())
+        self.assertEqual(["CN-4-shared"], json.loads((elsewhere / "state.json").read_text())["bundles"])
+        self.assertEqual("{not json", (corrupt / "state.json").read_text())
+
+        third = prepare_thread_workspace(self.workspace, channel="C1", thread="third")
+        bundle_release_file(second.bundle_claim_file).write_text("CN-4-shared")
+        consume_bundle_release(second, busy=lambda channel, thread: False)
+        third.bundle_claim_file.write_text("CN-4-shared")
+        consume_bundle_claim(third, max_live_bundles=3)
+        self.assertIsNone(self._history(second), "an emptied history is removed")
+
+    def test_agent_thread_roots_adds_extras_and_dedupes(self):
+        first, second = self.workspace / "a", self.workspace / "b"
+        first.mkdir()
+        second.mkdir()
+        (self.workspace / "a-link").symlink_to(first)
+
+        real = Path.resolve
+
+        def resolve(path, strict=False):
+            if str(path) == "/unresolvable":
+                raise OSError("gone")
+            return real(path, strict)
+
+        with mock.patch.object(cargo_chief_safety, "configured_roots", return_value=[first, second]), \
+                mock.patch.object(Path, "resolve", resolve):
+            roots = cargo_chief_safety.agent_thread_roots(
+                {}, [self.workspace / "a-link", Path("/unresolvable"), second])
+        self.assertEqual([first, second], roots)
+        with mock.patch.object(cargo_chief_safety, "configured_roots", return_value=[]):
+            self.assertEqual([first], cargo_chief_safety.agent_thread_roots({}, [first]))
+
+        import daily_status
+
+        def room(root):
+            return {
+                "root": str(root), "permission_mode": "auto", "autonomous_overlay": "agent-kit/modes/autonomous.md",
+                "private_escalation_channel": "D1", "backend": "claude", "model": "claude-opus-5-5",
+                "effort": "high", "fallback": {"backend": "codex", "model": "gpt-6-sol", "effort": "high"},
+            }
+
+        config = self.workspace / "model-config.json"
+        config.write_text(json.dumps({
+            "models": ["claude-opus-5-5"],
+            "channels": {"C1": room(second), "C2": room(self.workspace), "C3": room(second)},
+        }))
+        self.assertEqual([self.workspace, second], daily_status.thread_roots(self.workspace, config_file=config))
+
+    def test_resume_reads_the_bundle_history_once(self):
+        workspace = prepare_thread_workspace(self.workspace, channel="C1", thread="once")
+        state = json.loads(workspace.state_file.read_text())
+        state["bundles"] = ["CN-1-a"]
+        workspace.state_file.write_text(json.dumps(state))
+        with mock.patch.object(cargo_chief_safety, "_bundle_history",
+                               wraps=cargo_chief_safety._bundle_history) as history:
+            prepare_thread_workspace(self.workspace, channel="C1", thread="once")
+        self.assertEqual(1, history.call_count)
 
     def test_private_escalation_status_requires_delivery_and_parking(self):
         workspace = prepare_thread_workspace(self.workspace, channel="C1", thread="status")
