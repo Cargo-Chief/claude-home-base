@@ -634,6 +634,12 @@ class MyThreadsTest(unittest.TestCase):
 		               _shutting_down=threading.Event(), OPENING_BACKFILL_INTERVAL=0,
 		               _thread_link=lambda channel, ts, fallback: self.links.append(ts) or f"https://link/{channel}/{ts}")
 		self.ns["time"] = mock.MagicMock(wraps=time, sleep=lambda seconds: self.sleeps.append(seconds))
+		self.ns["agent_thread_roots"] = self._agent_thread_roots
+
+	def _agent_thread_roots(self, config, extra_roots=()):
+		"""The real shared helper, over whatever configured_roots this test installs."""
+		with mock.patch.object(safety, "configured_roots", lambda value: self.ns["configured_roots"](value)):
+			return safety.agent_thread_roots(config, extra_roots)
 
 	def thread(self, channel, ts, now, opening=None, answered=True, root=None):
 		workspace = safety.prepare_thread_workspace(root or self.root, channel=channel, thread=ts, now=now,
