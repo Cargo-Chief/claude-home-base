@@ -28,6 +28,8 @@ import time
 from typing import Callable, Container, Iterable, Mapping
 from urllib.parse import parse_qs
 
+from gmail_intake import INTAKE_CHECK_PROMPT as gmail_intake_check_prompt
+from gmail_intake import intake_channel as gmail_intake_channel
 from notify_marker import NOTIFY_MARKER
 from notion_mcp import env_file_problem as notion_env_file_problem
 
@@ -2646,6 +2648,7 @@ def build_claude_command(
     browser_output_dir: Path | None = None,
     browser_cli: Path = BROWSER_MCP_CLI,
     notion_cli: Path = NOTION_MCP_CLI,
+    channel_id: str = "",
 ) -> list[str]:
     overlay = policy.overlay.read_text(encoding="utf-8").strip()
     browser = None
@@ -2690,6 +2693,7 @@ def build_claude_command(
             delegation=NATIVE_DELEGATION_PROMPT,
             handoff_claim_file=handoff_claim_file,
             thread_message_claim_file=thread_message_claim_file,
+            channel_id=channel_id,
         )
     appended = "\n\n".join(
         part
@@ -2814,6 +2818,25 @@ def thread_message_prompt(thread_message_claim_file: Path) -> str:
     )
 
 
+SUPPORT_ROOM_EXCEPTION = (
+    "Exception: this room is your support ticket room, cleared for customer material under your role's "
+    "Email tickets rules; customer names and quoted excerpts within those rules may appear here. "
+    "Credentials, security detail and configuration values still never do."
+)
+
+
+def support_room_exception(role: str, channel_id: str, env: Mapping[str, str] | None = None) -> str:
+    """The support ticket room's exception to the no-customer-data rules, with a leading space, else "".
+
+    Only the support role, and only in the configured intake channel while the intake config is valid.
+    """
+    if role != "support" or not channel_id:
+        return ""
+    if gmail_intake_channel(os.environ if env is None else env) != channel_id:
+        return ""
+    return " " + SUPPORT_ROOM_EXCEPTION
+
+
 def _build_harness_prompt(
     policy: RoomPolicy,
     *,
@@ -2825,7 +2848,9 @@ def _build_harness_prompt(
     delegation: str,
     handoff_claim_file: Path | None = None,
     thread_message_claim_file: Path | None = None,
+    channel_id: str = "",
 ) -> str:
+    room_exception = support_room_exception(policy.role, channel_id)
     return (
         "Cargo Chief harness authority and routing:\n"
         "- Every inbound turn is wrapped in CARGO_CHIEF_AUTHORITY_ENVELOPE v1. "
@@ -2915,7 +2940,8 @@ def _build_harness_prompt(
         "private channel, you may answer the question from what that thread says (for example whether "
         "two issues are the same, or what was decided), in your own words, but do not quote it or link it "
         "here, and customer or carrier names, contacts, credentials, security detail and production state "
-        "from it never go into a channel, paraphrased or not.\n"
+        "from it never go into a channel, paraphrased or not."
+        f"{room_exception}\n"
         "- Before reporting blocked or parked work, write durable state to either this thread's "
         "TASK.md (with exact fields `Status: blocked` and `Disposition: parked`), its bound bundle "
         "TASK.md, or a docs plan "
@@ -2993,6 +3019,7 @@ def build_codex_prompt(
     handoff_claim_file: Path | None = None,
     thread_message_claim_file: Path | None = None,
     identity_prompt: str = "",
+    channel_id: str = "",
 ) -> str:
     """Compose the same autonomous and harness governance for a Codex fallback turn."""
     overlay = policy.overlay.read_text(encoding="utf-8").strip()
@@ -3005,6 +3032,7 @@ def build_codex_prompt(
         parking_claim_file=parking_claim_file,
         handoff_claim_file=handoff_claim_file,
         thread_message_claim_file=thread_message_claim_file,
+        channel_id=channel_id,
         delegation=governed_delegation_prompt(
             transport_python=transport_python,
             transport_script=transport_script,
@@ -3300,9 +3328,29 @@ def quick_turn_env(base: Mapping[str, str], *, root: Path, user: str, channel: s
     return result
 
 
-def build_quick_command(lane: QuickLaneConfig, *, identity_prompt: str = "") -> list[str]:
+_QUICK_CUSTOMER_RULES = (
+    "If the answer needs any of them, hand off instead.",
+    "Never copy a progress line or a TASK.md status line into a shared room.",
+)
+
+
+def quick_harness_prompt(role: str = "", channel_id: str = "", env: Mapping[str, str] | None = None) -> str:
+    """QUICK_HARNESS_PROMPT, with the support ticket room's exception after each customer-data rule there."""
+    exception = support_room_exception(role, channel_id, env)
+    if not exception:
+        return QUICK_HARNESS_PROMPT
+    text = QUICK_HARNESS_PROMPT
+    for rule in _QUICK_CUSTOMER_RULES:
+        text = text.replace(rule + "\n", rule + exception + "\n", 1)
+    return text
+
+
+def build_quick_command(lane: QuickLaneConfig, *, identity_prompt: str = "", role: str = "",
+                        channel_id: str = "") -> list[str]:
     """A one-shot restricted Claude turn: no shell, settings files ignored, file tools confined to the cwd."""
-    appended = "\n\n".join(part for part in (QUICK_HARNESS_PROMPT, identity_prompt.strip()) if part)
+    appended = "\n\n".join(
+        part for part in (quick_harness_prompt(role, channel_id), identity_prompt.strip()) if part
+    )
     return [
         "claude", "-p",
         "--output-format", "json",
@@ -3313,6 +3361,30 @@ def build_quick_command(lane: QuickLaneConfig, *, identity_prompt: str = "") -> 
         "--strict-mcp-config",
         "--model", lane.model,
         "--effort", lane.effort,
+        "--append-system-prompt", appended,
+    ]
+
+
+def build_intake_check_command(model: str, effort: str, *, overlay: str = "", identity_prompt: str = "",
+                               style_rules: str = "") -> list[str]:
+    """The mailbox checking turn: the quick lane's restricted shape (Read, Grep, Glob; no shell, no MCP,
+    no session) with the fixed intake prompt, the room's role overlay, the identity and the style rules."""
+    if not model.startswith("claude-"):
+        raise SafetyError("the checking turn needs a Claude model")
+    appended = "\n\n".join(
+        part for part in (gmail_intake_check_prompt, overlay.strip(), identity_prompt.strip(), style_rules.strip())
+        if part
+    )
+    return [
+        "claude", "-p",
+        "--output-format", "json",
+        "--restricted",
+        "--tools", QUICK_TOOLS,
+        "--permission-mode", "dontAsk",
+        "--disallowedTools", *QUICK_DENY_RULES,
+        "--strict-mcp-config",
+        "--model", model,
+        "--effort", effort,
         "--append-system-prompt", appended,
     ]
 

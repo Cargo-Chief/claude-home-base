@@ -198,7 +198,7 @@ class ParseQuickResultTest(unittest.TestCase):
 				self.assertEqual("handoff", parse_quick_result(stdout)[0])
 
 
-FUNCTIONS = ("_quick_lane", "_quick_lane_for", "_run_quick_turn", "_wait_in_work_queue", "_queued_work_still_admitted",
+FUNCTIONS = ("_quick_lane", "_quick_lane_for", "_run_quick_turn", "_stop_oneshot_process", "_wait_in_work_queue", "_queued_work_still_admitted",
              "_register_quick_cancel", "_quick_part_size", "_audit_quick_turn")
 
 
