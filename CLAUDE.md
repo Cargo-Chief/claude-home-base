@@ -187,12 +187,16 @@ preflight. Keep broadly useful transport improvements separable so they can be p
     failure (`MAX_ATTEMPTS` gives up into `GAVE_UP_ALERT`); `CheckUnavailable` (systemic, `_systemic`,
     `PAUSED_ALERT`) and `_PassStop` (`limit_wait`, the hourly cap, `CAP_ALERT`) stop the pass with the
     cursor held and no attempt, except that a message-attributable kind (`_MESSAGE_ATTRIBUTABLE_RE`:
-    error result, timeout, exit) on the same message `MAX_SYSTEMIC_PER_MESSAGE` times (`note_systemic`,
+    error result, timeout, exit; or a failed `get` while `_mailbox_answers`, a `profile --json` probe through
+    `probe_service` (the bot's `_gmail_probe_service`, `PROBE_TIMEOUT`) run at most once a pass, marks it
+    `attributable`) on the same message `MAX_SYSTEMIC_PER_MESSAGE` times (`note_systemic`,
     cleared when `_attempt` finishes) counts as message-specific. `_fresh` refuses a `posting` key (`UNSURE_ALERT`); `_check_and_post` runs
-    `get` (`NOT_FOUND_EXIT` is a `gone` skip), `parse_get_output`, `confirmed_verdict`, the sender lookup
+    `get` (`NOT_FOUND_EXIT` is a `gone` skip), `parse_get_output`, `confirmed_verdict` (fails closed on a
+    quote, backslash, unbalanced parentheses, a second `dmarc=` or `header.from`), the sender lookup
     (`run_sender_lookup`) and `account_reads` (`ACCOUNT_READS`, empty; take the account only from the
     lookup) only for a confirmed verdict, `build_check_data` with `strip_links`, the check, then `_post`
-    with `final_decision` (every link removed, an unconfirmed draft becomes an ask) and `post_text`
+    with `final_decision` (every link removed, bare hosts defanged by `defang_hosts` except in a confirmed draft, an unconfirmed draft
+    becomes an ask) and `post_text`
     (`slack_safe`, the `gmail: <id>` line). `_post` marks `posting`, clears it if the first message fails,
     and the `posted` callback records the thread and marks `done` once the first message is in
     (`PARTIAL_ALERT` after that). Mail claiming the agent's own address goes to `_own_address`

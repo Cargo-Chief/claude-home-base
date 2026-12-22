@@ -6671,6 +6671,13 @@ def _gmail_run_service(args: list[str]) -> tuple[int, str]:
     )
 
 
+def _gmail_probe_service(args: list[str]) -> tuple[int, str]:
+    return gmail_intake.run_service_script(
+        sys.executable, _gmail_intake_config.service_script, args, env=gmail_intake.service_env(os.environ),
+        timeout=gmail_intake.PROBE_TIMEOUT,
+    )
+
+
 def _gmail_lookup_sender(address: str) -> dict:
     return gmail_intake.run_sender_lookup(
         _gmail_intake_config.sender_lookup, address, env=gmail_intake.lookup_env(os.environ),
@@ -6783,7 +6790,7 @@ def _start_gmail_intake() -> None:
         _gmail_intake_config, _gmail_store, run_service=_gmail_run_service, alert=_gmail_alert,
         room_ok=_gmail_room_ok, check=_gmail_check, post_ticket=_gmail_post_ticket, post_dm=_gmail_post_dm,
         lookup_sender=_gmail_lookup_sender, on_no_cursor=renewer.nudge, limit_wait=_gmail_limit_wait,
-        audit=_gmail_audit,
+        audit=_gmail_audit, probe_service=_gmail_probe_service,
     )
     # A set or renewed watch (maybe a new cursor) starts a pass; the worker also runs one at start.
     renewer.on_renewed = worker.submit

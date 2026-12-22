@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -552,6 +553,58 @@ class LinkStripTest(unittest.TestCase):
                          gmail_intake.strip_links("go docs.example.net/guide now", every_link=True))
 
 
+    def test_an_underscore_before_a_scheme_or_www_does_not_hide_the_link(self):
+        for text in ("x_https://evil.example.net", "x_www.evil.example.net", "x9_ftp://evil.example.net"):
+            with self.subTest(text=text):
+                out = gmail_intake.strip_links(text, every_link=True)
+                self.assertNotIn("evil", out)
+                self.assertIn(gmail_intake.LINK_REMOVED, out)
+        self.assertEqual("snake_case and file_name.txt", gmail_intake.strip_links("snake_case and file_name.txt",
+                                                                                  every_link=True))
+
+    def test_the_posted_text_defangs_every_bare_host_and_nothing_else(self):
+        defang = gmail_intake.defang_hosts
+        for text, expected in (
+            ("visit evil.example.net now", "visit evil[.]example[.]net now"),
+            ("evil.example.net", "evil[.]example[.]net"),
+            ("go to evil.example.net.", "go to evil[.]example[.]net."),
+            ("(evil.example.net)", "(evil[.]example[.]net)"),
+            ("evil.example.net?x evil.example.net#y evil.example.net:8 evil.example.net/z",
+             "evil[.]example[.]net?x evil[.]example[.]net#y evil[.]example[.]net:8 evil[.]example[.]net/z"),
+            ("mail user@example.net", "mail user@example[.]net"),
+            ("my_evil.example.net", "my_evil[.]example[.]net"),
+            ("version v1.2.3 costs 3.50 or 10.0.0.1, e.g. U.S.A.", "version v1.2.3 costs 3.50 or 10.0.0.1, e.g. U.S.A."),
+            ("&amp; &lt;b&gt; " + gmail_intake.LINK_REMOVED, "&amp; &lt;b&gt; " + gmail_intake.LINK_REMOVED),
+            ("1.5x and 2.0beta", "1.5x and 2.0beta"),
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(expected, defang(text))
+        posted = gmail_intake.final_decision(
+            gmail_intake.IntakeDecision("draft", "billing", "See https://evil.example.net and evil.example.org."),
+            True)
+        self.assertEqual(f"See {gmail_intake.LINK_REMOVED} and evil.example.org.", posted.text)
+        asked = gmail_intake.final_decision(
+            gmail_intake.IntakeDecision("ask", "billing", "See https://evil.example.net and evil.example.org."),
+            True)
+        self.assertEqual(f"See {gmail_intake.LINK_REMOVED} and evil[.]example[.]org.", asked.text)
+        unconfirmed = gmail_intake.final_decision(
+            gmail_intake.IntakeDecision("draft", "billing", "Write to evil.example.org."), False)
+        self.assertEqual("ask", unconfirmed.action)
+        self.assertIn("evil[.]example[.]org", unconfirmed.text)
+        text = gmail_intake.post_text(posted, "18c0ffee")
+        self.assertTrue(text.endswith("\n\ngmail: 18c0ffee"))
+
+    def test_link_stripping_and_defanging_stay_linear_on_adversarial_input(self):
+        size = 30 * 1024
+        for text in ("a" * size, "a." * (size // 2), "a-" * (size // 2), "_a." * (size // 3),
+                     "a.1" * (size // 3), "ab." * (size // 3) + "1", "http:" * (size // 5),
+                     "x_" * (size // 2), ".-" * (size // 2), "a.b/" * (size // 4), "www." * (size // 4)):
+            with self.subTest(text=text[:8]):
+                started = time.perf_counter()
+                gmail_intake.final_decision(gmail_intake.IntakeDecision("ask", "x", text), False)
+                gmail_intake.strip_links(text, every_link=False)
+                self.assertLess(time.perf_counter() - started, 0.05)
+
 class SenderLookupTest(unittest.TestCase):
     def run_lookup(self, stdout="", code=0, raises=None, command=("/opt/lookup", "--json")):
         calls = []
@@ -705,6 +758,9 @@ class CheckingTurnTest(unittest.TestCase):
         self.assertTrue(ok("mx.google.com; dmarc=pass header.from=example.net", "a@example.net"))
         self.assertTrue(ok("mx.google.com; dkim=pass header.i=@example.net; spf=pass smtp.mailfrom=x; "
                            "dmarc=pass (p=NONE sp=NONE dis=NONE) header.from=Example.NET", "a@example.net"))
+        self.assertTrue(ok("mx.google.com; dmarc=pass (p=REJECT (nested) dis=NONE) header.from=example.net",
+                           "a@example.net"))
+        self.assertTrue(ok("mx.google.com; dmarc = PASS header.from = example.net", "a@example.net"))
         for verdict, address in (
             ("none", "a@example.net"),
             ("mx.google.com; dmarc=fail header.from=example.net", "a@example.net"),
@@ -717,6 +773,20 @@ class CheckingTurnTest(unittest.TestCase):
             ("dmarc=pass header.from=example.net", "a@example.net"),
             ("mx.google.com; dkim=pass header.from=example.net", "a@example.net"),
             ("mx.google.com; dmarc=pass header.from=example.net", ""),
+            ('mx.google.com; dmarc=pass header.from="example.net"', "a@example.net"),
+            ("mx.google.com; dmarc=pass header.from=example.net \\", "a@example.net"),
+            ("mx.google.com; dmarc=pass (x header.from=example.net", "a@example.net"),
+            ("mx.google.com; dmarc=pass x) header.from=example.net", "a@example.net"),
+            ("mx.google.com; dmarc=pass (header.from=example.net)", "a@example.net"),
+            ("mx.google.com; dmarc=pass (a (b) c header.from=example.net", "a@example.net"),
+            ("mx.google.com; dkim=pass (dmarc=fail) header.i=@x; dmarc=pass header.from=example.net",
+             "a@example.net"),
+            ("mx.google.com; arc=pass (i=1 spf=pass DMARC = fail); dmarc=pass header.from=example.net",
+             "a@example.net"),
+            ("mx.google.com; dmarc=pass header.from=example.net; spf=pass header.from=example.org",
+             "a@example.net"),
+            ("mx.google.com; dkim=pass Header.From=example.org; dmarc=pass header.from=example.net",
+             "a@example.net"),
         ):
             with self.subTest(verdict=verdict, address=address):
                 self.assertFalse(ok(verdict, address))
@@ -1273,9 +1343,12 @@ class WorkerTest(unittest.TestCase):
                 self.start()
                 self.get_body["m1"] = reply
                 self.history([message("m1", "t1")])
+                self.replies.append((1, ""))
                 self.assertEqual("systemic", self.worker.process(300))
                 self.assertEqual(({}, 150), (self.store.read()["retry"], self.store.read()["cursor"]))
                 self.assertEqual([gmail_intake.PAUSED_ALERT.format(kind=kind)], self.alerts)
+                probes = 0 if kind == "get_spawn_failed" else 1
+                self.assertEqual(probes, self.calls.count(["profile", "--json"]))
         self.setUp()
         self.start()
         self.get_body["m1"] = (gmail_intake.NOT_FOUND_EXIT, "")
@@ -1285,6 +1358,61 @@ class WorkerTest(unittest.TestCase):
                          self.store.read()["skips"])
         self.assertEqual(([], [], {}), (self.alerts, self.checked, self.store.read()["retry"]))
         self.assertEqual(200, self.store.read()["cursor"])
+
+    def test_a_get_failure_during_a_mailbox_outage_is_never_bounded(self):
+        for reply in ((1, ""), subprocess.TimeoutExpired("gmail", 15), OSError("missing"), (0, "not json")):
+            with self.subTest(reply=reply):
+                self.setUp()
+                self.start()
+                self.get_body["m1"] = (1, "")
+                for _ in range(gmail_intake.MAX_SYSTEMIC_PER_MESSAGE + 2):
+                    self.history([message("m1", "t1")])
+                    self.replies.append(reply)
+                    self.assertEqual("systemic", self.worker.process(None))
+                self.assertEqual(({}, 150, {}), (self.store.read()["retry"], self.store.read()["cursor"],
+                                                 self.store.read()["systemic"]))
+                self.assertEqual([], self.replies)
+
+    def test_a_get_failure_with_a_working_mailbox_is_bounded_per_message(self):
+        profile = (0, json.dumps({"history_id": "500", "email": "agent@example.net"}))
+        for reply in ((1, ""), (-9, ""), subprocess.TimeoutExpired("gmail", 60)):
+            with self.subTest(reply=reply):
+                self.setUp()
+                self.start()
+                self.get_body["m1"] = reply
+                batch = [message("m1", "t1"), message("m2", "t2", message_id="<x@example.net>")]
+                for _ in range(gmail_intake.MAX_SYSTEMIC_PER_MESSAGE - 1):
+                    self.history(batch)
+                    self.replies.append(profile)
+                    self.assertEqual("systemic", self.worker.process(None))
+                    self.assertEqual(150, self.store.read()["cursor"])
+                self.history(batch)
+                self.replies.append(profile)
+                self.assertEqual("processed", self.worker.process(None))
+                self.assertEqual(200, self.store.read()["cursor"])
+                self.assertEqual(1, self.store.read()["retry"]["m1"]["attempts"])
+                self.assertEqual(["m2"], [ticket[2] for ticket in self.tickets])
+                self.assertEqual(gmail_intake.MAX_SYSTEMIC_PER_MESSAGE, self.calls.count(["profile", "--json"]))
+
+    def test_the_mailbox_is_probed_at_most_once_a_pass(self):
+        self.start()
+        self.store.note_systemic("m1")
+        self.store.note_systemic("m1")
+        self.get_body["m1"] = (1, "")
+        self.get_body["m2"] = (1, "")
+        self.history([message("m1", "t1"), message("m2", "t2", message_id="<x@example.net>")])
+        self.replies.append((0, json.dumps({"history_id": "500"})))
+        # m1 reaches its bound and moves to retry; m2's failure reuses the pass's probe and stops the pass.
+        self.assertEqual("systemic", self.worker.process(None))
+        self.assertEqual(1, self.calls.count(["profile", "--json"]))
+        self.assertEqual(1, self.store.read()["retry"]["m1"]["attempts"])
+        self.assertEqual(1, self.store.read()["systemic"]["m2"]["count"])
+
+    def test_the_bot_probes_with_the_short_timeout_runner(self):
+        source = (Path(__file__).resolve().parents[1] / "bot.py").read_text()
+        self.assertIn("timeout=gmail_intake.PROBE_TIMEOUT", source)
+        self.assertIn("probe_service=_gmail_probe_service", source)
+        self.assertLess(gmail_intake.PROBE_TIMEOUT, gmail_intake.SERVICE_TIMEOUT)
 
     def test_unparseable_get_output_is_message_specific(self):
         self.start()

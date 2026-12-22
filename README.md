@@ -680,8 +680,11 @@ the harness posts it:
   that session can fetch the email itself.
 - `dm`: posted to the intake room's private escalation channel.
 
-Before posting, the harness removes every link from the turn's text, whatever its source, and escapes
-Slack control sequences (`<!channel>`, `<!here>`, `<@...>`). A `draft` for a sender the harness has not
+Before posting, the harness removes every link from the turn's text, whatever its source, turns the dots
+of any bare host that is left (a dotted name ending in a letters-only TLD of two or more letters, such as
+`example.net` or the domain of an address) into `[.]` so Slack cannot auto-link it, and escapes Slack
+control sequences (`<!channel>`, `<!here>`, `<@...>`). Version numbers, decimals and the `gmail: <id>`
+line are left alone. A confirmed `draft` keeps its bare hosts, because it is the exact text an approver may send; links are still removed. A `draft` for a sender the harness has not
 confirmed (below) is posted as an `ask`, with a first line saying the sender is not confirmed.
 
 It is off, and `/gmail/push` answers 404, unless every one of these is set and valid in the env file:
@@ -740,14 +743,17 @@ verdict (labelled as the harness's, not the email's), the sender lookup, the acc
 point keyed by the confirmed account; none exist yet) and the plain-text body (capped).
 
 The harness parses the verdict itself: it passes only when it holds exactly one DMARC result, that result
-is `pass`, and its `header.from` is the domain of the From address (case-insensitive). Only then does it
+is `pass`, and its `header.from` is the domain of the From address (case-insensitive). Anything ambiguous
+fails: a double quote, a backslash or unbalanced parentheses anywhere in the verdict, `dmarc=` (any case,
+spaces allowed around `=`) anywhere but that one result, or `header.from` more than once. Parenthesised
+comments are dropped before the result is read. Only then does it
 run the sender lookup and the account reads; otherwise the sender is
 `{"available": false, "reason": "unverified"}` and there are no reads. A sender is confirmed only when the
 verdict passes and the lookup found them, and a `draft` for anyone else is downgraded to an `ask`. The
 prompt says the same.
 
 Links are removed from the subject and body before the turn sees them. A link runs from its scheme or
-`www.` (or a dotted host with a TLD followed by `/`, such as `example.com/path?x`) to the next
+`www.` (not preceded by a letter or digit, so `x_https://...` counts) (or a dotted host with a TLD followed by `/`, such as `example.com/path?x`) to the next
 whitespace, `<`, `>` or double quote. Every link from a `GMAIL_STRIP_LINKS_FROM` sender goes. From
 anyone, a link goes when its percent-decoded text contains `reset`, `password`, `passwd`, `verify`,
 `verif`, `confirm`, `login`, `log-in`, `signin`, `sign-in`, `token`, `magic`, `otp`, `code=`, `auth` or
@@ -788,8 +794,11 @@ Failures come in two kinds:
   HTTP 404 means the message is gone: it is recorded as a skip with category `gone`, with no alert.
   So that one crafted email cannot hold intake forever, the failures an email could cause (an error
   result, a timeout, a non-zero exit) are counted per message, and the third one is treated as
-  message-specific: it goes on the retry list (or toward giving up) and the cursor moves on. Room policy
-  and spawn failures, which no email can cause, stay purely systemic.
+  message-specific: it goes on the retry list (or toward giving up) and the cursor moves on. A failed
+  `get` (a timeout or a bad exit) is counted the same way only when the mailbox still answers: the harness
+  then runs the script's `profile --json` with a short timeout, at most once a pass. If that fails too it
+  is an outage and stays purely systemic. Room policy and spawn failures, which no email can cause, stay
+  purely systemic.
 
 When a checking turn sees a usage-limit notice, the harness records the bot's shared limit pause, so
 normal turns route to the fallback too (the Slack announcement is left to the next normal turn). While

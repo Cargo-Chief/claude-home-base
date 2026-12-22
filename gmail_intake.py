@@ -50,6 +50,8 @@ JWT_SEGMENT_RE = re.compile(r"[A-Za-z0-9_-]+")
 
 MAX_PUSH_BYTES = 64 * 1024
 SERVICE_TIMEOUT = 60
+# The mailbox probe after a failed ``get``: a short ``profile --json`` that tells an outage from one bad message.
+PROBE_TIMEOUT = 15
 # Seconds a checking turn may run before it is stopped; a timeout pauses the pass (systemic).
 CHECK_TIMEOUT = 300
 HISTORY_EXPIRED_EXIT = 4
@@ -112,10 +114,13 @@ WATCH_FAILED_ALERT = "Gmail intake: watch renewal failed; new mail will stop wak
 
 LINK_REMOVED = "[link removed by the harness]"
 # A link runs from its scheme or www. (or a dotted host with a TLD followed by /) up to whitespace, <, > or ".
+# "_" counts as a boundary before a scheme or www., as it does for Slack's auto-linking.
 _LINK_RE = re.compile(
-    r"(?i)(?:\b[a-z][a-z0-9+.-]{0,15}://|\bwww\.|(?<![\w@.-])(?:[a-z0-9-]+\.)+[a-z]{2,}(?::[0-9]{1,5})?/)"
-    r"[^\s<>\"]*"
+    r"(?i)(?:(?<![a-z0-9])[a-z][a-z0-9+.-]{0,15}://|(?<![a-z0-9])www\.|(?<![\w@.-])(?:[a-z0-9-]+\.)+[a-z]{2,}"
+    r"(?::[0-9]{1,5})?/)[^\s<>\"]*"
 )
+# A maximal run of host characters; defang_hosts decides in Python whether it is a dotted host.
+_HOST_RUN_RE = re.compile(r"[A-Za-z0-9.-]+")
 _LINK_WORDS = (
     "reset", "password", "passwd", "verify", "verif", "confirm", "login", "log-in", "signin", "sign-in",
     "token", "magic", "otp", "code=", "auth", "recover",
@@ -763,12 +768,29 @@ def confirmed_verdict(verdict: str, from_address: str) -> bool:
     """Whether Gmail's verdict shows a DMARC pass for the From address's own domain (case-insensitive).
 
     The verdict is the script's ``Gmail-Authentication`` value: the authserv-id, then ``;``-separated
-    method results. Exactly one dmarc result must be present and it must pass for that domain.
+    method results. Exactly one dmarc result must be present and it must pass for that domain. Anything
+    ambiguous fails closed: a quote, a backslash, unbalanced parentheses, a second ``dmarc=`` or a second
+    ``header.from`` anywhere. Parenthesised comments are dropped before parsing.
     """
     domain = from_address.rpartition("@")[2].strip().lower() if "@" in (from_address or "") else ""
-    if not domain:
+    text = str(verdict or "")
+    if not domain or '"' in text or "\\" in text:
         return False
-    results = [part.strip() for part in str(verdict or "").split(";")[1:]]
+    if len(re.findall(r"(?i)dmarc\s*=", text)) != 1 or text.lower().count("header.from") > 1:
+        return False
+    uncommented, depth = [], 0
+    for char in text:
+        if char == "(":
+            depth += 1
+        elif char == ")":
+            depth -= 1
+            if depth < 0:
+                return False
+        elif depth == 0:
+            uncommented.append(char)
+    if depth:
+        return False
+    results = [part.strip() for part in "".join(uncommented).split(";")[1:]]
     dmarc = [part for part in results if re.match(r"(?i)dmarc\s*=", part)]
     if len(dmarc) != 1:
         return False
@@ -811,6 +833,22 @@ def strip_links(text: str, *, every_link: bool) -> str:
         return url
 
     return _LINK_RE.sub(replace, text or "")
+
+
+def _defang_run(match) -> str:
+    run = match.group(0)
+    core = run.strip(".-")
+    labels = core.split(".")
+    if sum(1 for label in labels[:-1] if label) < 1 or not re.fullmatch(r"[A-Za-z]{2,}", labels[-1]):
+        return run
+    start = run.index(core)
+    return run[:start] + core.replace(".", "[.]") + run[start + len(core):]
+
+
+def defang_hosts(text: str) -> str:
+    """Replace the dots of every bare dotted host ending in a letters-only TLD with ``[.]``, so Slack cannot
+    auto-link what strip_links left. Version numbers and decimals (a digit in the last label) stay."""
+    return _HOST_RUN_RE.sub(_defang_run, text or "")
 
 
 def run_sender_lookup(command: tuple[str, ...], address: str, *, env: Mapping[str, str],
@@ -1027,11 +1065,13 @@ CHECK_PAUSED = "paused"
 
 class CheckUnavailable(Exception):
     """A systemic failure (the turn could not run, the mail could not be fetched): the pass stops, the
-    message stays unprocessed and costs no attempt. ``kind`` is a fixed class name, never content."""
+    message stays unprocessed and costs no attempt. ``kind`` is a fixed class name, never content.
+    ``attributable`` marks a failure already tied to the message (a ``get`` failing while the mailbox answers)."""
 
-    def __init__(self, kind: str):
+    def __init__(self, kind: str, *, attributable: bool = False):
         super().__init__(kind)
         self.kind = kind if re.fullmatch(r"[a-z][a-z0-9_-]{0,40}", kind or "") else "unknown"
+        self.attributable = attributable
 
 
 def claude_result(stdout: str) -> tuple[bool, str] | None:
@@ -1199,10 +1239,14 @@ class IntakeWorker:
                  on_no_cursor: Callable[[], None] | None = None,
                  limit_wait: Callable[[], float | None] | None = None,
                  audit: Callable[..., None] | None = None,
+                 probe_service: Callable[[list[str]], tuple[int, str]] | None = None,
                  clock: Callable[[], float] = time.monotonic):
         self.config = config
         self.store = store
         self.run_service = run_service
+        # Runs ``profile --json`` after a failed ``get``; the bot passes a short-timeout runner.
+        self.probe_service = probe_service or run_service
+        self._probe_result: bool | None = None
         self.alert = alert
         self.clock = clock
         self.failure_alert = RateLimitedAlert(alert, FAILURE_ALERT_INTERVAL, clock)
@@ -1283,6 +1327,7 @@ class IntakeWorker:
 
     def process(self, notified: int | None = None) -> str:
         """One pass: history from the cursor, then due retries. ``notified`` None is a forced pass."""
+        self._probe_result = None
         try:
             return self._process(notified)
         finally:
@@ -1476,7 +1521,7 @@ class IntakeWorker:
                 outcome = self._check_and_post(gmail_id, thread_id, key, sender, history)
         except CheckUnavailable as exc:
             # room_policy and spawn failures cannot come from an email; the rest may, so they are bounded.
-            if not _MESSAGE_ATTRIBUTABLE_RE.fullmatch(exc.kind):
+            if not (exc.attributable or _MESSAGE_ATTRIBUTABLE_RE.fullmatch(exc.kind)):
                 raise
             if self.store.note_systemic(gmail_id) < MAX_SYSTEMIC_PER_MESSAGE:
                 raise
@@ -1510,9 +1555,21 @@ class IntakeWorker:
         try:
             return self.run_service(["get", gmail_id])
         except subprocess.TimeoutExpired as exc:
-            raise CheckUnavailable("get_timeout") from exc
+            raise CheckUnavailable("get_timeout", attributable=self._mailbox_answers()) from exc
         except OSError as exc:
             raise CheckUnavailable("get_spawn_failed") from exc
+
+    def _mailbox_answers(self) -> bool:
+        """Whether ``profile --json`` succeeds, probed at most once a pass: a failed ``get`` with a working
+        mailbox is this message's fault (bounded per message); with a failing one it is an outage."""
+        if self._probe_result is None:
+            try:
+                code, stdout = self.probe_service(["profile", "--json"])
+                output = json.loads(stdout or "") if code == 0 else None
+            except (subprocess.TimeoutExpired, OSError, ValueError):
+                output = None
+            self._probe_result = isinstance(output, dict) and _history_id(output.get("history_id")) is not None
+        return self._probe_result
 
     def _sender(self, from_address: str, confirmed: bool) -> tuple[dict, dict]:
         """The sender lookup and account reads, run only for a confirmed verdict; never raises."""
@@ -1539,7 +1596,8 @@ class IntakeWorker:
             self.audit("gone", gmail_id, "")
             return "gone"
         if code != 0:
-            raise CheckUnavailable(f"get_exit_{code}" if code > 0 else "get_failed")
+            raise CheckUnavailable(f"get_exit_{code}" if code > 0 else "get_failed",
+                                   attributable=self._mailbox_answers())
         fetched = parse_get_output(stdout)
         if fetched is None:
             return "failed"
@@ -1612,9 +1670,14 @@ class IntakeWorker:
 
 
 def final_decision(decision: IntakeDecision, confirmed: bool) -> IntakeDecision:
-    """What the harness posts: every link removed, and a draft for an unconfirmed sender turned into an ask."""
+    """What the harness posts: every link removed, bare hosts defanged outside a confirmed draft, and a draft
+    for an unconfirmed sender turned into an ask."""
     text = strip_links(decision.text, every_link=True)
-    if decision.action == "draft" and not confirmed:
+    if decision.action == "draft" and confirmed:
+        # A draft is the exact text an approver may send, so its addresses stay intact.
+        return IntakeDecision("draft", decision.category, text)
+    text = defang_hosts(text)
+    if decision.action == "draft":
         return IntakeDecision("ask", decision.category, f"{UNCONFIRMED_PREFIX}\n{text}")
     return IntakeDecision(decision.action, decision.category, text)
 
