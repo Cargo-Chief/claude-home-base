@@ -1171,7 +1171,7 @@ class ReviewFixWiringTest(unittest.TestCase):
 
     def test_one_chained_predicate_feeds_all_four_sites(self):
         process = self.functions["process_message_async"]
-        self.assertIn("harness_chained = bool(handoff_from or review_notice or peer_turn or thread_message or intake_notice)", process)
+        self.assertIn("harness_chained = bool(handoff_from or review_notice or peer_turn or thread_message)", process)
         self.assertEqual(2, process.count("from_handoff=harness_chained or restart_note"))
         # Two thread-message takes and two PR-wait takes.
         self.assertEqual(4, process.count("chained=harness_chained or bool(restart_resume)"))

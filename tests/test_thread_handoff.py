@@ -803,8 +803,8 @@ class WiringTest(unittest.TestCase):
 
     def test_a_handoff_turn_skips_reply_routes_and_the_relevance_filter_and_marks_its_envelope(self):
         process = ast.unparse(_bot_function("process_message_async"))
-        self.assertIn("if not review and (not handoff_from) and (not review_notice) and (not peer_turn) and (not restart_resume) and (not thread_message) and (not intake_notice):", process)
-        self.assertIn("if not review and (not handoff_from) and (not review_notice) and (not peer_turn) and (not restart_note) and (not thread_message) and (not intake_notice) and needs_relevance_prefix(", process)
+        self.assertIn("if not review and (not handoff_from) and (not review_notice) and (not peer_turn) and (not restart_resume) and (not thread_message):", process)
+        self.assertIn("if not review and (not handoff_from) and (not review_notice) and (not peer_turn) and (not restart_note) and (not thread_message) and needs_relevance_prefix(", process)
         self.assertIn("handoff_from=handoff_from", process)
 
     def test_the_claim_is_taken_inside_the_turn_and_acted_on_after_it(self):

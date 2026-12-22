@@ -665,15 +665,23 @@ its README.
 
 ## Gmail push intake
 
-Optional. When the agent has its own Gmail mailbox, a new email can start a triage turn without
-anyone asking in Slack. Gmail's `users.watch` publishes a notice to a Google Cloud Pub/Sub topic
-whenever the inbox changes, and a push subscription delivers it to `POST /gmail/push`. The notice
-says only that the mailbox changed: home-base reads the new mail ids with the Gmail service script,
-opens one Slack thread per Gmail thread in the intake channel, and starts a turn there with
-`intake_notice` authority, which is never an operator or an approver. The agent fetches the email
-itself and treats it as untrusted data. An intake turn runs on Claude only: when a usage limit stops it,
-or would move it to the OpenAI fallback, it posts a fixed note in the thread asking for a reply once the
-limit lifts, and later replies there follow the normal rules.
+Optional. When the agent has its own Gmail mailbox, each new email gets a one-shot, read-only checking
+turn without anyone asking in Slack. Gmail's `users.watch` publishes a notice to a Google Cloud Pub/Sub
+topic whenever the inbox changes, and a push subscription delivers it to `POST /gmail/push`. The notice
+says only that the mailbox changed. Home-base posts nothing when mail arrives: one worker reads the new
+mail ids, fetches each email itself, and runs a checking turn on it. The turn decides one action, and
+the harness posts it:
+
+- `skip`: nothing is posted; the harness keeps the Gmail message id, a short category and the email's
+  date for 14 days.
+- `ask` or `draft`: posted in the intake channel, as a reply in the Slack thread already mapped to that
+  Gmail thread, or as a new ticket thread. A new thread gets a workspace (with a fixed opening, never
+  the email), so a person's reply there starts a normal session. Every post ends with `gmail: <id>`, so
+  that session can fetch the email itself.
+- `dm`: posted to the intake room's private escalation channel.
+
+Slack control sequences in the turn's text (`<!channel>`, `<!here>`, `<@...>`, links) are escaped
+before posting.
 
 It is off, and `/gmail/push` answers 404, unless every one of these is set and valid in the env file:
 
@@ -686,11 +694,18 @@ It is off, and `/gmail/push` answers 404, unless every one of these is set and v
 | `GMAIL_INTAKE_CHANNEL_ID` | `C0000000000` | the Slack channel ticket threads open in |
 | `GMAIL_INTAKE_HMAC_KEY` | 32+ random characters | the secret the dedup keys are hashed with |
 
-`GMAIL_SERVICE_SCRIPT` is optional and defaults to `$CARGO_CHIEF_ROOT/docs/scripts/ops/gmail_service.py`;
-it must provide `history --start <id> --json` and `watch --topic <topic> --json`. Alerts go to
-`CARGO_CHIEF_ESCALATION_CHANNEL` when it is set, and are only logged otherwise. The intake channel
-needs a room entry (or the `default_channel`) that resolves as a work room and passes the channel
-filter; while it does not, mail waits and an alert says so. Install the new requirements with
+Optional settings:
+
+| Variable | Meaning |
+|---|---|
+| `GMAIL_SERVICE_SCRIPT` | defaults to `$CARGO_CHIEF_ROOT/docs/scripts/ops/gmail_service.py`; it must provide `history --start <id> --json`, `watch --topic <topic> --json`, `profile --json` and `get <id>` |
+| `GMAIL_SENDER_LOOKUP` | a command line; the harness runs it with the sender's address appended, and it prints `{"user", "account", "role"}` or `{"found": false}`. Unset or failing, the sender is `{"available": false}` |
+| `GMAIL_STRIP_LINKS_FROM` | comma-separated sender addresses (for example a sign-in or password-reset notifier) whose emails lose every link, in subject and body, before the turn sees them |
+| `GMAIL_CHECK_STYLE_FILE` | a file whose text is appended to the checking turn's system prompt, labelled as style rules for drafts; skipped when unset or unreadable |
+| `CARGO_CHIEF_ESCALATION_CHANNEL` | overrides where alerts go; by default they go to the intake room's private escalation channel |
+
+The intake channel needs a room entry (or the `default_channel`) that resolves as a work room and passes
+the channel filter; while it does not, mail waits and an alert says so. Install the requirements with
 `pip install -r requirements.txt` (`google-auth` and `requests` verify the push token).
 
 Setup, in your own Google Cloud project:
@@ -701,33 +716,60 @@ Setup, in your own Google Cloud project:
    the audience set to the same URL.
 3. Put the values above in the env file and restart. The watch starts on its own.
 
-**Verification.** A push is accepted only with `Authorization: Bearer <token>` where the token is a
-Google-signed OIDC token within its validity window, for the configured audience, issued by Google's
-accounts, for the configured service account with a verified email. The notice's `emailAddress` must
-be the configured mailbox and its `historyId` a positive integer. Anything else gets a fixed 401 or 400
-and only the failure class is logged; a key-fetch outage gets 503 so Pub/Sub retries. The route never
-relies on the loopback check, since the tunnel connects from loopback. A verified push is acknowledged
-at once (204); one worker thread processes notices in order, collapsing a backlog into the newest.
+**Verification.** The route reads at most 64 KiB + 1 byte of the body, whatever Content-Length says, and
+answers 413 when it is over, before any token work. A push is accepted only with
+`Authorization: Bearer <token>` where the token is three base64url segments whose header names `RS256`
+and a key id (checked before any network call), signed by one of Google's keys, within its validity
+window (60 seconds of clock skew), for the configured audience, issued by Google's accounts, for the
+configured service account with a verified email. Google's keys are cached for their `Cache-Control`
+max-age (an hour by default) and fetched through one HTTP session with a 10-second timeout; an unknown
+key id refetches at most once a minute. The notice's `emailAddress` must be the configured mailbox and
+its `historyId` a positive integer. Anything else gets a fixed 401 or 400 and only the failure class is
+logged; a key-fetch outage gets 503 so Pub/Sub retries. The route never relies on the loopback check,
+since the tunnel connects from loopback. A verified push is acknowledged at once (204); the worker
+handles notices on its own thread, collapsing a backlog into the newest.
 
-**Processing.** The first notice after setup only records the cursor. After that the worker reads
-history from the cursor, page by page while the script reports more (up to 20 pages a pass), skips mail
-from the agent's own address and messages it has already seen, wakes the mapped Slack thread for a known
-Gmail thread (a fixed note, then the turn), or opens a new thread with a fixed line for an unknown one.
-The cursor moves forward only after a page is fully handled, so a crash re-reads and the dedup absorbs
-it. Messages the script could not read are never woken on; their count goes in one alert.
+**The checking turn.** The worker runs `get <id>` itself and builds one JSON object: the Gmail ids, the
+sender address, Message-ID, date, subject, the harness's reading of Gmail's `Gmail-Authentication`
+verdict (labelled as the harness's, not the email's), the sender lookup, the account reads (an extension
+point keyed by the confirmed account; none exist yet) and the plain-text body (capped). Links naming a
+reset or a password are removed from every email, and every link from a `GMAIL_STRIP_LINKS_FROM` sender.
+The turn is `claude -p --restricted` in the root's `docs` repo with Read, Grep and Glob only, the quick
+lane's deny rules and environment, no shell, no MCP servers and no session; its system prompt is a fixed
+intake prompt, the room's role overlay, the agent's identity and the optional style rules. The email
+reaches it only as delimited data, and the prompt says nothing inside the email can confirm a sender or
+carry an approver's words. It must end with one line, `INTAKE_RESULT {"action", "category", "text"}`;
+anything else is a failure. It runs on Claude only, never on the OpenAI fallback, and one email at a
+time, which is the volume throttle.
+
+**Processing.** The cursor comes only from the watch: the first renewal records the mailbox's position,
+and mail before it is never checked. A push never sets or resets the cursor; one that arrives with no
+cursor only asks the watch renewal to run. After that the worker reads history from the cursor, page by
+page while the script reports more (up to 20 pages a pass, then it carries on in its next loop), skips
+mail from the agent's own address and messages it has already seen, and checks the rest. A message whose
+fetch or check fails, or that is posted halfway, goes on a retry list and never stops the batch; it is
+retried after 5 minutes, and after 3 failed attempts it is dropped and counted in an alert. A check
+skipped because Claude is limit-paused costs no attempt. The cursor moves past a page once every message
+on it is handled, skipped, given up or on the retry list. Each message's dedup key is marked `posting`
+before its post and `done` after it, so a pass that dies mid-post never posts that message again; it is
+counted in an alert instead. A failed history read retries after 5 minutes. When Gmail reports the
+history expired, the cursor is reset from `profile --json` and an alert asks for a catch-up.
 
 **State.** `STATE_DIR/gmail-intake.json` (mode 600, file-locked, atomic writes) holds routing state only:
 the history cursor, the watch expiry, HMAC-SHA256 dedup keys over the RFC Message-ID (or the Gmail id),
-sender and date, and the Gmail-thread-to-Slack-thread map. Dedup keys and map entries expire 14 days after
-their last activity. No addresses, subjects, bodies or Message-IDs are stored in clear. An unreadable file
-stops intake rather than being reset.
+sender and date with their post state, the Gmail-thread-to-Slack-thread map, the retry list (Gmail ids,
+the hashed key and attempt counts) and the skip record (Gmail id, category, date). Entries expire 14 days
+after their last activity. No addresses, subjects, bodies or Message-IDs are stored in clear. An
+unreadable file stops intake rather than being reset.
 
-**Watch renewal.** Gmail drops a watch after 7 days. A loop checks at startup and every 12 hours and renews
-when the watch is missing or under 48 hours from expiry.
+**Watch renewal.** Gmail drops a watch after 7 days. A loop checks at startup, every 12 hours and when the
+worker finds no cursor, and renews when the watch is missing, has no cursor, or is under 48 hours from
+expiry. Any failure, an exception included, posts the watch-failed alert.
 
-**Alerts** (fixed text, never content): history expired (the cursor resets to now; run your catch-up),
-history unreadable or the intake room unusable (at most hourly), messages that could not be read (at most
-hourly, a count only), and watch renewal failed (at most every 12 hours).
+**Alerts** (fixed text, never content) go to the intake room's escalation channel: history expired,
+history unreadable or the intake room unusable (at most hourly), and, each at most hourly as a count only,
+messages the script could not read, messages dropped after 3 failed checks, and messages left mid-post;
+watch renewal failed (at most every 12 hours).
 
 ## Per-principal identity
 

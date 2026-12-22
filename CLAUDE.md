@@ -169,23 +169,34 @@ preflight. Keep broadly useful transport improvements separable so they can be p
 
   Nothing GitHub wrote reaches a prompt: `snapshot` keeps ids and states, and the listener reads only
   the event type. See README
-- Gmail push intake (`gmail_intake.py`, ADR-0026 in the docs repo) starts a turn from a verified
-  mailbox push. The coupled pieces:
+- Gmail push intake (`gmail_intake.py`, ADR-0026 and ADR-0028 in the docs repo) runs a one-shot checking
+  turn per new email; the harness posts nothing on arrival. The coupled pieces:
   - config (`load_config`, every identifier from the env; off means `/gmail/push` is 404 and no loop runs),
-    `verify_push` (Google OIDC: signature, window, audience, issuer, service account, verified email; then
-    mailbox and historyId) and the `gmail_push` route, which never uses `_is_direct_local_request`;
-  - `IntakeStore` (`gmail-intake.json`: cursor, watch expiry, hashed dedup keys, thread map; 14-day expiry,
-    raises when unreadable), `IntakeWorker` (one thread, `submit` collapses a backlog; the history page loop
-    capped at `MAX_HISTORY_PAGES`) and `WatchRenewer`, both started by `_start_gmail_intake` in `main`;
-  - the bot callbacks `_gmail_room_ok` (room policy, not review-only, `_channel_allowed`), `_gmail_post_new`
-    (gives the thread a workspace through `_record_handoff_thread`, so `_known_default_thread` admits
-    plain replies in a `default_channel` room), `_gmail_post_wake`, `_gmail_start_turn` and `_gmail_alert`;
-  - the `intake_notice` turn kind: the sender check (the bot itself), `harness_chained`, the route-claim,
-    opening, relevance-prefix, quick-lane, `_note_thread_work`, `person_turn`, notify, no-steer and
-    `home_base_turn` sites in `process_message_async`, `_journaled` (never journaled), and
-    `build_authority_envelope(intake_notice=True)` (never operator or approver) with its prompt line in
-    `_build_harness_prompt`. It never runs on Codex: `_post_intake_paused` posts `USAGE_LIMIT_NOTE`
-    instead, at the first route, after a reroute wait and in place of the mid-turn limit replay;
+    the `gmail_push` route (`read_capped` from `request.stream`, 413 before token work; never
+    `_is_direct_local_request`) and `verify_push` (`token_shape_ok` before any network call, then
+    `_google_verify`: `google.auth.jwt.decode` with `_CERTS` and `CLOCK_SKEW_SECONDS`, then audience,
+    issuer, service account, verified email, mailbox and historyId);
+  - `IntakeStore` (`gmail-intake.json`: cursor, watch expiry, dedup keys with `posting`/`done` state,
+    thread map, `retry` list, `skips`; 14-day expiry, raises when unreadable). `advance_cursor` never sets
+    a missing cursor: only `set_watch` (the renewer) and `reset_cursor` (after `history_expired`, from
+    `profile --json`) do, never a push;
+  - `IntakeWorker`: one message at a time (the volume throttle); `submit`, `submit_later` (`RETRY_DELAY`)
+    and `_next` drive the loop; `_attempt` isolates each message (failures go on the retry list, a
+    `CHECK_PAUSED` costs no attempt, `MAX_ATTEMPTS` gives up into `GAVE_UP_ALERT`); `_fresh` refuses a
+    `posting` key (`UNSURE_ALERT`); `_check_and_post` runs `get`, `parse_get_output`, the sender lookup
+    (`run_sender_lookup`), `account_reads` (`ACCOUNT_READS`, empty; take the account only from the
+    lookup), `build_check_data` with `strip_links`, the check, then `post_text` (`slack_safe`, the
+    `gmail: <id>` line). `WatchRenewer` (`tick` catches everything; `nudge` from `on_no_cursor`). Both start
+    in `_start_gmail_intake` from `main`;
+  - the checking turn: `INTAKE_CHECK_PROMPT`, `check_input` (delimited data), `load_style_rules`
+    (`GMAIL_CHECK_STYLE_FILE`), `cargo_chief_safety.build_intake_check_command` (the quick lane's
+    `QUICK_TOOLS`, `QUICK_DENY_RULES`, `--restricted`, `--strict-mcp-config`; never Bash, never Codex),
+    `parse_intake_result` (strict `INTAKE_RESULT` last line) and the bot's `_gmail_check`
+    (`_limit_paused`, `quick_turn_env`, `is_claude_limit_notice`, `reply_leaks_secret`);
+  - the bot callbacks `_gmail_room_ok`, `_gmail_post_ticket` (a new thread gets a workspace with the fixed
+    `ticket_opening` through `_record_handoff_thread`, so `_known_default_thread` admits plain replies),
+    `_gmail_post_dm` (the room's escalation channel), `_gmail_lookup_sender` and `_gmail_alert` (the
+    room's escalation channel; `CARGO_CHIEF_ESCALATION_CHANNEL` only overrides);
   - `support_room_exception`, which adds `SUPPORT_ROOM_EXCEPTION` to the shared-room rules of
     `_build_harness_prompt` and `quick_harness_prompt` only for the `support` role in the configured intake
     channel, so `build_claude_command`, `build_codex_prompt` and `build_quick_command` take the room's
