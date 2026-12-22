@@ -594,6 +594,17 @@ class LinkStripTest(unittest.TestCase):
         text = gmail_intake.post_text(posted, "18c0ffee")
         self.assertTrue(text.endswith("\n\ngmail: 18c0ffee"))
 
+    def test_unicode_and_punycode_hosts_are_caught(self):
+        defang = gmail_intake.defang_hosts
+        for text in ("evil.xn--p1ai", "\u043f\u0440\u0438\u043c\u0435\u0440.com",
+                     "\u043f\u0440\u0438\u043c\u0435\u0440.\u0440\u0444", "evil\u3002com", "evil\uff0eorg"):
+            with self.subTest(text=text):
+                self.assertNotEqual(text, defang(text))
+                self.assertIn("[.]", defang(text))
+                self.assertEqual(gmail_intake.LINK_REMOVED,
+                                 gmail_intake.strip_links(text + "/reset?t=1", every_link=True))
+        self.assertEqual("v1.2.3 and 3.50", defang("v1.2.3 and 3.50"))
+
     def test_link_stripping_and_defanging_stay_linear_on_adversarial_input(self):
         size = 30 * 1024
         for text in ("a" * size, "a." * (size // 2), "a-" * (size // 2), "_a." * (size // 3),

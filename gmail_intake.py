@@ -116,11 +116,14 @@ LINK_REMOVED = "[link removed by the harness]"
 # A link runs from its scheme or www. (or a dotted host with a TLD followed by /) up to whitespace, <, > or ".
 # "_" counts as a boundary before a scheme or www., as it does for Slack's auto-linking.
 _LINK_RE = re.compile(
-    r"(?i)(?:(?<![a-z0-9])[a-z][a-z0-9+.-]{0,15}://|(?<![a-z0-9])www\.|(?<![\w@.-])(?:[a-z0-9-]+\.)+[a-z]{2,}"
+    r"(?i)(?:(?<![a-z0-9])[a-z][a-z0-9+.-]{0,15}://|(?<![a-z0-9])www\.|(?<![\w@.-])(?:[\w-]+[.\u3002\uff0e\uff61])+(?:[^\W\d_]{2,}|xn--[a-z0-9-]+)"
     r"(?::[0-9]{1,5})?/)[^\s<>\"]*"
 )
 # A maximal run of host characters; defang_hosts decides in Python whether it is a dotted host.
-_HOST_RUN_RE = re.compile(r"[A-Za-z0-9.-]+")
+_DOT_VARIANTS = "\u3002\uff0e\uff61"
+_HOST_RUN_RE = re.compile(r"[\w.\u3002\uff0e\uff61-]+")
+# A last label that makes a run a host: two or more letters (any script), or a punycode TLD.
+_TLD_RE = re.compile(r"(?i)[^\W\d_]{2,}|xn--[a-z0-9-]+")
 _LINK_WORDS = (
     "reset", "password", "passwd", "verify", "verif", "confirm", "login", "log-in", "signin", "sign-in",
     "token", "magic", "otp", "code=", "auth", "recover",
@@ -837,12 +840,13 @@ def strip_links(text: str, *, every_link: bool) -> str:
 
 def _defang_run(match) -> str:
     run = match.group(0)
-    core = run.strip(".-")
-    labels = core.split(".")
-    if sum(1 for label in labels[:-1] if label) < 1 or not re.fullmatch(r"[A-Za-z]{2,}", labels[-1]):
+    dots = "." + _DOT_VARIANTS
+    core = run.strip(dots + "-_")
+    labels = re.split(f"[{re.escape(dots)}]", core)
+    if sum(1 for label in labels[:-1] if label) < 1 or not _TLD_RE.fullmatch(labels[-1]):
         return run
     start = run.index(core)
-    return run[:start] + core.replace(".", "[.]") + run[start + len(core):]
+    return run[:start] + re.sub(f"[{re.escape(dots)}]", "[.]", core) + run[start + len(core):]
 
 
 def defang_hosts(text: str) -> str:
