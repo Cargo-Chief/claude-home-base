@@ -287,10 +287,68 @@ class CertCacheTest(unittest.TestCase):
         for reply in (FakeResponse(status=500), FakeResponse(certs=[]), FakeResponse(certs={"k": 1}),
                       ConnectionError("down")):
             with self.subTest(reply=reply):
+                self.clock.now += 61
                 self.session.get.side_effect = [reply] if isinstance(reply, Exception) else None
                 self.session.get.return_value = reply
                 with self.assertRaises(gmail_intake.VerifierUnavailable):
                     self.cache.get("k1")
+
+    def test_after_a_failure_it_backs_off_and_raises_at_once(self):
+        self.session.get.side_effect = ConnectionError("down")
+        with self.assertRaises(gmail_intake.VerifierUnavailable):
+            self.cache.get("k1")
+        self.clock.now = 30
+        with self.assertRaises(gmail_intake.VerifierUnavailable):
+            self.cache.get("k1")
+        self.assertEqual(1, self.session.get.call_count)
+        self.clock.now = 61
+        self.session.get.side_effect = None
+        self.session.get.return_value = FakeResponse()
+        self.assertEqual({"k1": "c1"}, self.cache.get("k1"))
+
+    def test_a_failed_refetch_for_an_unknown_kid_keeps_the_fresh_cache(self):
+        self.session.get.return_value = FakeResponse()
+        self.cache.get("k1")
+        self.clock.now = 61
+        self.session.get.side_effect = ConnectionError("down")
+        with self.assertRaises(gmail_intake.VerifierUnavailable):
+            self.cache.get("k-new")
+        self.assertEqual({"k1": "c1"}, self.cache.get("k1"))
+        self.assertEqual(2, self.session.get.call_count)
+
+    def test_a_stale_cached_kid_is_served_during_back_off(self):
+        self.session.get.return_value = FakeResponse(cache_control="max-age=10")
+        self.cache.get("k1")
+        self.clock.now = 70
+        self.session.get.side_effect = ConnectionError("down")
+        with self.assertRaises(gmail_intake.VerifierUnavailable):
+            self.cache.get("k1")
+        self.clock.now = 80
+        self.assertEqual({"k1": "c1"}, self.cache.get("k1"))
+        with self.assertRaises(gmail_intake.VerifierUnavailable):
+            self.cache.get("k-other")
+
+    def test_a_known_kid_is_served_while_a_fetch_is_in_flight(self):
+        self.session.get.return_value = FakeResponse()
+        self.cache.get("k1")
+        self.clock.now = 61
+        entered, release = threading.Event(), threading.Event()
+
+        def slow_get(*args, **kwargs):
+            entered.set()
+            release.wait(5)
+            return FakeResponse({"k1": "c1", "k2": "c2"})
+
+        self.session.get.side_effect = slow_get
+        fetcher = threading.Thread(target=self.cache.get, args=("k2",))
+        fetcher.start()
+        self.assertTrue(entered.wait(5))
+        try:
+            self.assertEqual({"k1": "c1"}, self.cache.get("k1"))
+        finally:
+            release.set()
+            fetcher.join(5)
+        self.assertIn("k2", self.cache.get("k2"))
 
 
 class ReadCappedTest(unittest.TestCase):
@@ -343,7 +401,7 @@ class StoreTest(unittest.TestCase):
         self.store.record_skip("m2", "newsletter", "2026-12-21")
         self.assertEqual(0o600, self.path.stat().st_mode & 0o777)
         saved = json.loads(self.path.read_text())
-        self.assertEqual({"cursor", "watch_expiration_ms", "seen", "threads", "retry", "skips"}, set(saved))
+        self.assertEqual({"cursor", "watch_expiration_ms", "seen", "threads", "retry", "systemic", "skips"}, set(saved))
         self.assertEqual({"thread_id", "key", "attempts", "at", "last"}, set(saved["retry"]["m1"]))
         self.assertEqual({"category", "date", "at"}, set(saved["skips"]["m2"]))
 
@@ -459,6 +517,40 @@ class LinkStripTest(unittest.TestCase):
         self.assertNotIn("account/RESET", out)
         self.assertEqual(2, out.count(gmail_intake.LINK_REMOVED))
 
+    def test_sign_in_and_token_links_go_in_any_form(self):
+        strip = lambda text: gmail_intake.strip_links(text, every_link=False)
+        for link in (
+            "https://app.example.net/a(b)/verify?x='1'",
+            "https://app.example.net/%6C%6F%67%69%6E",
+            "https://app.example.net/%252Fsign-in",
+            "app.example.net/confirm?id=1",
+            "example.net/x?code=123",
+            "https://app.example.net/x?magic=1",
+            "https://app.example.net/OTP",
+            "https://app.example.net/oauth/cb",
+            "https://app.example.net/Recover",
+            "https://app.example.net/x?passwd=1",
+            "https://app.example.net/x?token=[abc]",
+            "ftp://files.example.net/log-in",
+            "https://click.example.net/ls/abc",
+            "https://u123.ct.sendgrid.net/x",
+            "https://links.track.example.net/q",
+        ):
+            with self.subTest(link=link):
+                out = strip(f"before {link} after")
+                self.assertEqual(f"before {gmail_intake.LINK_REMOVED} after", out)
+
+    def test_a_link_ends_only_at_whitespace_angle_brackets_or_a_double_quote(self):
+        out = gmail_intake.strip_links('<a href="https://x.example.net/(reset)">go</a> x', every_link=False)
+        self.assertEqual(f'<a href="{gmail_intake.LINK_REMOVED}">go</a> x', out)
+        self.assertEqual("unsubscribe: https://news.example.net/unsubscribe?u=1",
+                         gmail_intake.strip_links("unsubscribe: https://news.example.net/unsubscribe?u=1",
+                                                  every_link=False))
+        self.assertEqual("see README.md and v1.2 and user@example.net",
+                         gmail_intake.strip_links("see README.md and v1.2 and user@example.net", every_link=True))
+        self.assertEqual(f"go {gmail_intake.LINK_REMOVED} now",
+                         gmail_intake.strip_links("go docs.example.net/guide now", every_link=True))
+
 
 class SenderLookupTest(unittest.TestCase):
     def run_lookup(self, stdout="", code=0, raises=None, command=("/opt/lookup", "--json")):
@@ -476,7 +568,7 @@ class SenderLookupTest(unittest.TestCase):
     def test_a_found_sender_gives_user_account_and_role(self):
         result, calls = self.run_lookup(json.dumps({"user": 12, "account": "A1", "role": "admin", "extra": "x"}))
         self.assertEqual({"found": True, "user": "12", "account": "A1", "role": "admin"}, result)
-        self.assertEqual(["/opt/lookup", "--json", "customer@example.net"], calls[0][0])
+        self.assertEqual(["/opt/lookup", "--json", "--", "customer@example.net"], calls[0][0])
         self.assertEqual({"HOME": "/h"}, calls[0][1]["env"])
 
     def test_not_found_and_every_failure(self):
@@ -488,6 +580,24 @@ class SenderLookupTest(unittest.TestCase):
                        {"command": ()}):
             with self.subTest(kwargs=kwargs):
                 self.assertEqual({"available": False}, self.run_lookup(**kwargs)[0])
+
+    def test_a_bad_address_is_refused_before_anything_runs(self):
+        for address in ("-rf@example.net", "not an address", "a@b.c --x", "customer@example.net\n-x"):
+            with self.subTest(address=address):
+                calls = []
+                result = gmail_intake.run_sender_lookup(("/opt/lookup",), address, env={},
+                                                        run=lambda argv, **kw: calls.append(argv))
+                self.assertEqual({"available": False, "reason": "bad address"}, result)
+                self.assertEqual([], calls)
+
+    def test_output_is_decoded_with_replacement_and_any_exception_is_unavailable(self):
+        result, calls = self.run_lookup(json.dumps({"user": "u", "account": "A1", "role": "r"}))
+        self.assertEqual(("utf-8", "replace"), (calls[0][1]["encoding"], calls[0][1]["errors"]))
+        self.assertEqual("A1", result["account"])
+        for raises in (RuntimeError("odd"), UnicodeDecodeError("utf-8", b"x", 0, 1, "bad"), ValueError("x")):
+            with self.subTest(raises=type(raises).__name__):
+                self.assertEqual({"available": False}, self.run_lookup(raises=raises)[0])
+        self.assertEqual({"available": False}, self.run_lookup("\ufffd{not json")[0])
 
     def test_the_command_comes_from_the_env(self):
         self.assertEqual(("/opt/lookup", "--mode", "c4"), config(GMAIL_SENDER_LOOKUP="/opt/lookup --mode c4").sender_lookup)
@@ -544,6 +654,21 @@ class CheckingTurnTest(unittest.TestCase):
         with self.assertRaises(cargo_chief_safety.SafetyError):
             cargo_chief_safety.build_intake_check_command("gpt-5", "high")
 
+    def test_a_style_path_that_is_not_a_regular_file_gives_no_rules_and_logs_once(self):
+        with tempfile.TemporaryDirectory() as temp:
+            fifo = Path(temp) / "fifo"
+            os.mkfifo(fifo)
+            gmail_intake._style_problem_logged = False
+            with self.assertLogs("gmail_intake", level="WARNING") as logs:
+                self.assertEqual("", gmail_intake.load_style_rules({"GMAIL_CHECK_STYLE_FILE": str(fifo)}))
+                self.assertEqual("", gmail_intake.load_style_rules({"GMAIL_CHECK_STYLE_FILE": temp}))
+                logging.getLogger("gmail_intake").warning("end")
+            self.assertEqual(2, len(logs.output))
+            big = Path(temp) / "big.md"
+            big.write_bytes(b"x" * (gmail_intake.MAX_STYLE_BYTES + 100))
+            rules = gmail_intake.load_style_rules({"GMAIL_CHECK_STYLE_FILE": str(big)})
+            self.assertEqual(gmail_intake.MAX_STYLE_BYTES, rules.count("x"))
+
     def test_style_rules_come_from_an_optional_file(self):
         self.assertEqual("", gmail_intake.load_style_rules({}))
         self.assertEqual("", gmail_intake.load_style_rules({"GMAIL_CHECK_STYLE_FILE": "/nonexistent/SKILL.md"}))
@@ -574,6 +699,48 @@ class CheckingTurnTest(unittest.TestCase):
         ):
             with self.subTest(stdout=stdout[-70:]):
                 self.assertIsNone(parse(stdout))
+
+    def test_the_verdict_is_confirmed_only_for_one_dmarc_pass_for_the_sender_domain(self):
+        ok = gmail_intake.confirmed_verdict
+        self.assertTrue(ok("mx.google.com; dmarc=pass header.from=example.net", "a@example.net"))
+        self.assertTrue(ok("mx.google.com; dkim=pass header.i=@example.net; spf=pass smtp.mailfrom=x; "
+                           "dmarc=pass (p=NONE sp=NONE dis=NONE) header.from=Example.NET", "a@example.net"))
+        for verdict, address in (
+            ("none", "a@example.net"),
+            ("mx.google.com; dmarc=fail header.from=example.net", "a@example.net"),
+            ("mx.google.com; dmarc=pass header.from=example.org", "a@example.net"),
+            ("mx.google.com; dmarc=pass header.from=sub.example.net", "a@example.net"),
+            ("mx.google.com; dmarc=pass", "a@example.net"),
+            ("mx.google.com; dmarc=passed header.from=example.net", "a@example.net"),
+            ("mx.google.com; dmarc=pass header.from=example.net; dmarc=fail header.from=example.net",
+             "a@example.net"),
+            ("dmarc=pass header.from=example.net", "a@example.net"),
+            ("mx.google.com; dkim=pass header.from=example.net", "a@example.net"),
+            ("mx.google.com; dmarc=pass header.from=example.net", ""),
+        ):
+            with self.subTest(verdict=verdict, address=address):
+                self.assertFalse(ok(verdict, address))
+
+    def test_the_prompt_says_the_harness_confirms_and_downgrades(self):
+        prompt = gmail_intake.INTAKE_CHECK_PROMPT
+        for needle in ("dmarc_pass_for_sender_domain", '"reason": "unverified"', "turns a draft for any other "
+                       "sender into an ask", "removes every link"):
+            self.assertIn(needle, prompt)
+
+    def test_a_finished_turn_is_sorted_into_limit_systemic_or_decision(self):
+        limit = lambda text: text.startswith("You've hit your limit")
+        sort = lambda code, stdout: gmail_intake.classify_check_output(code, stdout, limit)
+        line = result_line(action="ask", category="support", text="Q")
+        self.assertEqual(("limit", "You've hit your limit"),
+                         sort(1, claude_json("You've hit your limit", is_error=True)))
+        self.assertEqual(("unavailable", "error_result"), sort(1, claude_json("API Error: 500", is_error=True)))
+        self.assertEqual(("unavailable", "error_result"), sort(0, claude_json(line, is_error=True)))
+        self.assertEqual(("unavailable", "exit_2"), sort(2, ""))
+        self.assertEqual(("unavailable", "signal_9"), sort(-9, ""))
+        self.assertEqual(("decision", decision("ask", "Q")), sort(0, claude_json(line)))
+        self.assertEqual(("decision", None), sort(0, claude_json("no marker")))
+        self.assertEqual(("decision", None), sort(0, "not json"))
+        self.assertEqual("unknown", gmail_intake.CheckUnavailable("Bad Kind!").kind)
 
     def test_posts_mask_slack_controls_and_name_the_gmail_message(self):
         decision = gmail_intake.IntakeDecision("ask", "support", "<!channel> <!here> <@U123> & <https://x|y>")
@@ -626,16 +793,28 @@ class WorkerTest(unittest.TestCase):
                 raise outcome
             return outcome
 
-        def post_ticket(text, thread_ts, gmail_id):
+        def post_ticket(text, thread_ts, gmail_id, posted):
             self.ts += 1
             self.tickets.append((text, thread_ts, gmail_id))
-            return thread_ts or f"{self.ts}.0"
+            ts = thread_ts or f"{self.ts}.0"
+            posted(ts)
+            return ts
+
+        def post_dm(text, posted):
+            self.dms.append(text)
+            posted("")
+
+        self.limit = None
+        self.lookups = []
+
+        def lookup_sender(address):
+            self.lookups.append(address)
+            return {"found": True, "user": "u1", "account": "A1", "role": "admin"}
 
         self.worker = IntakeWorker(
             config(GMAIL_STRIP_LINKS_FROM="notify@example.org"), self.store, run_service=run_service,
             alert=self.alerts.append, room_ok=lambda: self.room, check=check, post_ticket=post_ticket,
-            post_dm=self.dms.append, lookup_sender=lambda address: {"found": True, "user": "u1", "account": "A1",
-                                                                     "role": "admin"},
+            post_dm=post_dm, lookup_sender=lookup_sender, limit_wait=lambda: self.limit,
             on_no_cursor=lambda: self.nudges.append(1), audit=lambda *args: self.audits.append(args), clock=self.mono,
         )
 
@@ -749,12 +928,85 @@ class WorkerTest(unittest.TestCase):
                          self.store.read()["skips"])
         self.assertEqual({}, self.store.read()["threads"])
 
-    def test_mail_from_its_own_address_is_skipped_unread(self):
+    def test_mail_claiming_its_own_address_is_reported_privately_unread(self):
         self.start()
         self.history([message(sender=ADDRESS.upper())])
         self.worker.process(300)
         self.assertEqual(([], 1), (self.checked, len(self.calls)))
+        self.assertEqual([f"{gmail_intake.OWN_ADDRESS_TEXT}\n\ngmail: m1"], self.dms)
+        self.assertEqual({"m1": {"category": "own-address", "date": "2026-12-21", "at": self.wall.now}},
+                         self.store.read()["skips"])
         self.assertEqual(200, self.store.read()["cursor"])
+        # Seen once: a re-read of the same history posts nothing more.
+        self.history([message(sender=ADDRESS)], history_id="250")
+        self.worker.process(400)
+        self.assertEqual(1, len(self.dms))
+
+    def test_a_retry_whose_fetched_sender_is_its_own_address_is_reported_without_a_turn(self):
+        self.start()
+        self.get_body["m1"] = (0, get_output(sender=f"Me <{ADDRESS}>"))
+        self.history([message(sender="")])
+        self.worker.process(300)
+        self.assertEqual([], self.checked)
+        self.assertEqual([f"{gmail_intake.OWN_ADDRESS_TEXT}\n\ngmail: m1"], self.dms)
+
+    def test_an_unconfirmed_sender_gets_no_lookup_no_reads_and_no_draft(self):
+        self.start()
+        cases = {
+            "m1": get_output(verdict="none"),
+            "m2": get_output(verdict="mx.google.com; dmarc=pass header.from=other.example"),
+            "m3": get_output(sender="Customer <someone-else@example.net>"),
+        }
+        for gmail_id, output in cases.items():
+            self.get_body[gmail_id] = (0, output)
+            self.decisions[gmail_id] = decision("draft", "Draft reply for you")
+        self.history([message(gmail_id, f"t{gmail_id}", message_id=f"<{gmail_id}@example.net>") for gmail_id in cases])
+        self.worker.process(300)
+        self.assertEqual([], self.lookups)
+        for data in self.checked:
+            self.assertEqual({"available": False, "reason": "unverified"}, data["sender"])
+            self.assertEqual({}, data["account_reads"])
+            self.assertFalse(data["authentication"]["dmarc_pass_for_sender_domain"])
+        expected = gmail_intake.post_text(
+            decision("ask", gmail_intake.UNCONFIRMED_PREFIX + "\nDraft reply for you"), "m1")
+        self.assertEqual(expected, self.tickets[0][0])
+        self.assertEqual(3, len(self.tickets))
+
+    def test_a_confirmed_sender_keeps_a_draft_only_when_found(self):
+        self.start()
+        self.decisions["m1"] = decision("draft", "Draft reply")
+        self.history([message("m1", "t1")])
+        self.worker.process(300)
+        self.assertEqual(["customer@example.net"], self.lookups)
+        self.assertTrue(self.checked[0]["authentication"]["dmarc_pass_for_sender_domain"])
+        self.assertEqual(gmail_intake.post_text(decision("draft", "Draft reply"), "m1"), self.tickets[0][0])
+        self.worker.lookup_sender = lambda address: {"found": False}
+        self.decisions["m2"] = decision("draft", "Draft reply")
+        self.history([message("m2", "t2", message_id="<m2@example.net>")], history_id="250")
+        self.worker.process(400)
+        self.assertTrue(self.tickets[1][0].startswith(gmail_intake.UNCONFIRMED_PREFIX))
+
+    def test_a_failing_sender_lookup_never_fails_the_message(self):
+        self.start()
+
+        def broken(address):
+            raise RuntimeError("lookup down")
+
+        self.worker.lookup_sender = broken
+        self.history([message("m1")])
+        self.worker.process(300)
+        self.assertEqual({"available": False}, self.checked[0]["sender"])
+        self.assertEqual(1, len(self.tickets))
+
+    def test_no_link_from_any_source_is_posted(self):
+        self.start()
+        self.decisions["m1"] = decision("ask", "See https://docs.example.net/guide and example.net/a")
+        self.decisions["m2"] = decision("dm", "Check www.example.net")
+        self.history([message("m1", "t1"), message("m2", "t2", message_id="<m2@example.net>")])
+        self.worker.process(300)
+        posted = self.tickets[0][0] + self.dms[0]
+        self.assertNotIn("example.net", posted.replace("gmail:", ""))
+        self.assertEqual(3, posted.count(gmail_intake.LINK_REMOVED))
 
     def test_the_same_message_twice_is_checked_once(self):
         self.start()
@@ -807,33 +1059,85 @@ class WorkerTest(unittest.TestCase):
         # The retry rebuilt the sender from the email itself.
         self.assertEqual("customer@example.net", self.checked[-1]["from_address"])
 
-    def test_a_limit_pause_costs_no_attempt_and_skips_the_rest_of_the_pass(self):
+    def test_a_limit_pause_mid_pass_stops_it_with_the_cursor_held_and_no_attempt(self):
         self.start()
         self.decisions["m1"] = gmail_intake.CHECK_PAUSED
         self.history([message("m1", "t1"), message("m2", "t2", message_id="<x@example.net>")])
-        self.worker.process(300)
-        retry = self.store.read()["retry"]
-        self.assertEqual({"m1": 0, "m2": 0}, {key: entry["attempts"] for key, entry in retry.items()})
+        self.assertEqual("limit_paused", self.worker.process(300))
+        self.assertEqual({}, self.store.read()["retry"])
         self.assertEqual(1, len(self.checked), "the second message was not fetched or checked")
+        self.assertEqual(150, self.store.read()["cursor"])
+        self.assertEqual(gmail_intake.RETRY_DELAY, self.worker._due)
+        self.assertEqual([], self.alerts)
+        # Once the pause ends the same messages are checked from the held cursor.
+        del self.decisions["m1"]
+        self.history([message("m1", "t1"), message("m2", "t2", message_id="<x@example.net>")])
+        self.assertEqual("processed", self.worker.process(None))
+        self.assertEqual(["m1", "m1", "m2"], [data["gmail_id"] for data in self.checked])
         self.assertEqual(200, self.store.read()["cursor"])
 
-    def test_a_message_left_mid_post_is_never_posted_again(self):
+    def test_while_paused_a_pass_checks_nothing_and_comes_back_at_the_reset(self):
         self.start()
+        self.limit = 1234.0
+        self.assertEqual("limit_paused", self.worker.process(300))
+        self.assertEqual(([], []), (self.calls, self.checked))
+        self.assertEqual(1234.0, self.worker._due)
+        self.limit = 0.0
+        self.worker._due = None
+        self.worker.process(300)
+        self.assertEqual(gmail_intake.RETRY_DELAY, self.worker._due)
 
-        def failing_post(text, thread_ts, gmail_id):
+    def test_a_post_failing_before_slack_has_it_is_an_ordinary_failed_attempt(self):
+        self.start()
+        original = self.worker.post_ticket
+
+        def failing_post(text, thread_ts, gmail_id, posted):
             raise RuntimeError("slack down")
 
         self.worker.post_ticket = failing_post
         self.history([message("m1", "t1")])
         self.worker.process(300)
         self.assertEqual(1, self.store.read()["retry"]["m1"]["attempts"])
-        self.worker.post_ticket = lambda *args: self.tickets.append(args) or "9.9"
+        self.assertIsNone(self.store.dedup_state(dedup_key(KEY, message("m1"))))
+        self.worker.post_ticket = original
         self.wall.now += gmail_intake.RETRY_DELAY
         self.history([], history_id="210")
         self.worker.process(None)
-        self.assertEqual([], self.tickets)
+        self.assertEqual(["m1"], [ticket[2] for ticket in self.tickets])
         self.assertEqual({}, self.store.read()["retry"])
-        self.assertEqual([gmail_intake.UNSURE_ALERT.format(count=1)], self.alerts)
+        self.assertEqual({"t1"}, set(self.store.read()["threads"]))
+        self.assertEqual([], self.alerts)
+
+    def test_a_failure_after_the_first_message_is_done_mapped_and_alerted_not_retried(self):
+        self.start()
+
+        def partial_post(text, thread_ts, gmail_id, posted):
+            posted("7.7")
+            raise RuntimeError("second chunk failed")
+
+        self.worker.post_ticket = partial_post
+        self.history([message("m1", "t1")])
+        self.worker.process(300)
+        self.assertEqual({}, self.store.read()["retry"])
+        self.assertEqual("done", self.store.dedup_state(dedup_key(KEY, message("m1"))))
+        self.assertEqual("7.7", self.store.thread_for("t1", CHANNEL))
+        self.assertEqual([gmail_intake.PARTIAL_ALERT.format(count=1)], self.alerts)
+        self.assertIn("partial", self.outcomes())
+        self.assertEqual(200, self.store.read()["cursor"])
+
+    def test_a_partial_dm_is_done_and_alerted(self):
+        self.start()
+
+        def partial_dm(text, posted):
+            posted("")
+            raise RuntimeError("second chunk failed")
+
+        self.worker.post_dm = partial_dm
+        self.decisions["m1"] = decision("dm", "note")
+        self.history([message("m1", "t1")])
+        self.worker.process(300)
+        self.assertEqual(({}, [gmail_intake.PARTIAL_ALERT.format(count=1)]),
+                         (self.store.read()["retry"], self.alerts))
 
     def test_a_crash_mid_post_is_found_on_the_re_read(self):
         self.start()
@@ -897,6 +1201,198 @@ class WorkerTest(unittest.TestCase):
         runner.join(5)
         self.assertEqual([9, None], seen)
 
+    def test_a_systemic_check_failure_stops_the_pass_with_no_attempt_and_the_cursor_held(self):
+        for kind in ("spawn_failed", "timeout", "exit_1", "error_result", "room_policy"):
+            with self.subTest(kind=kind):
+                self.setUp()
+                self.start()
+                self.decisions["m1"] = gmail_intake.CheckUnavailable(kind)
+                self.history([message("m1", "t1"), message("m2", "t2", message_id="<x@example.net>")])
+                self.assertEqual("systemic", self.worker.process(300))
+                self.assertEqual(({}, 150), (self.store.read()["retry"], self.store.read()["cursor"]))
+                self.assertEqual(["m1"], [data["gmail_id"] for data in self.checked])
+                self.assertEqual([gmail_intake.PAUSED_ALERT.format(kind=kind)], self.alerts)
+                self.assertEqual(gmail_intake.RETRY_DELAY, self.worker._due)
+                self.assertIsNone(self.store.dedup_state(dedup_key(KEY, message("m1"))))
+                # A second systemic pass inside the hour alerts no more.
+                self.history([message("m1", "t1")])
+                self.worker.process(None)
+                self.assertEqual(1, len(self.alerts))
+
+    def test_a_message_that_keeps_failing_systemically_stops_blocking_the_cursor(self):
+        self.start()
+        self.decisions["m1"] = gmail_intake.CheckUnavailable("timeout")
+        batch = [message("m1", "t1"), message("m2", "t2", message_id="<x@example.net>")]
+        for _ in range(gmail_intake.MAX_SYSTEMIC_PER_MESSAGE - 1):
+            self.history(batch)
+            self.assertEqual("systemic", self.worker.process(None))
+            self.assertEqual(({}, 150), (self.store.read()["retry"], self.store.read()["cursor"]))
+        self.history(batch)
+        self.assertEqual("processed", self.worker.process(None))
+        self.assertEqual(200, self.store.read()["cursor"])
+        self.assertEqual(1, self.store.read()["retry"]["m1"]["attempts"])
+        self.assertEqual({}, self.store.read()["systemic"])
+        self.assertEqual(["m2"], [ticket[2] for ticket in self.tickets])
+        # On the retry list the bound applies again, so the poisoned retry is given up in the end.
+        for _ in range(2 * gmail_intake.MAX_SYSTEMIC_PER_MESSAGE):
+            self.wall.now += gmail_intake.RETRY_DELAY
+            self.history([], history_id="210")
+            self.worker.process(None)
+        self.assertEqual({}, self.store.read()["retry"])
+        self.assertIn(gmail_intake.GAVE_UP_ALERT.format(count=1), self.alerts)
+
+    def test_failures_an_email_cannot_cause_are_never_bounded(self):
+        for kind in ("room_policy", "spawn_failed", "get_exit_1"):
+            with self.subTest(kind=kind):
+                self.setUp()
+                self.start()
+                self.decisions["m1"] = gmail_intake.CheckUnavailable(kind)
+                for _ in range(gmail_intake.MAX_SYSTEMIC_PER_MESSAGE + 2):
+                    self.history([message("m1", "t1")])
+                    self.assertEqual("systemic", self.worker.process(None))
+                self.assertEqual(({}, 150, {}), (self.store.read()["retry"], self.store.read()["cursor"],
+                                                 self.store.read()["systemic"]))
+
+    def test_a_systemic_failure_on_a_retry_leaves_its_attempts_alone(self):
+        self.start()
+        self.decisions["m1"] = None
+        self.history([message("m1", "t1")])
+        self.worker.process(300)
+        self.assertEqual(1, self.store.read()["retry"]["m1"]["attempts"])
+        self.decisions["m1"] = gmail_intake.CheckUnavailable("timeout")
+        self.wall.now += gmail_intake.RETRY_DELAY
+        self.history([], history_id="210")
+        self.assertEqual("systemic", self.worker.process(None))
+        self.assertEqual(1, self.store.read()["retry"]["m1"]["attempts"])
+
+    def test_a_get_failure_is_systemic_and_a_deleted_message_is_skipped_as_gone(self):
+        for reply, kind in (((1, ""), "get_exit_1"), (subprocess.TimeoutExpired("gmail", 60), "get_timeout"),
+                            (OSError("missing"), "get_spawn_failed")):
+            with self.subTest(kind=kind):
+                self.setUp()
+                self.start()
+                self.get_body["m1"] = reply
+                self.history([message("m1", "t1")])
+                self.assertEqual("systemic", self.worker.process(300))
+                self.assertEqual(({}, 150), (self.store.read()["retry"], self.store.read()["cursor"]))
+                self.assertEqual([gmail_intake.PAUSED_ALERT.format(kind=kind)], self.alerts)
+        self.setUp()
+        self.start()
+        self.get_body["m1"] = (gmail_intake.NOT_FOUND_EXIT, "")
+        self.history([message("m1", "t1")])
+        self.assertEqual("processed", self.worker.process(300))
+        self.assertEqual({"m1": {"category": "gone", "date": "2026-12-21", "at": self.wall.now}},
+                         self.store.read()["skips"])
+        self.assertEqual(([], [], {}), (self.alerts, self.checked, self.store.read()["retry"]))
+        self.assertEqual(200, self.store.read()["cursor"])
+
+    def test_unparseable_get_output_is_message_specific(self):
+        self.start()
+        self.get_body["m1"] = (0, "garbage")
+        self.history([message("m1", "t1")])
+        self.assertEqual("processed", self.worker.process(300))
+        self.assertEqual(1, self.store.read()["retry"]["m1"]["attempts"])
+
+    def test_new_history_is_checked_before_retries(self):
+        self.start()
+        self.decisions["m1"] = None
+        self.history([message("m1", "t1")])
+        self.worker.process(300)
+        del self.decisions["m1"]
+        self.wall.now += gmail_intake.RETRY_DELAY
+        self.history([message("m2", "t2", message_id="<m2@example.net>")], history_id="250")
+        self.worker.process(400)
+        self.assertEqual(["m1", "m2", "m1"], [data["gmail_id"] for data in self.checked])
+
+    def test_the_hourly_cap_stops_the_pass_alerts_once_and_resumes_next_hour(self):
+        self.worker.config = config(GMAIL_CHECK_HOURLY_CAP="2")
+        self.start()
+        batch = [message(f"m{n}", f"t{n}", message_id=f"<{n}@example.net>") for n in range(1, 6)]
+        self.history(batch)
+        self.assertEqual("capped", self.worker.process(300))
+        self.assertEqual(["m1", "m2"], [data["gmail_id"] for data in self.checked])
+        self.assertEqual(150, self.store.read()["cursor"])
+        self.assertEqual({}, self.store.read()["retry"])
+        self.assertEqual([gmail_intake.CAP_ALERT.format(cap=2, count=3)], self.alerts)
+        self.assertEqual(3600, self.worker._due)
+        self.mono.now += 600
+        self.history(batch)
+        self.assertEqual("capped", self.worker.process(None))
+        self.assertEqual(2, len(self.checked))
+        self.assertEqual(1, len(self.alerts), "one alert per hour")
+        self.mono.now = 3600
+        self.history(batch)
+        self.assertEqual("capped", self.worker.process(None))
+        self.assertEqual(["m1", "m2", "m3", "m4"], [data["gmail_id"] for data in self.checked])
+        self.assertEqual(2, len(self.alerts))
+        self.mono.now = 7200
+        self.history(batch)
+        self.assertEqual("processed", self.worker.process(None))
+        self.assertEqual(5, len(self.checked))
+        self.assertEqual(200, self.store.read()["cursor"])
+
+    def test_the_cap_comes_from_the_env(self):
+        self.assertEqual(60, config().check_hourly_cap)
+        self.assertEqual(5, config(GMAIL_CHECK_HOURLY_CAP="5").check_hourly_cap)
+        for bad in ("0", "-1", "x", "1.5", "10001"):
+            self.assertIsNone(load_config({**ENV, "GMAIL_CHECK_HOURLY_CAP": bad})[0])
+
+    def test_the_worker_runs_a_pass_at_start(self):
+        seen = []
+        self.worker.process = seen.append
+        stop = threading.Event()
+        runner = threading.Thread(target=self.worker.run, args=(stop,))
+        runner.start()
+        for _ in range(200):
+            if seen:
+                break
+            stop.wait(0.01)
+        stop.set()
+        runner.join(5)
+        self.assertEqual([None], seen)
+
+    def test_expired_history_still_runs_and_schedules_retries(self):
+        self.start()
+        self.decisions["m1"] = None
+        self.history([message("m1", "t1")])
+        self.worker.process(300)
+        self.worker._due = None
+        self.wall.now += gmail_intake.RETRY_DELAY
+        self.replies.append((4, json.dumps({"error": "history_expired"})))
+        self.replies.append((0, json.dumps({"email": ADDRESS, "history_id": "900"})))
+        self.assertEqual("history_expired", self.worker.process(None))
+        self.assertEqual(2, self.store.read()["retry"]["m1"]["attempts"])
+        self.assertEqual(gmail_intake.RETRY_DELAY, self.worker._due)
+
+    def test_a_retry_dropped_by_expiry_is_counted_as_given_up(self):
+        self.start()
+        self.decisions["m1"] = None
+        self.history([message("m1", "t1")])
+        self.worker.process(300)
+        self.wall.now += ENTRY_TTL_SECONDS + 1
+        self.history([], history_id="300")
+        self.worker.process(None)
+        self.assertEqual({}, self.store.read()["retry"])
+        self.assertEqual([gmail_intake.GAVE_UP_ALERT.format(count=1)], self.alerts)
+        self.mono.now += gmail_intake.FAILURE_ALERT_INTERVAL
+        self.history([], history_id="310")
+        self.worker.process(None)
+        self.assertEqual(1, len(self.alerts), "counted once")
+
+    def test_a_held_count_schedules_a_pass_for_when_it_may_be_sent(self):
+        self.start()
+        self.worker.unsure_alert.add()
+        self.assertEqual(1, len(self.alerts))
+        self.worker._due = None
+        self.mono.now = 100
+        self.worker.unsure_alert.add()
+        self.assertEqual(1, len(self.alerts))
+        self.assertEqual(100 + gmail_intake.FAILURE_ALERT_INTERVAL - 100, self.worker._due)
+        self.mono.now = gmail_intake.FAILURE_ALERT_INTERVAL
+        self.history([], history_id="210")
+        self.worker.process(None)
+        self.assertEqual([gmail_intake.UNSURE_ALERT.format(count=1)] * 2, self.alerts)
+
     def test_a_sender_lookup_left_unset_is_unavailable(self):
         self.start()
         self.worker.lookup_sender = IntakeWorker(config(), self.store, run_service=None, alert=None, room_ok=None,
@@ -944,6 +1440,20 @@ class RenewerTest(unittest.TestCase):
         self.assertEqual("renewed", self.renewer.tick())
         self.assertEqual(500, self.store.read()["cursor"])
 
+    def test_a_set_or_renewed_watch_starts_a_worker_pass(self):
+        passes = []
+        self.renewer.on_renewed = lambda: passes.append(1)
+        self.store.set_watch(self.now_ms + 49 * 3600_000, 500)
+        self.renewer.tick()
+        self.assertEqual([], passes)
+        self.now_ms += 2 * 3600_000
+        self.watch_ok(self.now_ms + 7 * 86400_000)
+        self.renewer.tick()
+        self.assertEqual([1], passes)
+        self.replies.append((1, ""))
+        self.renewer.tick()
+        self.assertEqual([1], passes)
+
     def test_a_fresh_watch_with_no_cursor_is_renewed(self):
         self.store.set_watch(self.now_ms + 49 * 3600_000, None)
         self.watch_ok(self.now_ms + 7 * 86400_000)
@@ -982,15 +1492,29 @@ class RenewerTest(unittest.TestCase):
 
 
 class ServiceRunTest(unittest.TestCase):
-    def test_the_script_gets_a_minimal_environment_and_its_stderr_is_dropped(self):
+    def test_the_script_gets_a_minimal_environment_and_its_stderr_is_never_returned(self):
         env = gmail_intake.service_env({"HOME": "/h", "PATH": "/bin", "SLACK_BOT_TOKEN": "x", "GMAIL_ENV_FILE": "/e"})
         self.assertEqual({"HOME": "/h", "PATH": "/bin", "GMAIL_ENV_FILE": "/e"}, env)
         with mock.patch.object(gmail_intake.subprocess, "run") as run:
-            run.return_value = mock.MagicMock(returncode=0, stdout="{}")
+            run.return_value = mock.MagicMock(returncode=0, stdout="{}", stderr="detail")
             self.assertEqual((0, "{}"), gmail_intake.run_service_script("/py", Path("/s.py"), ["history"], env=env))
         kwargs = run.call_args.kwargs
         self.assertEqual(["/py", "/s.py", "history"], run.call_args.args[0])
-        self.assertEqual((subprocess.DEVNULL, 60, env), (kwargs["stderr"], kwargs["timeout"], kwargs["env"]))
+        self.assertEqual((subprocess.PIPE, 60, env), (kwargs["stderr"], kwargs["timeout"], kwargs["env"]))
+        self.assertEqual(("utf-8", "replace"), (kwargs["encoding"], kwargs["errors"]))
+
+    def test_only_a_get_the_script_reports_as_404_is_not_found(self):
+        def run_with(args, code, stderr):
+            with mock.patch.object(gmail_intake.subprocess, "run") as run:
+                run.return_value = mock.MagicMock(returncode=code, stdout="", stderr=stderr)
+                return gmail_intake.run_service_script("/py", Path("/s.py"), args, env={})[0]
+
+        gone = "message failed: HTTP 404 {'error': 'notFound'}\n"
+        self.assertEqual(gmail_intake.NOT_FOUND_EXIT, run_with(["get", "m1"], 1, gone))
+        self.assertEqual(1, run_with(["get", "m1"], 1, "message failed: HTTP 500 x\n"))
+        self.assertEqual(1, run_with(["get", "m1"], 1, "message body failed: HTTP 404 x\n"))
+        self.assertEqual(1, run_with(["get", "m1"], 1, "token refresh failed: HTTP 404 x\n"))
+        self.assertEqual(1, run_with(["history", "--start", "1"], 1, gone))
 
 
 class SupportRoomExceptionTest(unittest.TestCase):

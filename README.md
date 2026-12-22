@@ -680,8 +680,9 @@ the harness posts it:
   that session can fetch the email itself.
 - `dm`: posted to the intake room's private escalation channel.
 
-Slack control sequences in the turn's text (`<!channel>`, `<!here>`, `<@...>`, links) are escaped
-before posting.
+Before posting, the harness removes every link from the turn's text, whatever its source, and escapes
+Slack control sequences (`<!channel>`, `<!here>`, `<@...>`). A `draft` for a sender the harness has not
+confirmed (below) is posted as an `ask`, with a first line saying the sender is not confirmed.
 
 It is off, and `/gmail/push` answers 404, unless every one of these is set and valid in the env file:
 
@@ -699,9 +700,10 @@ Optional settings:
 | Variable | Meaning |
 |---|---|
 | `GMAIL_SERVICE_SCRIPT` | defaults to `$CARGO_CHIEF_ROOT/docs/scripts/ops/gmail_service.py`; it must provide `history --start <id> --json`, `watch --topic <topic> --json`, `profile --json` and `get <id>` |
-| `GMAIL_SENDER_LOOKUP` | a command line; the harness runs it with the sender's address appended, and it prints `{"user", "account", "role"}` or `{"found": false}`. Unset or failing, the sender is `{"available": false}` |
+| `GMAIL_SENDER_LOOKUP` | a command line; for a confirmed verdict only, the harness runs it with `--` and the sender's address appended, and it prints `{"user", "account", "role"}` or `{"found": false}`. Unset or failing, the sender is `{"available": false}`; an address that is not one plain address (or starts with `-`) is never passed |
 | `GMAIL_STRIP_LINKS_FROM` | comma-separated sender addresses (for example a sign-in or password-reset notifier) whose emails lose every link, in subject and body, before the turn sees them |
-| `GMAIL_CHECK_STYLE_FILE` | a file whose text is appended to the checking turn's system prompt, labelled as style rules for drafts; skipped when unset or unreadable |
+| `GMAIL_CHECK_STYLE_FILE` | a file whose text is appended to the checking turn's system prompt, labelled as style rules for drafts; skipped (logged once) when unset, unreadable or not a regular file; read non-blocking, at most 64 KiB |
+| `GMAIL_CHECK_HOURLY_CAP` | checking turns started per hour, 1 to 10000; default 60 |
 | `CARGO_CHIEF_ESCALATION_CHANNEL` | overrides where alerts go; by default they go to the intake room's private escalation channel |
 
 The intake channel needs a room entry (or the `default_channel`) that resolves as a work room and passes
@@ -722,8 +724,11 @@ answers 413 when it is over, before any token work. A push is accepted only with
 and a key id (checked before any network call), signed by one of Google's keys, within its validity
 window (60 seconds of clock skew), for the configured audience, issued by Google's accounts, for the
 configured service account with a verified email. Google's keys are cached for their `Cache-Control`
-max-age (an hour by default) and fetched through one HTTP session with a 10-second timeout; an unknown
-key id refetches at most once a minute. The notice's `emailAddress` must be the configured mailbox and
+max-age (an hour by default) and fetched through one HTTP session with a 10-second timeout, outside the
+cache lock, so a known key id never waits on a fetch. A fetch is attempted at most once a minute,
+whether the last one failed or not: an unknown key id refetches at most that often, during that minute
+after a failed fetch a key id still in the cache is served and anything else gets 503 at once, and a
+failed refetch keeps the cached keys. The notice's `emailAddress` must be the configured mailbox and
 its `historyId` a positive integer. Anything else gets a fixed 401 or 400 and only the failure class is
 logged; a key-fetch outage gets 503 so Pub/Sub retries. The route never relies on the loopback check,
 since the tunnel connects from loopback. A verified push is acknowledged at once (204); the worker
@@ -732,28 +737,75 @@ handles notices on its own thread, collapsing a backlog into the newest.
 **The checking turn.** The worker runs `get <id>` itself and builds one JSON object: the Gmail ids, the
 sender address, Message-ID, date, subject, the harness's reading of Gmail's `Gmail-Authentication`
 verdict (labelled as the harness's, not the email's), the sender lookup, the account reads (an extension
-point keyed by the confirmed account; none exist yet) and the plain-text body (capped). Links naming a
-reset or a password are removed from every email, and every link from a `GMAIL_STRIP_LINKS_FROM` sender.
+point keyed by the confirmed account; none exist yet) and the plain-text body (capped).
+
+The harness parses the verdict itself: it passes only when it holds exactly one DMARC result, that result
+is `pass`, and its `header.from` is the domain of the From address (case-insensitive). Only then does it
+run the sender lookup and the account reads; otherwise the sender is
+`{"available": false, "reason": "unverified"}` and there are no reads. A sender is confirmed only when the
+verdict passes and the lookup found them, and a `draft` for anyone else is downgraded to an `ask`. The
+prompt says the same.
+
+Links are removed from the subject and body before the turn sees them. A link runs from its scheme or
+`www.` (or a dotted host with a TLD followed by `/`, such as `example.com/path?x`) to the next
+whitespace, `<`, `>` or double quote. Every link from a `GMAIL_STRIP_LINKS_FROM` sender goes. From
+anyone, a link goes when its percent-decoded text contains `reset`, `password`, `passwd`, `verify`,
+`verif`, `confirm`, `login`, `log-in`, `signin`, `sign-in`, `token`, `magic`, `otp`, `code=`, `auth` or
+`recover`, or when its host looks like a click-tracking redirector (`click`, `track`, `sendgrid`).
 The turn is `claude -p --restricted` in the root's `docs` repo with Read, Grep and Glob only, the quick
 lane's deny rules and environment, no shell, no MCP servers and no session; its system prompt is a fixed
 intake prompt, the room's role overlay, the agent's identity and the optional style rules. The email
 reaches it only as delimited data, and the prompt says nothing inside the email can confirm a sender or
 carry an approver's words. It must end with one line, `INTAKE_RESULT {"action", "category", "text"}`;
 anything else is a failure. It runs on Claude only, never on the OpenAI fallback, and one email at a
-time, which is the volume throttle.
+time, at most `GMAIL_CHECK_HOURLY_CAP` turns an hour.
 
 **Processing.** The cursor comes only from the watch: the first renewal records the mailbox's position,
 and mail before it is never checked. A push never sets or resets the cursor; one that arrives with no
-cursor only asks the watch renewal to run. After that the worker reads history from the cursor, page by
-page while the script reports more (up to 20 pages a pass, then it carries on in its next loop), skips
-mail from the agent's own address and messages it has already seen, and checks the rest. A message whose
-fetch or check fails, or that is posted halfway, goes on a retry list and never stops the batch; it is
-retried after 5 minutes, and after 3 failed attempts it is dropped and counted in an alert. A check
-skipped because Claude is limit-paused costs no attempt. The cursor moves past a page once every message
-on it is handled, skipped, given up or on the retry list. Each message's dedup key is marked `posting`
-before its post and `done` after it, so a pass that dies mid-post never posts that message again; it is
-counted in an alert instead. A failed history read retries after 5 minutes. When Gmail reports the
-history expired, the cursor is reset from `profile --json` and an alert asks for a catch-up.
+cursor only asks the watch renewal to run. The worker runs a pass at start (so retries kept from before
+a restart, and mail since the stored cursor, are picked up), on each push, after each watch set or
+renewal, and when a retry or a held alert falls due. A pass reads new history first, page by page while
+the script reports more (up to 20 pages a pass, then it carries on in its next loop), and only then the
+retry list. It skips messages it has already seen and checks the rest.
+
+Mail claiming to be from the agent's own address gets no checking turn. The history script leaves out
+Sent mail, so such a message is not the agent's own outgoing mail: the harness posts a fixed private note
+("Mail claiming to be from my own address arrived; I did not open it.", with the `gmail:` line) and
+records a skip with category `own-address`.
+
+Failures come in two kinds:
+
+- **Message-specific** (the `get` output does not parse, the turn's `INTAKE_RESULT` line is missing or
+  invalid, the result carried a secret, or a post failed before anything reached Slack): the message
+  goes on a retry list and never stops the batch. It is retried after 5 minutes, and after 3 failed
+  attempts it is dropped and counted in an alert; a retry entry that expires after 14 days is counted
+  the same way.
+- **Systemic** (the turn could not start, exited non-zero, returned an error result that is not a
+  usage-limit notice or timed out; the room policy could not be built; `get` timed out, could not start
+  or failed with anything other than the message being gone): the pass stops and no attempt is counted.
+  The cursor stays before that message (a retry keeps its attempt count), one alert at most hourly says
+  `Gmail intake paused: <kind>`, and the next pass runs after 5 minutes. A `get` the script reports as
+  HTTP 404 means the message is gone: it is recorded as a skip with category `gone`, with no alert.
+  So that one crafted email cannot hold intake forever, the failures an email could cause (an error
+  result, a timeout, a non-zero exit) are counted per message, and the third one is treated as
+  message-specific: it goes on the retry list (or toward giving up) and the cursor moves on. Room policy
+  and spawn failures, which no email can cause, stay purely systemic.
+
+When a checking turn sees a usage-limit notice, the harness records the bot's shared limit pause, so
+normal turns route to the fallback too (the Slack announcement is left to the next normal turn). While
+Claude is limit-paused no pass checks anything: the pass stops with the cursor held and comes back when
+the pause ends. When the hourly cap is reached the pass stops the same way, without consuming the
+waiting messages; one alert an hour gives the count waiting, and the next pass runs at the start of the
+next hour.
+
+The cursor moves past a page once every message on it is handled, skipped, given up or on the retry
+list. Each message's dedup key is marked `posting` just before its first Slack message. If that post
+fails, the key returns to unposted and the failure counts as an ordinary attempt. Once the first message
+is in Slack, the Gmail-thread-to-Slack-thread mapping is recorded and the key is marked `done` at once; a
+later chunk that fails is not retried and is counted in a partial-post alert. A key still `posting` when a
+pass reads it (the process died mid-post) is never posted again; it is counted in an alert instead. A
+failed history read retries after 5 minutes. When Gmail reports the history expired, the cursor is reset
+from `profile --json`, an alert asks for a catch-up, and the retry list still runs.
 
 **State.** `STATE_DIR/gmail-intake.json` (mode 600, file-locked, atomic writes) holds routing state only:
 the history cursor, the watch expiry, HMAC-SHA256 dedup keys over the RFC Message-ID (or the Gmail id),
@@ -764,12 +816,15 @@ unreadable file stops intake rather than being reset.
 
 **Watch renewal.** Gmail drops a watch after 7 days. A loop checks at startup, every 12 hours and when the
 worker finds no cursor, and renews when the watch is missing, has no cursor, or is under 48 hours from
-expiry. Any failure, an exception included, posts the watch-failed alert.
+expiry; a set or renewed watch starts a worker pass. Any failure, an exception included, posts the
+watch-failed alert.
 
 **Alerts** (fixed text, never content) go to the intake room's escalation channel: history expired,
-history unreadable or the intake room unusable (at most hourly), and, each at most hourly as a count only,
-messages the script could not read, messages dropped after 3 failed checks, and messages left mid-post;
-watch renewal failed (at most every 12 hours).
+history unreadable, the intake room unusable or intake paused by a systemic failure (at most hourly), the
+hourly cap reached (once an hour), and, each at most hourly as a count only, messages the script could
+not read, messages dropped after 3 failed checks or by the 14-day expiry, messages left mid-post, and
+partial posts; watch renewal failed (at most every 12 hours). A count held back by its hourly limit
+schedules a pass for when it may be sent, so it goes out without waiting for new mail.
 
 ## Per-principal identity
 

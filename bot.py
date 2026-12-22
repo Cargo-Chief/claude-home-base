@@ -1222,12 +1222,14 @@ def _limit_paused() -> bool:
         return _limit_pause["until"] > 0.0
 
 
-def _enter_limit_pause(text: str) -> float | None:
+def _enter_limit_pause(text: str, *, announce: bool = True) -> float | None:
     """Record a usage-limit notice. Returns the pause-end epoch if this call
-    is the one that should announce the outage in Slack, else None."""
+    is the one that should announce the outage in Slack, else None. With
+    announce=False (a harness-only turn that posts nothing) the pause is set
+    and the announcement is left for the next turn that can make it."""
     with _limit_pause_lock:
         _limit_pause["until"] = max(_limit_pause["until"], _parse_limit_reset(text))
-        if _limit_pause["announced"]:
+        if not announce or _limit_pause["announced"]:
             return None
         _limit_pause["announced"] = True
         return _limit_pause["until"]
@@ -3864,6 +3866,17 @@ def _audit_quick_turn(channel: str, thread_ts: str, user_id: str, outcome: str, 
                       channel, thread_ts, user_id, outcome, extra)
 
 
+def _stop_oneshot_process(proc) -> None:
+    """Stop a one-shot turn's process tree and close its pipes (the quick lane and the intake check)."""
+    stop_process_tree(proc)
+    for pipe in (proc.stdout, proc.stdin):
+        try:
+            if pipe:
+                pipe.close()
+        except OSError:
+            pass
+
+
 def _run_quick_turn(*, lane, channel: str, thread_ts: str, user_id: str, room_policy, prompt: str,
                     message: str, cancelled: threading.Event, lookups: bool = True,
                     reply_prefix: str = "", peer: bool = False, opening: str | None = None) -> str:
@@ -3924,13 +3937,7 @@ def _run_quick_turn(*, lane, channel: str, thread_ts: str, user_id: str, room_po
                 pending = None
                 if cancelled.is_set() or time.monotonic() >= deadline:
                     ended = time.perf_counter()
-                    stop_process_tree(proc)
-                    for pipe in (proc.stdout, proc.stdin):
-                        try:
-                            if pipe:
-                                pipe.close()
-                        except OSError:
-                            pass
+                    _stop_oneshot_process(proc)
                     outcome = "stopped" if cancelled.is_set() else "timeout"
                     return "stopped" if cancelled.is_set() else "handoff"
         ended = time.perf_counter()
@@ -6681,53 +6688,70 @@ def _gmail_room_ok() -> bool:
     return not policy.review_only and _channel_allowed(_gmail_intake_config.channel, "channel")
 
 
+def _gmail_limit_wait() -> float | None:
+    """Seconds until the shared usage-limit pause ends, or None when Claude is not paused."""
+    if not _limit_paused():
+        return None
+    return max(1.0, _limit_pause_until() - time.time())
+
+
 def _gmail_check(data: dict):
-    """Run one checking turn: an IntakeDecision, CHECK_PAUSED while Claude is limit-paused, else None.
+    """Run one checking turn: an IntakeDecision, CHECK_PAUSED while Claude is limit-paused, None for a
+    message-specific failure; raises gmail_intake.CheckUnavailable for a systemic one.
 
     Claude only, never the Codex fallback, one-shot and read-only like the quick lane.
     """
     if _limit_paused():
         return gmail_intake.CHECK_PAUSED
-    policy = _gmail_room_policy()
-    root = policy.root
-    env = quick_turn_env(os.environ, root=root, user=BOT_USER_ID, channel=_gmail_intake_config.channel, thread="")
-    cmd = build_intake_check_command(
-        policy.model, policy.effort, overlay=policy.overlay.read_text(encoding="utf-8"),
-        identity_prompt=_identity_prompt(), style_rules=gmail_intake.load_style_rules(os.environ),
-    )
-    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                            text=True, cwd=root / "docs", env=env, start_new_session=True)
+    try:
+        policy = _gmail_room_policy()
+        root = policy.root
+        env = quick_turn_env(os.environ, root=root, user=BOT_USER_ID, channel=_gmail_intake_config.channel,
+                             thread="")
+        cmd = build_intake_check_command(
+            policy.model, policy.effort, overlay=policy.overlay.read_text(encoding="utf-8"),
+            identity_prompt=_identity_prompt(), style_rules=gmail_intake.load_style_rules(os.environ),
+        )
+    except Exception as exc:
+        raise gmail_intake.CheckUnavailable("room_policy") from exc
+    try:
+        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                text=True, cwd=root / "docs", env=env, start_new_session=True)
+    except OSError as exc:
+        raise gmail_intake.CheckUnavailable("spawn_failed") from exc
     try:
         stdout, _ = proc.communicate(gmail_intake.check_input(data), timeout=gmail_intake.CHECK_TIMEOUT)
-    except subprocess.TimeoutExpired:
-        stop_process_tree(proc)
-        for pipe in (proc.stdout, proc.stdin):
-            try:
-                if pipe:
-                    pipe.close()
-            except OSError:
-                pass
-        logger.warning("Gmail intake checking turn timed out")
-        return None
-    result = gmail_intake.claude_result(stdout)
-    if result is not None and not result[0] and is_claude_limit_notice(result[1]):
+    except subprocess.TimeoutExpired as exc:
+        _stop_oneshot_process(proc)
+        raise gmail_intake.CheckUnavailable("timeout") from exc
+    kind, value = gmail_intake.classify_check_output(proc.returncode, stdout, is_claude_limit_notice)
+    if kind == "limit":
+        # The shared pause, so normal turns and later passes see it; the Slack announcement stays theirs.
+        _enter_limit_pause(value, announce=False)
         return gmail_intake.CHECK_PAUSED
-    decision = gmail_intake.parse_intake_result(stdout)
+    if kind == "unavailable":
+        raise gmail_intake.CheckUnavailable(value)
+    decision = value
     if decision is not None and reply_leaks_secret(decision.text, env):
         logger.warning("Gmail intake checking turn output carried a secret; not posted")
         return None
     return decision
 
 
-def _gmail_post_ticket(text: str, thread_ts: str | None, gmail_id: str) -> str:
-    """Post in a ticket thread, or open one with a workspace so a person's plain reply starts a session."""
+def _gmail_post_ticket(text: str, thread_ts: str | None, gmail_id: str, posted) -> str:
+    """Post in a ticket thread, or open one with a workspace so a person's plain reply starts a session.
+
+    ``posted(ts)`` runs as soon as the first message is in Slack, before anything else can fail.
+    """
     channel = _gmail_intake_config.channel
     chunks = chunk_message(text) or [text]
     if thread_ts:
         slack_client.chat_postMessage(channel=channel, thread_ts=thread_ts, text=chunks[0])
         root_ts = thread_ts
+        posted(root_ts)
     else:
         root_ts = slack_client.chat_postMessage(channel=channel, text=chunks[0])["ts"]
+        posted(root_ts)
         # A fixed opening: the email and the draft never reach thread listings shown in other rooms.
         _record_handoff_thread(_gmail_room_policy().root, channel, root_ts, gmail_intake.ticket_opening(gmail_id))
     for chunk in chunks[1:]:
@@ -6735,11 +6759,13 @@ def _gmail_post_ticket(text: str, thread_ts: str | None, gmail_id: str) -> str:
     return root_ts
 
 
-def _gmail_post_dm(text: str) -> None:
+def _gmail_post_dm(text: str, posted) -> None:
     """A private note to the operator, in the intake room's escalation channel."""
     channel = _gmail_room_policy().escalation_channel
-    for chunk in chunk_message(text) or [text]:
+    for index, chunk in enumerate(chunk_message(text) or [text]):
         slack_client.chat_postMessage(channel=channel, text=chunk)
+        if index == 0:
+            posted("")
 
 
 def _gmail_audit(outcome: str, gmail_id: str, slack_ts: str) -> None:
@@ -6756,8 +6782,11 @@ def _start_gmail_intake() -> None:
     worker = gmail_intake.IntakeWorker(
         _gmail_intake_config, _gmail_store, run_service=_gmail_run_service, alert=_gmail_alert,
         room_ok=_gmail_room_ok, check=_gmail_check, post_ticket=_gmail_post_ticket, post_dm=_gmail_post_dm,
-        lookup_sender=_gmail_lookup_sender, on_no_cursor=renewer.nudge, audit=_gmail_audit,
+        lookup_sender=_gmail_lookup_sender, on_no_cursor=renewer.nudge, limit_wait=_gmail_limit_wait,
+        audit=_gmail_audit,
     )
+    # A set or renewed watch (maybe a new cursor) starts a pass; the worker also runs one at start.
+    renewer.on_renewed = worker.submit
     threading.Thread(target=worker.run, args=(_shutting_down,), daemon=True).start()
     threading.Thread(target=renewer.run, args=(_shutting_down,), daemon=True).start()
     _gmail_worker = worker

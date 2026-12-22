@@ -171,9 +171,10 @@ class FakePolicy:
 
 
 class FakeProc:
-    def __init__(self, stdout="", timeout=False):
+    def __init__(self, stdout="", timeout=False, returncode=0):
         self.stdout_text = stdout
         self.timeout = timeout
+        self.returncode = returncode
         self.stdout = mock.MagicMock()
         self.stdin = mock.MagicMock()
         self.inputs = []
@@ -201,10 +202,13 @@ class CheckingTurnTest(unittest.TestCase):
         self.proc = FakeProc()
         self.popen = mock.MagicMock(side_effect=lambda *args, **kwargs: self.proc)
         self.stopped = []
+        self.pauses = []
         import cargo_chief_safety
         from openai_fallback import is_claude_limit_notice
         self.ns = load(
-            {"_gmail_check"}, _limit_paused=lambda: self.paused, _gmail_room_policy=lambda: self.policy,
+            {"_gmail_check", "_stop_oneshot_process"}, _limit_paused=lambda: self.paused,
+            _gmail_room_policy=lambda: self.policy,
+            _enter_limit_pause=lambda text, **kwargs: self.pauses.append((text, kwargs)),
             quick_turn_env=cargo_chief_safety.quick_turn_env, _gmail_intake_config=gmail_intake.load_config(ENV)[0],
             BOT_USER_ID="UBOT", build_intake_check_command=cargo_chief_safety.build_intake_check_command,
             _identity_prompt=lambda: "IDENTITY", gmail_intake=gmail_intake, os=os,
@@ -249,14 +253,42 @@ class CheckingTurnTest(unittest.TestCase):
         cmd = self.popen.call_args.args[0]
         self.assertIn(gmail_intake.STYLE_LABEL + "\nPlain words.", cmd[cmd.index("--append-system-prompt") + 1])
 
-    def test_a_timeout_stops_the_turn_and_fails(self):
-        self.proc = FakeProc(timeout=True)
-        self.assertIsNone(self.check())
-        self.assertEqual([self.proc], self.stopped)
+    def assert_unavailable(self, kind):
+        with self.assertRaises(gmail_intake.CheckUnavailable) as caught:
+            self.check()
+        self.assertEqual(kind, caught.exception.kind)
 
-    def test_a_limit_notice_mid_turn_is_a_pause_not_a_failure(self):
-        self.proc = FakeProc(claude_json("You've hit your limit \u00b7 resets 4pm", is_error=True))
+    def test_a_timeout_stops_the_turn_and_is_systemic(self):
+        self.proc = FakeProc(timeout=True)
+        self.assert_unavailable("timeout")
+        self.assertEqual([self.proc], self.stopped)
+        self.proc.stdout.close.assert_called_once()
+        self.proc.stdin.close.assert_called_once()
+
+    def test_a_turn_that_cannot_run_is_systemic(self):
+        self.popen.side_effect = OSError("no claude")
+        self.assert_unavailable("spawn_failed")
+        self.popen.side_effect = lambda *args, **kwargs: self.proc
+        self.proc = FakeProc("", returncode=3)
+        self.assert_unavailable("exit_3")
+        self.proc = FakeProc(claude_json("API Error: overloaded", is_error=True), returncode=1)
+        self.assert_unavailable("error_result")
+
+        def broken_room():
+            raise ValueError("room config")
+
+        self.ns["_gmail_room_policy"] = broken_room
+        self.assert_unavailable("room_policy")
+
+    def test_an_unparseable_result_is_message_specific(self):
+        self.proc = FakeProc(claude_json("thinking, no marker"))
+        self.assertIsNone(self.check())
+
+    def test_a_limit_notice_mid_turn_records_the_shared_pause_without_announcing(self):
+        notice = "You've hit your limit \u00b7 resets 4pm"
+        self.proc = FakeProc(claude_json(notice, is_error=True), returncode=1)
         self.assertEqual(gmail_intake.CHECK_PAUSED, self.check())
+        self.assertEqual([(notice, {"announce": False})], self.pauses)
 
     def test_a_result_carrying_a_secret_is_never_posted(self):
         secret = "s" * 12 + "0123456789abcdef"
@@ -286,20 +318,42 @@ class PostTest(unittest.TestCase):
                        mark_thread_answered=mock.MagicMock(), SafetyError=Exception, logger=mock.MagicMock())
 
     def test_a_new_ticket_thread_gets_a_workspace_with_a_fixed_opening(self):
-        self.assertEqual("9.1", self.ns["_gmail_post_ticket"]("Draft for a customer", None, "m1"))
+        posted = []
+        self.assertEqual("9.1", self.ns["_gmail_post_ticket"]("Draft for a customer", None, "m1", posted.append))
         self.slack.chat_postMessage.assert_called_once_with(channel=CHANNEL, text="Draft for a customer")
+        self.assertEqual(["9.1"], posted)
         workspace = validate_existing_thread_workspace(self.root, channel=CHANNEL, thread="9.1")
         state = json.loads((Path(workspace) / "state.json").read_text())
         self.assertEqual(gmail_intake.ticket_opening("m1"), state.get("opening"))
 
     def test_an_existing_thread_gets_a_reply_and_long_text_is_chunked(self):
-        self.assertEqual("5.5", self.ns["_gmail_post_ticket"]("a" * 5000, "5.5", "m2"))
+        posted = []
+        self.assertEqual("5.5", self.ns["_gmail_post_ticket"]("a" * 5000, "5.5", "m2", posted.append))
         calls = self.slack.chat_postMessage.call_args_list
         self.assertEqual(2, len(calls))
         self.assertTrue(all(call.kwargs["thread_ts"] == "5.5" for call in calls))
+        self.assertEqual(["5.5"], posted)
+
+    def test_posted_runs_after_the_first_message_and_before_later_chunks(self):
+        order = []
+        self.slack.chat_postMessage.side_effect = lambda **kwargs: order.append("post") or {"ts": "9.1"}
+        self.ns["_gmail_post_ticket"]("a" * 5000, None, "m3", lambda ts: order.append(("posted", ts)))
+        self.assertEqual(["post", ("posted", "9.1"), "post"], order)
+        order.clear()
+        self.ns["_gmail_post_dm"]("b" * 5000, lambda ts: order.append(("posted", ts)))
+        self.assertEqual(["post", ("posted", ""), "post"], order)
+
+    def test_a_failing_first_post_never_reports_posted(self):
+        posted = []
+        self.slack.chat_postMessage.side_effect = RuntimeError("slack down")
+        with self.assertRaises(RuntimeError):
+            self.ns["_gmail_post_ticket"]("text", None, "m1", posted.append)
+        with self.assertRaises(RuntimeError):
+            self.ns["_gmail_post_dm"]("text", posted.append)
+        self.assertEqual([], posted)
 
     def test_a_dm_goes_to_the_room_escalation_channel(self):
-        self.ns["_gmail_post_dm"]("private note")
+        self.ns["_gmail_post_dm"]("private note", lambda ts: None)
         self.slack.chat_postMessage.assert_called_once_with(channel="DESC01", text="private note")
 
 
@@ -343,7 +397,35 @@ class AlertTest(unittest.TestCase):
         self.assertEqual([], self.alert(ENV, broken))
 
 
+class LimitPauseTest(unittest.TestCase):
+    def setUp(self):
+        import threading
+        import time
+        self.state = {"until": 0.0, "announced": False}
+        self.ns = load({"_enter_limit_pause", "_limit_paused", "_limit_pause_until", "_parse_limit_reset",
+                        "_gmail_limit_wait"},
+                       _limit_pause_lock=threading.Lock(), _limit_pause=self.state, time=time,
+                       LIMIT_PAUSE_FALLBACK=1800, limit_reset_epoch=lambda text: None)
+
+    def test_a_silent_pause_leaves_the_announcement_for_the_next_turn(self):
+        self.assertIsNone(self.ns["_gmail_limit_wait"]())
+        self.assertIsNone(self.ns["_enter_limit_pause"]("limit", announce=False))
+        self.assertTrue(self.ns["_limit_paused"]())
+        self.assertFalse(self.state["announced"])
+        wait = self.ns["_gmail_limit_wait"]()
+        self.assertTrue(1700 < wait <= 1800)
+        self.assertIsNotNone(self.ns["_enter_limit_pause"]("limit"))
+        self.assertIsNone(self.ns["_enter_limit_pause"]("limit"))
+
+
 class WiringTest(unittest.TestCase):
+    def test_both_one_shot_turns_share_the_stop_helper(self):
+        for name in ("_run_quick_turn", "_gmail_check"):
+            with self.subTest(name=name):
+                source = source_of(name)
+                self.assertIn("_stop_oneshot_process(proc)", source)
+                self.assertNotIn("pipe.close()", source)
+
     def test_the_intake_notice_turn_kind_is_gone(self):
         for path in (BOT, BOT.parent / "cargo_chief_safety.py", BOT.parent / "gmail_intake.py"):
             with self.subTest(path=path.name):
@@ -357,8 +439,22 @@ class WiringTest(unittest.TestCase):
         start = source_of("_start_gmail_intake")
         self.assertEqual(2, start.count("args=(_shutting_down,)"))
         for wired in ("check=_gmail_check", "post_ticket=_gmail_post_ticket", "post_dm=_gmail_post_dm",
-                      "lookup_sender=_gmail_lookup_sender", "on_no_cursor=renewer.nudge"):
+                      "lookup_sender=_gmail_lookup_sender", "on_no_cursor=renewer.nudge",
+                      "limit_wait=_gmail_limit_wait", "renewer.on_renewed = worker.submit"):
             self.assertIn(wired, start)
+
+
+class DocsTest(unittest.TestCase):
+    def test_the_intake_notes_name_no_private_decision_record_numbers(self):
+        notes = (BOT.parent / "CLAUDE.md").read_text(encoding="utf-8")
+        section = notes[notes.index("- Gmail push intake"):]
+        section = section[:section.index("Change them together")]
+        self.assertNotRegex(section, r"ADR-\d")
+        self.assertIn("the docs repo's decision records", section)
+
+    def test_the_hourly_cap_is_documented(self):
+        for name in ("README.md", ".env" + ".example"):
+            self.assertIn("GMAIL_CHECK_HOURLY_CAP", (BOT.parent / name).read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":
