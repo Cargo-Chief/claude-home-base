@@ -6752,6 +6752,8 @@ def _gmail_post_ticket(text: str, thread_ts: str | None, gmail_id: str, posted) 
     """
     channel = _gmail_intake_config.channel
     chunks = chunk_message(text) or [text]
+    # Resolved before anything posts, so a policy failure is retried rather than leaving a partial post.
+    root = None if thread_ts else _gmail_room_policy().root
     if thread_ts:
         slack_client.chat_postMessage(channel=channel, thread_ts=thread_ts, text=chunks[0])
         root_ts = thread_ts
@@ -6760,7 +6762,7 @@ def _gmail_post_ticket(text: str, thread_ts: str | None, gmail_id: str, posted) 
         root_ts = slack_client.chat_postMessage(channel=channel, text=chunks[0])["ts"]
         posted(root_ts)
         # A fixed opening: the email and the draft never reach thread listings shown in other rooms.
-        _record_handoff_thread(_gmail_room_policy().root, channel, root_ts, gmail_intake.ticket_opening(gmail_id))
+        _record_handoff_thread(root, channel, root_ts, gmail_intake.ticket_opening(gmail_id))
     for chunk in chunks[1:]:
         slack_client.chat_postMessage(channel=channel, thread_ts=root_ts, text=chunk)
     return root_ts
