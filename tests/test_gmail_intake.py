@@ -604,6 +604,14 @@ class LinkStripTest(unittest.TestCase):
                 self.assertEqual(gmail_intake.LINK_REMOVED,
                                  gmail_intake.strip_links(text + "/reset?t=1", every_link=True))
         self.assertEqual("v1.2.3 and 3.50", defang("v1.2.3 and 3.50"))
+        for text in ("evil.com_1", "evil.com_x", "evil.com\u30021", "evil.com\u0663"):
+            with self.subTest(text=text):
+                self.assertIn("evil[.]com", defang(text))
+        for unit in ("a\u3002", "a\uff0e", "a\uff61"):
+            start = time.monotonic()
+            gmail_intake.strip_links(unit * 10000, every_link=True)
+            defang(unit * 10000)
+            self.assertLess(time.monotonic() - start, 0.5)
 
     def test_link_stripping_and_defanging_stay_linear_on_adversarial_input(self):
         size = 30 * 1024

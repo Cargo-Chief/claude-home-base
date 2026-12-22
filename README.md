@@ -680,9 +680,9 @@ the harness posts it:
   that session can fetch the email itself.
 - `dm`: posted to the intake room's private escalation channel.
 
-Before posting, the harness removes every link from the turn's text, whatever its source, turns the dots
-of any bare host that is left (a dotted name ending in a letters-only TLD of two or more letters, such as
-`example.net` or the domain of an address) into `[.]` so Slack cannot auto-link it, and escapes Slack
+Before posting, the harness removes every link from the turn's text, whatever its source, turns every dot
+that joins a name to a label starting with two letters or `xn--` (`example.net`, the domain of an address,
+Unicode and punycode names, the IDNA dot variants included) into `[.]` so Slack cannot auto-link it, and escapes Slack
 control sequences (`<!channel>`, `<!here>`, `<@...>`). Version numbers, decimals and the `gmail: <id>`
 line are left alone. A confirmed `draft` keeps its bare hosts, because it is the exact text an approver may send; links are still removed. A `draft` for a sender the harness has not
 confirmed (below) is posted as an `ask`, with a first line saying the sender is not confirmed.

@@ -116,14 +116,12 @@ LINK_REMOVED = "[link removed by the harness]"
 # A link runs from its scheme or www. (or a dotted host with a TLD followed by /) up to whitespace, <, > or ".
 # "_" counts as a boundary before a scheme or www., as it does for Slack's auto-linking.
 _LINK_RE = re.compile(
-    r"(?i)(?:(?<![a-z0-9])[a-z][a-z0-9+.-]{0,15}://|(?<![a-z0-9])www\.|(?<![\w@.-])(?:[\w-]+[.\u3002\uff0e\uff61])+(?:[^\W\d_]{2,}|xn--[a-z0-9-]+)"
+    r"(?i)(?:(?<![a-z0-9])[a-z][a-z0-9+.-]{0,15}://|(?<![a-z0-9])www\.|(?<![\w@.\u3002\uff0e\uff61-])(?:[\w-]+[.\u3002\uff0e\uff61])+(?:[^\W\d_]{2,}|xn--[a-z0-9-]+)"
     r"(?::[0-9]{1,5})?/)[^\s<>\"]*"
 )
 # A maximal run of host characters; defang_hosts decides in Python whether it is a dotted host.
-_DOT_VARIANTS = "\u3002\uff0e\uff61"
-_HOST_RUN_RE = re.compile(r"[\w.\u3002\uff0e\uff61-]+")
-# A last label that makes a run a host: two or more letters (any script), or a punycode TLD.
-_TLD_RE = re.compile(r"(?i)[^\W\d_]{2,}|xn--[a-z0-9-]+")
+# A dot that joins a label to a TLD-like label: the next two characters are letters, or it starts xn--.
+_HOST_DOT_RE = re.compile(r"(?<=[\w-])[.\u3002\uff0e\uff61](?=[^\W\d_]{2}|(?i:xn--))")
 _LINK_WORDS = (
     "reset", "password", "passwd", "verify", "verif", "confirm", "login", "log-in", "signin", "sign-in",
     "token", "magic", "otp", "code=", "auth", "recover",
@@ -838,21 +836,11 @@ def strip_links(text: str, *, every_link: bool) -> str:
     return _LINK_RE.sub(replace, text or "")
 
 
-def _defang_run(match) -> str:
-    run = match.group(0)
-    dots = "." + _DOT_VARIANTS
-    core = run.strip(dots + "-_")
-    labels = re.split(f"[{re.escape(dots)}]", core)
-    if sum(1 for label in labels[:-1] if label) < 1 or not _TLD_RE.fullmatch(labels[-1]):
-        return run
-    start = run.index(core)
-    return run[:start] + re.sub(f"[{re.escape(dots)}]", "[.]", core) + run[start + len(core):]
-
-
 def defang_hosts(text: str) -> str:
-    """Replace the dots of every bare dotted host ending in a letters-only TLD with ``[.]``, so Slack cannot
-    auto-link what strip_links left. Version numbers and decimals (a digit in the last label) stay."""
-    return _HOST_RUN_RE.sub(_defang_run, text or "")
+    """Replace every dot (or IDNA dot variant) that follows a label character and precedes two letters of
+    any script or ``xn--`` with ``[.]``, so Slack cannot auto-link a host strip_links left. Decided per dot,
+    with fixed-width lookarounds only, so it stays linear. Version numbers and decimals stay."""
+    return _HOST_DOT_RE.sub("[.]", text or "")
 
 
 def run_sender_lookup(command: tuple[str, ...], address: str, *, env: Mapping[str, str],
