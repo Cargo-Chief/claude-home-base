@@ -169,6 +169,29 @@ preflight. Keep broadly useful transport improvements separable so they can be p
 
   Nothing GitHub wrote reaches a prompt: `snapshot` keeps ids and states, and the listener reads only
   the event type. See README
+- Gmail push intake (`gmail_intake.py`, ADR-0026 in the docs repo) starts a turn from a verified
+  mailbox push. The coupled pieces:
+  - config (`load_config`, every identifier from the env; off means `/gmail/push` is 404 and no loop runs),
+    `verify_push` (Google OIDC: signature, window, audience, issuer, service account, verified email; then
+    mailbox and historyId) and the `gmail_push` route, which never uses `_is_direct_local_request`;
+  - `IntakeStore` (`gmail-intake.json`: cursor, watch expiry, hashed dedup keys, thread map; 14-day expiry,
+    raises when unreadable), `IntakeWorker` (one thread, `submit` collapses a backlog; the history page loop
+    capped at `MAX_HISTORY_PAGES`) and `WatchRenewer`, both started by `_start_gmail_intake` in `main`;
+  - the bot callbacks `_gmail_room_ok` (room policy, not review-only, `_channel_allowed`), `_gmail_post_new`
+    (gives the thread a workspace through `_record_handoff_thread`, so `_known_default_thread` admits
+    plain replies in a `default_channel` room), `_gmail_post_wake`, `_gmail_start_turn` and `_gmail_alert`;
+  - the `intake_notice` turn kind: the sender check (the bot itself), `harness_chained`, the route-claim,
+    opening, relevance-prefix, quick-lane, `_note_thread_work`, `person_turn`, notify, no-steer and
+    `home_base_turn` sites in `process_message_async`, `_journaled` (never journaled), and
+    `build_authority_envelope(intake_notice=True)` (never operator or approver) with its prompt line in
+    `_build_harness_prompt`. It never runs on Codex: `_post_intake_paused` posts `USAGE_LIMIT_NOTE`
+    instead, at the first route, after a reroute wait and in place of the mid-turn limit replay;
+  - `support_room_exception`, which adds `SUPPORT_ROOM_EXCEPTION` to the shared-room rules of
+    `_build_harness_prompt` and `quick_harness_prompt` only for the `support` role in the configured intake
+    channel, so `build_claude_command`, `build_codex_prompt` and `build_quick_command` take the room's
+    `channel_id`. Every other room gets the text unchanged.
+
+  Change them together. See README
 - One provider works a thread at a time. A Codex turn and a non-review Claude turn each hold the
   thread's turn lock (`_openai_turn_lock`) while they run. The Claude path takes it with
   `_take_thread_turn` (non-blocking, then a provider re-check) after its work slot and before any

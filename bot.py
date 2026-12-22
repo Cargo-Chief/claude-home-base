@@ -217,6 +217,7 @@ from provider_control import (
     use_openai_provider,
 )
 from reply_routing import ReplyRouteStore
+import gmail_intake
 from turn_journal import TurnJournal, plan_recovery
 from review_requests import (
     QUEUE_FULL_REPLY,
@@ -1336,6 +1337,7 @@ def _spawn_claude_process(
         model_prompt=model_prompt,
         session_id=session_id,
         browser_output_dir=workspace.path / "browser",
+        channel_id=channel,
     )
 
     stderr_tmp = tempfile.NamedTemporaryFile(
@@ -2922,6 +2924,7 @@ def _run_openai_fallback(
         handoff_claim_file=workspace.handoff_claim_file,
         thread_message_claim_file=workspace.thread_message_claim_file,
         identity_prompt=_identity_prompt(),
+        channel_id=channel,
     )
     proc_env = {**os.environ}
     proc_env.update({
@@ -3906,7 +3909,8 @@ def _run_quick_turn(*, lane, channel: str, thread_ts: str, user_id: str, room_po
             return "stopped"
         identity = _identity_prompt()
         stats["IDENTITY_CHARS"] = len(identity)
-        cmd = build_quick_command(lane, identity_prompt=identity)
+        cmd = build_quick_command(lane, identity_prompt=identity, role=getattr(room_policy, "role", ""),
+                                  channel_id=channel)
         proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                 text=True, cwd=root / "docs", env=env, start_new_session=True)
         spawned = time.perf_counter()
@@ -4118,10 +4122,12 @@ def _journaled(func):
 
     @functools.wraps(func)
     def wrapper(event, review_admission=None, handoff_from=None, review_notice=None, peer_turn=None,
-                restart_resume=None, thread_message=None):
+                restart_resume=None, thread_message=None, intake_notice=None):
         entry = None
         # A thread message is never journaled: a restart would resend it as the person's own message.
-        if review_admission is None and review_notice is None and peer_turn is None and thread_message is None:
+        # Nor an intake notice: its sender is the bot, which a recovered turn's sender check refuses.
+        if (review_admission is None and review_notice is None and peer_turn is None and thread_message is None
+                and intake_notice is None):
             entry = _journal(
                 "add", event, handoff_from=handoff_from,
                 attempt=(restart_resume or {}).get("attempt", 0),
@@ -4133,7 +4139,7 @@ def _journaled(func):
         _journal_turn.entry = entry
         try:
             return func(event, review_admission, handoff_from, review_notice, peer_turn, restart_resume,
-                        thread_message)
+                        thread_message, intake_notice)
         finally:
             if getattr(_journal_turn, "entry", None):
                 _journal("remove", _journal_turn.entry)
@@ -4168,6 +4174,7 @@ def process_message_async(
     peer_turn: dict | None = None,
     restart_resume: dict | None = None,
     thread_message: dict | None = None,
+    intake_notice: dict | None = None,
 ) -> None:
     """Process a message in a background thread.
 
@@ -4199,6 +4206,10 @@ def process_message_async(
     and like a notice only reaches a live session, resumes the recorded one, or leaves the idle note. It
     cannot hand off or send a thread message.
 
+    ``intake_notice`` marks a turn home-base started because a verified mailbox push named new mail
+    (``gmail_intake``): the sender is the bot itself with ``intake_notice`` authority, never an operator
+    or approver. It may start or resume the thread's session, and cannot hand off or send a thread message.
+
     A message that finds another turn holding the thread waits for it without a work slot, then
     routes again (the loop around the turn), so its provider and session are chosen after the wait.
     A notice stays on the provider, and for Claude the session, it was first routed to.
@@ -4221,7 +4232,7 @@ def process_message_async(
     # A review notice and a thread message share the wake path: live session, recorded resume, or the idle note.
     notice = review_notice or thread_message
     # A turn the harness started (not a person's own message); none of them hands off or sends a thread message.
-    harness_chained = bool(handoff_from or review_notice or peer_turn or thread_message)
+    harness_chained = bool(handoff_from or review_notice or peer_turn or thread_message or intake_notice)
 
     # Defense in depth: every ingress path (including forwarded replies and
     # mid-turn steering) must pass the current Slack sender, before downloads
@@ -4247,6 +4258,11 @@ def process_message_async(
         if user_id not in peer_ids:
             log_unauthorized(event)
             return
+    elif intake_notice:
+        # Only the harness starts an intake turn, as the bot itself.
+        if not BOT_USER_ID or user_id != BOT_USER_ID:
+            log_unauthorized(event)
+            return
     elif not authority.allows(user_id) or _is_peer_bot(user_id):
         log_unauthorized(event)
         return
@@ -4258,7 +4274,8 @@ def process_message_async(
     # into a new DM session. A review turn never consumes or creates a route.
     forward = None
     original_thread = None
-    if not review and not handoff_from and not review_notice and not peer_turn and not restart_resume and not thread_message:
+    if (not review and not handoff_from and not review_notice and not peer_turn and not restart_resume
+            and not thread_message and not intake_notice):
         route_result = _reply_routes.claim(
             from_channel=channel,
             from_thread=thread_ts,
@@ -4340,6 +4357,10 @@ def process_message_async(
         # A notice only resumes an existing Codex session; it never starts one.
         _post_notice_idle(channel, thread_ts, notice, "idle_moved_to_codex" if resume_claude else "idle_no_session")
         return
+    if intake_notice and use_openai:
+        # Customer mail is triaged on Claude only; a limit pause leaves the fixed note instead.
+        _post_intake_paused(channel, thread_ts)
+        return
 
     # Replace user mentions with readable names
     text = re.sub(
@@ -4388,7 +4409,7 @@ def process_message_async(
     is_thread_reply = thread_ts != msg_ts
     # A person's message names a thread's opening when its workspace is created here.
     opening = None if (review or handoff_from or review_notice or peer_turn or forward or restart_resume
-                       or thread_message) else _creation_opening(room_policy.root, channel, thread_ts, msg_ts,
+                       or thread_message or intake_notice) else _creation_opening(room_policy.root, channel, thread_ts, msg_ts,
                                                                  event.get("text", ""))
     thread_context = None
     if not review and not has_existing_session and not has_live_process and is_thread_reply:
@@ -4419,7 +4440,8 @@ def process_message_async(
             show_reminder = True
 
     prefix = ""
-    if not review and not handoff_from and not review_notice and not peer_turn and not restart_note and not thread_message and needs_relevance_prefix(
+    if not review and not handoff_from and not review_notice and not peer_turn and not restart_note \
+            and not thread_message and not intake_notice and needs_relevance_prefix(
         event_type=event.get("type", ""),
         is_dm=is_dm,
         has_existing_session=has_existing_session,
@@ -4451,6 +4473,7 @@ def process_message_async(
         turn_limit_resume=(restart_resume or {}).get("at") if limit_resume else None,
         thread_message_from=(thread_message or {}).get("message_from"),
         pr_wake=(thread_message or {}).get("pr_wake"),
+        intake_notice=bool(intake_notice),
     )
     text = f"{build_review_task(review_admission.pr, room_policy.root, review_admission.plan)}\n\n{envelope}" if review else prefix + envelope
 
@@ -4469,7 +4492,7 @@ def process_message_async(
     quick_cancel = threading.Event()
     lane = _quick_lane_for(event, thread_ts, channel,
                            harness_turn=bool(review or handoff_from or review_notice or peer_turn or forward or restart_note
-                                             or thread_message),
+                                             or thread_message or intake_notice),
                            use_openai=use_openai, review_only=room_policy.review_only)
     if lane is not None:
         # A fresh one-shot turn has no session context, so outside a DM an unmentioned message always
@@ -4502,7 +4525,7 @@ def process_message_async(
             _clear_eyes(reaction_channel, reaction_msg_ts)
             return
         quick_handed_off = True
-    if not (review or handoff_from or review_notice or peer_turn or restart_resume or thread_message):
+    if not (review or handoff_from or review_notice or peer_turn or restart_resume or thread_message or intake_notice):
         # A message that becomes work in the thread replaces a hard-limit continuation not yet started.
         _note_thread_work(thread_ts)
 
@@ -4519,7 +4542,8 @@ def process_message_async(
     notify_target = process_user if not (review or peer_turn or forward) and authority.can_approve(process_user) else None
     # Only a person's own work gets the "waiting on your answer" safety net and the hard-limit mention;
     # a restart or hard-limit continuation of it still is.
-    person_turn = not (review or peer_turn or review_notice or thread_message or handoff_from or forward)
+    person_turn = not (review or peer_turn or review_notice or thread_message or handoff_from or forward
+                       or intake_notice)
     # The last block posted, and whether it carried a converted marker; read by the safety net.
     last_text_posted = ""
     last_text_marked = False
@@ -4565,7 +4589,7 @@ def process_message_async(
     start = time.time()
     # Only a person's own message to the bot (DM or @mention) gets the note, once; harness turns stay silent.
     notify = addressed_to_bot(event_type=event.get("type", ""), is_dm=is_dm) and not (
-        review_notice or handoff_from or forward or peer_turn or restart_resume or thread_message
+        review_notice or handoff_from or forward or peer_turn or restart_resume or thread_message or intake_notice
     )
     queue_notice = None
     admission_noted = threading.Event()
@@ -4626,6 +4650,10 @@ def process_message_async(
                 _clear_eyes(reaction_channel, reaction_msg_ts)
                 _post_notice_idle(channel, thread_ts, notice,
                                   "idle_moved_to_codex" if resume_claude else "idle_provider_changed")
+                return
+            if intake_notice and use_openai:
+                _clear_eyes(reaction_channel, reaction_msg_ts)
+                _post_intake_paused(channel, thread_ts)
                 return
         audit_session_id = _get_openai_session(thread_ts) if use_openai else None
         turn_admitted = False
@@ -4790,8 +4818,8 @@ def process_message_async(
             # starts the next turn, and its eyes reaction is still drained by the
             # reader on that turn's result. `stop`/`esc` remains the hard
             # interrupt for aborting a slow tool call outright.
-            if session and session.turn_lock.locked() and (peer_turn or restart_note or thread_message):
-                # A peer, a resume note or a thread message never steers a running turn; it waits for its own.
+            if session and session.turn_lock.locked() and (peer_turn or restart_note or thread_message or intake_notice):
+                # A peer, a resume note, a thread message or an intake notice never steers a running turn.
                 raise _RerouteAfterTurn()
             if session and session.turn_lock.locked():
                 if handoff_from:
@@ -4827,7 +4855,8 @@ def process_message_async(
                     count_from = restart_resume["pending"]["since"] if limit_resume else time.monotonic()
                     turn_began_ns = time.time_ns()
                     # Turn kinds that never continue after a hard-limit stop; every other harness turn kind joins.
-                    home_base_turn = bool(review or review_notice or peer_turn or thread_message or forward)
+                    home_base_turn = bool(review or review_notice or peer_turn or thread_message or forward
+                                          or intake_notice)
                     # The baseline a hard-limit stop compares against: the bundle state and the posts so far.
                     posted_before = texts_posted
                     progress_bundles = [] if home_base_turn else _progress_bundles(session.workspace)
@@ -4976,6 +5005,10 @@ def process_message_async(
                                 user_id=user_id, envelope=envelope, on_text=on_text,
                             )
                             review_continued = True
+                    elif fallback_requested and intake_notice:
+                        # An intake turn never moves to Codex; it leaves the fixed note.
+                        all_texts.append(gmail_intake.USAGE_LIMIT_NOTE)
+                        _post_intake_paused(channel, thread_ts)
                     elif fallback_requested and peer_turn:
                         # A peer's turn never moves to Codex; the limit pause just ends it.
                         audit_logger.info("PEER_TURN | CHANNEL:%s | THREAD:%s | PEER:%s | OUTCOME:limit",
@@ -6624,6 +6657,112 @@ def _pr_wait_loop() -> None:
 
 
 # ---------------------------------------------------------------------------
+# Gmail push intake (gmail_intake.py)
+# ---------------------------------------------------------------------------
+
+_gmail_intake_config, _gmail_intake_off_reason = gmail_intake.load_config(os.environ, default_root=WORKSPACE_ROOT)
+_gmail_store = gmail_intake.IntakeStore(STATE_DIR / "gmail-intake.json")
+# Set by main() when the intake config is complete; /gmail/push answers 404 while it is None.
+_gmail_worker = None
+
+
+def _gmail_alert(text: str) -> None:
+    """Post a fixed intake alert to the escalation channel; with none configured it is only logged."""
+    audit_logger.warning("GMAIL_INTAKE_ALERT | %s", text)
+    channel = _gmail_intake_config.escalation_channel if _gmail_intake_config else ""
+    if not channel:
+        return
+    try:
+        slack_client.chat_postMessage(channel=channel, text=text)
+    except Exception as exc:
+        logger.warning(f"Could not post a Gmail intake alert: {type(exc).__name__}")
+
+
+def _gmail_run_service(args: list[str]) -> tuple[int, str]:
+    return gmail_intake.run_service_script(
+        sys.executable, _gmail_intake_config.service_script, args, env=gmail_intake.service_env(os.environ),
+    )
+
+
+def _gmail_room_policy() -> RoomPolicy:
+    return resolve_room_policy(_load_model_config(), _gmail_intake_config.channel, BOT_USER_ID)
+
+
+def _gmail_room_ok() -> bool:
+    """The intake channel can take a ticket thread: a work room whose turns the channel filter admits."""
+    if not BOT_USER_ID:
+        return False
+    try:
+        policy = _gmail_room_policy()
+    except SafetyError:
+        return False
+    return not policy.review_only and _channel_allowed(_gmail_intake_config.channel, "channel")
+
+
+def _gmail_post_new(gmail_id: str) -> str:
+    """Open a ticket thread and give it a workspace, so later plain replies in a default room reach it."""
+    channel = _gmail_intake_config.channel
+    text = gmail_intake.new_ticket_text(gmail_id)
+    ts = slack_client.chat_postMessage(channel=channel, text=text)["ts"]
+    _record_handoff_thread(_gmail_room_policy().root, channel, ts, text)
+    return ts
+
+
+def _gmail_post_wake(slack_ts: str, gmail_id: str) -> str:
+    return slack_client.chat_postMessage(
+        channel=_gmail_intake_config.channel, thread_ts=slack_ts, text=gmail_intake.wake_text(gmail_id),
+    )["ts"]
+
+
+def _gmail_start_turn(slack_ts: str, msg_ts: str, gmail_id: str, thread_id: str) -> None:
+    """Start the intake turn in the ticket thread, as the bot with intake_notice authority."""
+    event = {
+        "type": "intake_notice",
+        "user": BOT_USER_ID,
+        "channel": _gmail_intake_config.channel,
+        # Slack reports "channel" for public and private channels alike; the intake room is never a DM.
+        "channel_type": "channel",
+        "ts": msg_ts,
+        "thread_ts": slack_ts,
+        "text": gmail_intake.intake_turn_text(gmail_id, thread_id),
+    }
+    threading.Thread(
+        target=process_message_async, args=(event,), kwargs={"intake_notice": {"gmail_message": gmail_id}},
+        daemon=True,
+    ).start()
+
+
+def _post_intake_paused(channel: str, thread_ts: str) -> None:
+    """An intake turn a usage limit stopped or would have moved to Codex: the fixed note, never a fallback."""
+    audit_logger.info("GMAIL_INTAKE | CHANNEL:%s | THREAD:%s | OUTCOME:limit_paused", channel, thread_ts)
+    try:
+        slack_client.chat_postMessage(channel=channel, thread_ts=thread_ts, text=gmail_intake.USAGE_LIMIT_NOTE)
+    except Exception as exc:
+        logger.warning(f"Could not post the intake limit note in {thread_ts}: {type(exc).__name__}")
+
+
+def _gmail_audit(outcome: str, gmail_id: str, slack_ts: str) -> None:
+    audit_logger.info("GMAIL_INTAKE | CHANNEL:%s | THREAD:%s | GMAIL_MESSAGE:%s | OUTCOME:%s",
+                      _gmail_intake_config.channel, slack_ts or "-", gmail_id or "-", outcome)
+
+
+def _start_gmail_intake() -> None:
+    """Start the intake worker and the watch renewal; only called with a complete config."""
+    global _gmail_worker
+    worker = gmail_intake.IntakeWorker(
+        _gmail_intake_config, _gmail_store, run_service=_gmail_run_service, alert=_gmail_alert,
+        room_ok=_gmail_room_ok, post_new=_gmail_post_new, post_wake=_gmail_post_wake,
+        start_turn=_gmail_start_turn, audit=_gmail_audit,
+    )
+    renewer = gmail_intake.WatchRenewer(
+        _gmail_intake_config, _gmail_store, run_service=_gmail_run_service, alert=_gmail_alert,
+    )
+    threading.Thread(target=worker.run, args=(_shutting_down,), daemon=True).start()
+    threading.Thread(target=renewer.run, args=(_shutting_down,), daemon=True).start()
+    _gmail_worker = worker
+
+
+# ---------------------------------------------------------------------------
 # Slack event handlers
 # ---------------------------------------------------------------------------
 
@@ -6865,6 +7004,31 @@ def slack_actions():
 @flask_app.route("/health", methods=["GET"])
 def health():
     return jsonify({"status": "ok", "bot": "ai-employee"})
+
+
+GMAIL_PUSH_REPLIES = {400: "bad request", 401: "unauthorized", 503: "unavailable"}
+
+
+@flask_app.route("/gmail/push", methods=["POST"])
+def gmail_push():
+    """Google Pub/Sub push for the agent's mailbox. The OIDC token is the gate, not the peer address:
+    the tunnel connects from loopback, so `_is_direct_local_request` proves nothing here."""
+    worker = _gmail_worker
+    if worker is None:
+        return "Not Found", 404
+    if (request.content_length or 0) > gmail_intake.MAX_PUSH_BYTES:
+        result = gmail_intake.PushResult(400, reason="bad_body")
+    else:
+        result = gmail_intake.verify_push(
+            worker.config, request.headers.get("Authorization"), request.get_data(cache=False),
+        )
+    if result.status != 204:
+        # The failure class only; never the token or the payload.
+        logger.warning(f"Gmail push refused: {result.reason}")
+        return GMAIL_PUSH_REPLIES.get(result.status, "refused"), result.status
+    # Acknowledged at once; the worker reads the mailbox on its own thread, one notice at a time.
+    worker.submit(result.history_id)
+    return "", 204
 
 
 def _is_direct_local_request() -> bool:
@@ -7583,6 +7747,11 @@ def main():
     except Exception as exc:
         logger.warning(f"Could not reset PR wait state at startup: {type(exc).__name__}")
     threading.Thread(target=_pr_wait_loop, daemon=True).start()
+    if _gmail_intake_config is not None:
+        _start_gmail_intake()
+        logger.info("Gmail push intake on")
+    elif any(os.environ.get(key) for key in gmail_intake.ENV_KEYS):
+        logger.warning(f"Gmail push intake off: {_gmail_intake_off_reason}")
 
     runtime_ready = False
 

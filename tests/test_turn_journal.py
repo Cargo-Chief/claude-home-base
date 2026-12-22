@@ -422,16 +422,16 @@ class RestartWiringTest(unittest.TestCase):
 		self.assertIn("if forward:\n        _journal_forget()", self.process)
 
 	def test_a_restart_turn_skips_routes_the_relevance_rule_the_quick_lane_and_the_queue_note(self):
-		self.assertIn("(not peer_turn) and (not restart_resume) and (not thread_message):\n        route_result = _reply_routes.claim(", self.process)
-		self.assertIn("(not restart_note) and (not thread_message) and needs_relevance_prefix(", self.process)
-		self.assertIn("harness_turn=bool(review or handoff_from or review_notice or peer_turn or forward or restart_note or thread_message)", self.process)
+		self.assertIn("(not peer_turn) and (not restart_resume) and (not thread_message) and (not intake_notice):\n        route_result = _reply_routes.claim(", self.process)
+		self.assertIn("(not restart_note) and (not thread_message) and (not intake_notice) and needs_relevance_prefix(", self.process)
+		self.assertIn("harness_turn=bool(review or handoff_from or review_notice or peer_turn or forward or restart_note or thread_message or intake_notice)", self.process)
 		self.assertIn("restart_resume=None if limit_resume else (restart_resume or {}).get('at')", self.process)
 		self.assertIn("turn_limit_resume=(restart_resume or {}).get('at') if limit_resume else None", self.process)
 
 	def test_a_resume_note_never_hands_off_or_steers_but_a_redelivered_message_is_a_persons(self):
 		self.assertIn("restart_note = bool((restart_resume or {}).get('note'))", self.process)
 		self.assertEqual(2, self.process.count("from_handoff=harness_chained or restart_note"))
-		self.assertIn("if session and session.turn_lock.locked() and (peer_turn or restart_note or thread_message):\n                raise _RerouteAfterTurn()", self.process)
+		self.assertIn("if session and session.turn_lock.locked() and (peer_turn or restart_note or thread_message or intake_notice):\n                raise _RerouteAfterTurn()", self.process)
 
 	def test_the_exit_signal_freezes_the_journal(self):
 		main = bot_source("main")
@@ -656,7 +656,7 @@ class TurnLimitWiringTest(unittest.TestCase):
 		self.process = bot_source("process_message_async")
 
 	def test_only_a_persons_work_continues_and_only_after_the_locks_are_released(self):
-		self.assertIn("home_base_turn = bool(review or review_notice or peer_turn or thread_message or forward)", self.process)
+		self.assertIn("home_base_turn = bool(review or review_notice or peer_turn or thread_message or forward or intake_notice)", self.process)
 		self.assertIn("home_base_turn=home_base_turn, resumes=resumes", self.process)
 		self.assertIn("continues = limit_outcome == 'continue' and _limit_resume_ready(event, session)", self.process)
 		release = self.process.index("_turn_admission.release()")
@@ -692,7 +692,7 @@ class TurnLimitWiringTest(unittest.TestCase):
 		self.assertIn("person_joined = _thread_work_at.get(thread_ts, 0.0) > count_from", self.process)
 		self.assertIn("resumes = 0 if person_joined else (restart_resume or {}).get('limit_resumes', 0)", self.process)
 		# Only a message that becomes a person's work notes thread work; home-base, review and peer turns never do.
-		self.assertIn("if not (review or handoff_from or review_notice or peer_turn or restart_resume or thread_message):\n"
+		self.assertIn("if not (review or handoff_from or review_notice or peer_turn or restart_resume or thread_message or intake_notice):\n"
 		              "        _note_thread_work(thread_ts)", self.process)
 		self.assertEqual(1, self.process.count("_note_thread_work("))
 

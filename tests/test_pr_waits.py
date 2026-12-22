@@ -1100,7 +1100,7 @@ class EnvelopeAndPromptTest(unittest.TestCase):
 
     def test_the_claim_is_taken_beside_the_thread_message_with_the_same_chained_predicate(self):
         source = Path(review_turn.BOT).read_text(encoding="utf-8")
-        self.assertIn("harness_chained = bool(handoff_from or review_notice or peer_turn or thread_message)", source)
+        self.assertIn("harness_chained = bool(handoff_from or review_notice or peer_turn or thread_message or intake_notice)", source)
         self.assertEqual(2, source.count("wait_requests = _take_pr_wait("))
         self.assertEqual(4, source.count("_drop_pr_wait_claim(workspace, ")
                          + source.count("_drop_pr_wait_claim(session.workspace, "))

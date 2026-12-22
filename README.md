@@ -663,6 +663,72 @@ has a process, kickstarts it if not (at most 6 times a day), and sends the reboo
 that fails. It never kills anything. It runs as root, so it is installed from a root-owned copy; see
 its README.
 
+## Gmail push intake
+
+Optional. When the agent has its own Gmail mailbox, a new email can start a triage turn without
+anyone asking in Slack. Gmail's `users.watch` publishes a notice to a Google Cloud Pub/Sub topic
+whenever the inbox changes, and a push subscription delivers it to `POST /gmail/push`. The notice
+says only that the mailbox changed: home-base reads the new mail ids with the Gmail service script,
+opens one Slack thread per Gmail thread in the intake channel, and starts a turn there with
+`intake_notice` authority, which is never an operator or an approver. The agent fetches the email
+itself and treats it as untrusted data. An intake turn runs on Claude only: when a usage limit stops it,
+or would move it to the OpenAI fallback, it posts a fixed note in the thread asking for a reply once the
+limit lifts, and later replies there follow the normal rules.
+
+It is off, and `/gmail/push` answers 404, unless every one of these is set and valid in the env file:
+
+| Variable | Example (placeholder) | Meaning |
+|---|---|---|
+| `GMAIL_PUSH_AUDIENCE` | `https://your-tunnel.example.com/gmail/push` | the push endpoint URL, used as the OIDC audience |
+| `GMAIL_PUSH_SERVICE_ACCOUNT` | `push-sender@your-project.iam.gserviceaccount.com` | the account Pub/Sub signs pushes as |
+| `GMAIL_ADDRESS` | `agent@your-domain.example` | the agent's own mailbox |
+| `GMAIL_PUBSUB_TOPIC` | `projects/your-project/topics/your-topic` | the topic `users.watch` publishes to |
+| `GMAIL_INTAKE_CHANNEL_ID` | `C0000000000` | the Slack channel ticket threads open in |
+| `GMAIL_INTAKE_HMAC_KEY` | 32+ random characters | the secret the dedup keys are hashed with |
+
+`GMAIL_SERVICE_SCRIPT` is optional and defaults to `$CARGO_CHIEF_ROOT/docs/scripts/ops/gmail_service.py`;
+it must provide `history --start <id> --json` and `watch --topic <topic> --json`. Alerts go to
+`CARGO_CHIEF_ESCALATION_CHANNEL` when it is set, and are only logged otherwise. The intake channel
+needs a room entry (or the `default_channel`) that resolves as a work room and passes the channel
+filter; while it does not, mail waits and an alert says so. Install the new requirements with
+`pip install -r requirements.txt` (`google-auth` and `requests` verify the push token).
+
+Setup, in your own Google Cloud project:
+
+1. Create a Pub/Sub topic and grant `gmail-api-push@system.gserviceaccount.com` the Publisher role on it.
+2. Create a service account for the push, and a push subscription on the topic whose endpoint is the
+   public URL of `/gmail/push` (your tunnel), with authentication enabled for that service account and
+   the audience set to the same URL.
+3. Put the values above in the env file and restart. The watch starts on its own.
+
+**Verification.** A push is accepted only with `Authorization: Bearer <token>` where the token is a
+Google-signed OIDC token within its validity window, for the configured audience, issued by Google's
+accounts, for the configured service account with a verified email. The notice's `emailAddress` must
+be the configured mailbox and its `historyId` a positive integer. Anything else gets a fixed 401 or 400
+and only the failure class is logged; a key-fetch outage gets 503 so Pub/Sub retries. The route never
+relies on the loopback check, since the tunnel connects from loopback. A verified push is acknowledged
+at once (204); one worker thread processes notices in order, collapsing a backlog into the newest.
+
+**Processing.** The first notice after setup only records the cursor. After that the worker reads
+history from the cursor, page by page while the script reports more (up to 20 pages a pass), skips mail
+from the agent's own address and messages it has already seen, wakes the mapped Slack thread for a known
+Gmail thread (a fixed note, then the turn), or opens a new thread with a fixed line for an unknown one.
+The cursor moves forward only after a page is fully handled, so a crash re-reads and the dedup absorbs
+it. Messages the script could not read are never woken on; their count goes in one alert.
+
+**State.** `STATE_DIR/gmail-intake.json` (mode 600, file-locked, atomic writes) holds routing state only:
+the history cursor, the watch expiry, HMAC-SHA256 dedup keys over the RFC Message-ID (or the Gmail id),
+sender and date, and the Gmail-thread-to-Slack-thread map. Dedup keys and map entries expire 14 days after
+their last activity. No addresses, subjects, bodies or Message-IDs are stored in clear. An unreadable file
+stops intake rather than being reset.
+
+**Watch renewal.** Gmail drops a watch after 7 days. A loop checks at startup and every 12 hours and renews
+when the watch is missing or under 48 hours from expiry.
+
+**Alerts** (fixed text, never content): history expired (the cursor resets to now; run your catch-up),
+history unreadable or the intake room unusable (at most hourly), messages that could not be read (at most
+hourly, a count only), and watch renewal failed (at most every 12 hours).
+
 ## Per-principal identity
 
 Cargo Chief does not use the upstream singleton `~/identity.md` design. Each Unix service principal
