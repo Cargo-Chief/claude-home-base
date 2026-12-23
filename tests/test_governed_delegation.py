@@ -16,6 +16,7 @@ HAVE_DOTENV = importlib.util.find_spec("dotenv") is not None
 
 from codex_delegation import CodexDelegateResult
 
+from cargo_chief_safety import APPROVED_DELEGATES
 from governed_delegation import (
     _delegate_credential_env,
     _acquire_delegate_lock,
@@ -447,6 +448,12 @@ class GovernedDelegationTest(unittest.TestCase):
         self.assertEqual(("gpt-5.6-terra", "high"), ROUTES["mechanical"]["openai"])
         self.assertEqual(("claude-haiku-5-5", "medium"), ROUTES["explore"]["claude"])
         self.assertEqual(("gpt-6-luna", "medium"), ROUTES["explore"]["openai"])
+
+    def test_native_tier_agents_match_the_governed_claude_routes(self):
+        for tier in ("bounded", "mechanical", "explore"):
+            with self.subTest(tier=tier):
+                agent = APPROVED_DELEGATES[f"cargo-chief-{tier}"]
+                self.assertEqual(ROUTES[tier]["claude"], (agent["model"], agent["effort"]))
 
     def test_delegate_timeout_is_independent_and_bounded(self):
         self.assertEqual(1_800, delegate_timeout_from_env({}))
