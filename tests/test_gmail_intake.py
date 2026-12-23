@@ -781,6 +781,18 @@ class CheckingTurnTest(unittest.TestCase):
         self.assertIn("Standing routines", routines)
         self.assertIn("never overrides the rules above", routines)
 
+    def test_routines_refuse_a_symlink_and_drop_nul_bytes(self):
+        with tempfile.TemporaryDirectory() as temp:
+            target = Path(temp) / "other.md"
+            target.write_text("not routines\n")
+            link = Path(temp) / "routines.md"
+            link.symlink_to(target)
+            self.assertEqual("", gmail_intake.load_routines({"GMAIL_CHECK_ROUTINES_FILE": str(link)}))
+            nul = Path(temp) / "nul.md"
+            nul.write_bytes(b"Ask\x00 about it.\n")
+            routines = gmail_intake.load_routines({"GMAIL_CHECK_ROUTINES_FILE": str(nul)})
+        self.assertEqual(gmail_intake.ROUTINES_LABEL + "\nAsk about it.", routines)
+
     def test_the_prompt_says_to_follow_a_matching_routine(self):
         prompt = gmail_intake.INTAKE_CHECK_PROMPT
         self.assertIn("follow a routine that matches this email", prompt)

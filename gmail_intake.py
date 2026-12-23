@@ -1034,13 +1034,15 @@ def _routines_problem(reason: str) -> str:
     return ""
 
 
-def _read_capped_text(value: str, limit: int, problem: Callable[[str], str]) -> str:
-    """A regular file's text, stripped, at most limit bytes; "" (and problem called) when unusable.
+def _read_capped_text(value: str, limit: int, problem: Callable[[str], str], *, nofollow: bool = False) -> str:
+    """A regular file's text, stripped, NUL bytes removed, at most limit bytes; "" (and problem called)
+    when unusable.
 
-    Opened non-blocking, so a FIFO never hangs the turn.
+    Opened non-blocking, so a FIFO never hangs the turn; with nofollow a symlink is refused.
     """
+    flags = os.O_RDONLY | os.O_NONBLOCK | (os.O_NOFOLLOW if nofollow else 0)
     try:
-        fd = os.open(Path(value).expanduser(), os.O_RDONLY | os.O_NONBLOCK)
+        fd = os.open(Path(value).expanduser(), flags)
     except OSError as exc:
         return problem(type(exc).__name__)
     try:
@@ -1057,7 +1059,7 @@ def _read_capped_text(value: str, limit: int, problem: Callable[[str], str]) -> 
         return problem(type(exc).__name__)
     finally:
         os.close(fd)
-    return b"".join(chunks).decode("utf-8", errors="replace").strip()
+    return b"".join(chunks).replace(b"\x00", b"").decode("utf-8", errors="replace").strip()
 
 
 def load_style_rules(env: Mapping[str, str] = os.environ) -> str:
@@ -1075,12 +1077,13 @@ def load_style_rules(env: Mapping[str, str] = os.environ) -> str:
 def load_routines(env: Mapping[str, str] = os.environ) -> str:
     """The agent's standing routines from GMAIL_CHECK_ROUTINES_FILE, labelled; "" when unset or unusable.
 
-    Read like the style file, at most MAX_ROUTINES_BYTES.
+    Read like the style file, at most MAX_ROUTINES_BYTES, and never through a symlink.
     """
     value = str(env.get("GMAIL_CHECK_ROUTINES_FILE", "")).strip()
     if not value:
         return ""
-    text = _read_capped_text(value, MAX_ROUTINES_BYTES, _routines_problem)
+    # The agent writes this file, so a symlink could pull another of its files into the prompt.
+    text = _read_capped_text(value, MAX_ROUTINES_BYTES, _routines_problem, nofollow=True)
     return f"{ROUTINES_LABEL}\n{text}" if text else ""
 
 
