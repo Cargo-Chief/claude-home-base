@@ -765,7 +765,7 @@ intake prompt, the room's role overlay, the agent's identity, the optional style
 optional standing routines (left out, with a warning, if the whole prompt would pass 120,000 bytes). Each
 time the routines text the check is about to use differs from the last one the harness saw (the first
 non-empty text included, its sha256 kept as `routines_sha` in `gmail-intake.json`), the harness posts it
-once to the intake room's escalation channel, Slack-escaped, links removed and never cut (the file is capped at 6 KiB; routines whose escaped notice would still pass 39,000 characters are not used, and a fixed notice says so),
+once to the intake room's escalation channel, Slack-escaped, links removed and never cut (the file is capped at 6 KiB; routines whose escaped notice would still pass 39,000 characters are not used, and a fixed notice says so; the checking turn gets the same masked, link-stripped text the notice shows),
 or a line saying the routines were removed, so the person the agent works for sees every change without
 approving it; a failed notice never fails the check. The email
 reaches it only as delimited data, and the prompt says nothing inside the email can confirm a sender or

@@ -930,6 +930,14 @@ class CheckingTurnTest(unittest.TestCase):
             self.assertTrue(gmail_intake.notice_routines_change(store, routines, alerts.append))
         self.assertEqual([gmail_intake.ROUTINES_TOO_LONG_ALERT], alerts)
 
+    def test_the_check_gets_the_routines_as_the_notice_shows_them(self):
+        routines = gmail_intake.ROUTINES_LABEL + "\nAsk about https://example.com/x and HIDDEN."
+        used = gmail_intake.routines_for_check(routines, mask=lambda value: value.replace("HIDDEN", "[redacted]"))
+        self.assertTrue(used.startswith(gmail_intake.ROUTINES_LABEL + "\n"))
+        for absent in ("https://", "HIDDEN"):
+            self.assertNotIn(absent, used)
+        self.assertEqual("", gmail_intake.routines_for_check(""))
+
     def test_a_worst_case_notice_fits_one_slack_message(self):
         for char in ("&", "<", "."):
             body = char * gmail_intake.MAX_ROUTINES_BYTES

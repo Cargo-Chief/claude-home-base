@@ -1133,6 +1133,15 @@ def routines_notice_fits(routines: str, mask: Callable[[str], str] = lambda text
     return len(routines_notice_text(routines, mask)) <= MAX_NOTICE_TEXT_CHARS
 
 
+def routines_for_check(routines: str, mask: Callable[[str], str] = lambda text: text) -> str:
+    """The routines the checking turn gets: exactly what the change notice shows (masked, links removed),
+    or "" when the notice could not show them whole."""
+    if not routines or not routines_notice_fits(routines, mask):
+        return ""
+    body = routines[len(ROUTINES_LABEL) + 1:] if routines.startswith(ROUTINES_LABEL + "\n") else routines
+    return f"{ROUTINES_LABEL}\n{strip_links(mask(body), every_link=True)}"
+
+
 def routines_notice_text(routines: str, mask: Callable[[str], str] = lambda text: text) -> str:
     """The change notice for a labelled routines text ("" means removed): the text without its label in a
     code block, cut to MAX_ROUTINES_NOTICE_CHARS, masked, links removed, hosts defanged, Slack-escaped."""
