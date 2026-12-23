@@ -82,7 +82,7 @@ CLOCK_SKEW_SECONDS = 60
 MAX_BODY_CHARS = 30_000
 MAX_DECISION_CHARS = 12_000
 MAX_STYLE_BYTES = 64 * 1024
-MAX_ROUTINES_BYTES = 32 * 1024
+MAX_ROUTINES_BYTES = 8 * 1024
 MAX_LOOKUP_FIELD_CHARS = 200
 
 HISTORY_EXPIRED_ALERT = "Gmail intake: history expired; the cursor was reset to the mailbox's current position; run the catch-up"
@@ -1121,7 +1121,7 @@ def load_routines(env: Mapping[str, str] = os.environ) -> str:
 
 ROUTINES_CHANGED_ALERT = "Gmail intake: the agent's standing routines changed. Current text:"
 ROUTINES_REMOVED_ALERT = "Gmail intake: the agent's standing routines were removed."
-MAX_ROUTINES_NOTICE_CHARS = 3500
+MAX_ROUTINES_NOTICE_CHARS = MAX_ROUTINES_BYTES  # the notice always shows the whole file
 
 
 def routines_notice_text(routines: str, mask: Callable[[str], str] = lambda text: text) -> str:
@@ -1137,12 +1137,12 @@ def routines_notice_text(routines: str, mask: Callable[[str], str] = lambda text
     return f"{ROUTINES_CHANGED_ALERT}\n```\n{body}\n```{note}"
 
 
-def notice_routines_change(store: IntakeStore, routines: str, alert: Callable[[str], None], *,
+def notice_routines_change(store: IntakeStore, routines: str, alert: Callable[[str], bool | None], *,
                            mask: Callable[[str], str] = lambda text: text) -> bool:
     """Post the routines text once each time it differs from the last one seen; True when a notice went.
 
     The first non-empty text counts as a change. Never raises: a failure only logs, and the hash is kept
-    unchanged when the alert itself raised, so a later check tries again.
+    unchanged when the alert raised or returned False, so a later check tries again.
     """
     try:
         sha = hashlib.sha256(routines.encode("utf-8")).hexdigest() if routines else ""
@@ -1151,7 +1151,8 @@ def notice_routines_change(store: IntakeStore, routines: str, alert: Callable[[s
             if previous is None:
                 store.set_routines_sha(sha)
             return False
-        alert(routines_notice_text(routines, mask))
+        if alert(routines_notice_text(routines, mask)) is False:
+            return False
         store.set_routines_sha(sha)
         return True
     except Exception as exc:

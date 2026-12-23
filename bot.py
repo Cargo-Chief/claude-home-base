@@ -6650,20 +6650,22 @@ def _gmail_room_policy() -> RoomPolicy:
     return resolve_room_policy(_load_model_config(), _gmail_intake_config.channel, BOT_USER_ID)
 
 
-def _gmail_alert(text: str) -> None:
-    """Post a fixed intake alert to the intake room's escalation channel (the env override wins)."""
-    audit_logger.warning("GMAIL_INTAKE_ALERT | %s", text)
+def _gmail_alert(text: str) -> bool:
+    """Post an intake alert to the intake room's escalation channel (the env override wins); False if not posted."""
+    audit_logger.warning("GMAIL_INTAKE_ALERT | %s", text.replace("\r", "\\r").replace("\n", "\\n"))
     channel = _gmail_intake_config.escalation_channel if _gmail_intake_config else ""
     if not channel:
         try:
             channel = _gmail_room_policy().escalation_channel
         except Exception as exc:
             logger.warning(f"No escalation channel for a Gmail intake alert: {type(exc).__name__}")
-            return
+            return False
     try:
         slack_client.chat_postMessage(channel=channel, text=text)
     except Exception as exc:
         logger.warning(f"Could not post a Gmail intake alert: {type(exc).__name__}")
+        return False
+    return True
 
 
 def _gmail_run_service(args: list[str]) -> tuple[int, str]:

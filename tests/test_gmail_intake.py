@@ -898,16 +898,28 @@ class CheckingTurnTest(unittest.TestCase):
         self.assertEqual(1, len(alerts))
 
     def test_the_change_notice_text_is_cut_masked_and_cannot_ping_or_link(self):
-        body = "<!channel> see https://example.com/x and example.org ```done``` " + "z" * 4000
+        body = "<!channel> see https://example.com/x and example.org ```done``` " + "z" * (gmail_intake.MAX_ROUTINES_NOTICE_CHARS + 500)
         text = gmail_intake.routines_notice_text(gmail_intake.ROUTINES_LABEL + "\n" + body,
                                                  mask=lambda value: value.replace("see", "[redacted]"))
         self.assertTrue(text.startswith(gmail_intake.ROUTINES_CHANGED_ALERT + "\n```\n"))
-        self.assertTrue(text.endswith("```\n(cut to the first 3500 characters)"))
+        self.assertTrue(text.endswith(f"```\n(cut to the first {gmail_intake.MAX_ROUTINES_NOTICE_CHARS} characters)"))
         for absent in ("<!channel>", "https://", "example.org", "see", "```done"):
             self.assertNotIn(absent, text)
         self.assertIn("&lt;!channel&gt;", text)
         self.assertEqual(2, text.count("```"))
-        self.assertLess(text.count("z"), 3500)
+        self.assertLess(text.count("z"), gmail_intake.MAX_ROUTINES_NOTICE_CHARS)
+
+    def test_a_notice_slack_refused_is_posted_again(self):
+        alerts = []
+        with tempfile.TemporaryDirectory() as temp:
+            store = gmail_intake.IntakeStore(Path(temp) / "gmail-intake.json")
+            self.assertFalse(gmail_intake.notice_routines_change(store, "Ask.", lambda text: False))
+            self.assertIsNone(store.routines_sha())
+            self.assertTrue(gmail_intake.notice_routines_change(store, "Ask.", alerts.append))
+        self.assertEqual(1, len(alerts))
+
+    def test_the_notice_always_covers_the_whole_routines_file(self):
+        self.assertGreaterEqual(gmail_intake.MAX_ROUTINES_NOTICE_CHARS, gmail_intake.MAX_ROUTINES_BYTES)
 
     def test_an_oversized_prompt_drops_the_routines(self):
         fixed = len(gmail_intake.INTAKE_CHECK_PROMPT.encode("utf-8"))
