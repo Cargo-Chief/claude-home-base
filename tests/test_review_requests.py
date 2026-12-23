@@ -281,7 +281,7 @@ class AuditAndTaskTest(unittest.TestCase):
 def policy(review_only=True):
     return RoomPolicy(
         root=Path("/root"), permission_mode="auto", overlay=Path("/root/agent-kit/modes/review-only.md"),
-        escalation_channel="DAPPROVER", backend="claude", model="claude-opus-5-5", effort="high",
+        escalation_channel="DAPPROVER", backend="claude", model="claude-opus-5-6", effort="high",
         role="eng", fallback_backend="codex", fallback_model="gpt-6-sol", fallback_effort="high",
         review_only=review_only,
     )
@@ -829,12 +829,12 @@ class PeerRequestTest(unittest.TestCase):
             "root": "/workspace", "permission_mode": "auto",
             "autonomous_overlay": "agent-kit/modes/review-only.md",
             "private_escalation_channel": "DAPPROVER", "backend": "claude",
-            "model": "claude-opus-5-5", "effort": "high",
+            "model": "claude-opus-5-6", "effort": "high",
             "fallback": {"backend": "codex", "model": "gpt-6-sol", "effort": "high"},
             "review_only": True,
         }
         self.config = {
-            "models": ["claude-opus-5-5"],
+            "models": ["claude-opus-5-6"],
             "channels": {"CREVIEWS": room, "CWORK": {**room, "review_only": False}},
             "peer_review": {"self_github_login": "lisa-cargochief[bot]", "peer_bot_user_ids": ["UNED"]},
         }

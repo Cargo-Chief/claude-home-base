@@ -62,7 +62,7 @@ APPROVED_DELEGATES = {
             "the owner can independently verify. Report unexpected state; do not improvise scope. "
             + DELEGATE_BOUNDARY
         ),
-        "model": "claude-opus-5-5",
+        "model": "claude-opus-5-6",
         "effort": "medium",
     },
     "cargo-chief-mechanical": {
@@ -72,7 +72,7 @@ APPROVED_DELEGATES = {
             "boundaries and return only the requested evidence. Report; do not improvise. "
             + DELEGATE_BOUNDARY
         ),
-        "model": "claude-sonnet-5-5",
+        "model": "claude-sonnet-5-6",
         "effort": "high",
     },
     "cargo-chief-explore": {

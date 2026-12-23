@@ -205,7 +205,7 @@ class RoomChannelIdsTest(unittest.TestCase):
 
 
 class RoomPolicyTest(unittest.TestCase):
-    models = ["claude-opus-4-8[1m]", "claude-sonnet-5-5"]
+    models = ["claude-opus-4-8[1m]", "claude-sonnet-5-6"]
 
     def config(self, channel, **extra):
         value = {"models": self.models, "channels": {"C1": channel}}
@@ -287,7 +287,7 @@ class RoomPolicyTest(unittest.TestCase):
     def test_dm_override_is_resolved_for_current_sender(self):
         config = {
             "models": self.models,
-            "channels": {"D1": self.entry(model="claude-sonnet-5-5")},
+            "channels": {"D1": self.entry(model="claude-sonnet-5-6")},
             "dm_users": {"U1": {"model": "claude-opus-4-8[1m]"}},
         }
         self.assertEqual(resolve_room_policy(config, "D1", "U1").model, "claude-opus-4-8[1m]")
@@ -1365,13 +1365,13 @@ class RuntimePolicyTest(unittest.TestCase):
         def room(root):
             return {
                 "root": str(root), "permission_mode": "auto", "autonomous_overlay": "agent-kit/modes/autonomous.md",
-                "private_escalation_channel": "D1", "backend": "claude", "model": "claude-opus-5-5",
+                "private_escalation_channel": "D1", "backend": "claude", "model": "claude-opus-5-6",
                 "effort": "high", "fallback": {"backend": "codex", "model": "gpt-6-sol", "effort": "high"},
             }
 
         config = self.workspace / "model-config.json"
         config.write_text(json.dumps({
-            "models": ["claude-opus-5-5"],
+            "models": ["claude-opus-5-6"],
             "channels": {"C1": room(second), "C2": room(self.workspace), "C3": room(second)},
         }))
         self.assertEqual([self.workspace, second], daily_status.thread_roots(self.workspace, config_file=config))
@@ -1866,7 +1866,7 @@ class PreflightTest(unittest.TestCase):
 
 
 class ReviewOnlyRoomTest(unittest.TestCase):
-    models = ["claude-opus-5-5"]
+    models = ["claude-opus-5-6"]
     peer = {"self_github_login": "lisa-cargochief[bot]", "peer_bot_user_ids": ["UNED"]}
 
     def entry(self, **overrides):
@@ -1876,7 +1876,7 @@ class ReviewOnlyRoomTest(unittest.TestCase):
             "autonomous_overlay": "agent-kit/modes/review-only.md",
             "private_escalation_channel": "DAPPROVER",
             "backend": "claude",
-            "model": "claude-opus-5-5",
+            "model": "claude-opus-5-6",
             "effort": "high",
             "fallback": {"backend": "codex", "model": "gpt-6-sol", "effort": "high"},
             "review_only": True,
@@ -2156,7 +2156,7 @@ class ReviewOnlyRoomTest(unittest.TestCase):
             overlay.write_text("review only\n")
             policy = RoomPolicy(
                 root=Path(temp), permission_mode="auto", overlay=overlay,
-                escalation_channel="D1", backend="claude", model="claude-opus-5-5",
+                escalation_channel="D1", backend="claude", model="claude-opus-5-6",
                 effort="high", role="eng", fallback_backend="codex",
                 fallback_model="gpt-6-sol", fallback_effort="high", review_only=review_only,
             )
@@ -2220,7 +2220,7 @@ class BrowserMcpTest(unittest.TestCase):
     def command(self, *, review_only=False, cli=None, output=True):
         policy = RoomPolicy(
             root=self.root, permission_mode="auto", overlay=self.overlay,
-            escalation_channel="D1", backend="claude", model="claude-opus-5-5",
+            escalation_channel="D1", backend="claude", model="claude-opus-5-6",
             effort="high", role="eng", fallback_backend="codex",
             fallback_model="gpt-6-sol", fallback_effort="high", review_only=review_only,
         )
@@ -2348,7 +2348,7 @@ class NotionMcpTest(unittest.TestCase):
     def command(self, *, review_only=False, browser=False):
         policy = RoomPolicy(
             root=self.root, permission_mode="auto", overlay=self.overlay,
-            escalation_channel="D1", backend="claude", model="claude-opus-5-5",
+            escalation_channel="D1", backend="claude", model="claude-opus-5-6",
             effort="high", role="eng", fallback_backend="codex",
             fallback_model="gpt-6-sol", fallback_effort="high", review_only=review_only,
         )

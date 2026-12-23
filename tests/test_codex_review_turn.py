@@ -107,7 +107,7 @@ class Base(unittest.TestCase):
         overlay.write_text("review only\n")
         self.policy = RoomPolicy(
             root=self.root, permission_mode="auto", overlay=overlay, escalation_channel="DAPPROVER",
-            backend="claude", model="claude-opus-5-5", effort="high", role="eng",
+            backend="claude", model="claude-opus-5-6", effort="high", role="eng",
             fallback_backend="codex", fallback_model="gpt-6-sol", fallback_effort="high", review_only=True,
         )
         self.texts = []
