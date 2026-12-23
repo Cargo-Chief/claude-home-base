@@ -921,6 +921,15 @@ class CheckingTurnTest(unittest.TestCase):
     def test_the_notice_always_covers_the_whole_routines_file(self):
         self.assertGreaterEqual(gmail_intake.MAX_ROUTINES_NOTICE_CHARS, gmail_intake.MAX_ROUTINES_BYTES)
 
+    def test_routines_too_long_to_show_post_a_fixed_notice_and_are_not_used(self):
+        routines = gmail_intake.ROUTINES_LABEL + "\n" + "a://<" * 2000
+        self.assertFalse(gmail_intake.routines_notice_fits(routines))
+        alerts = []
+        with tempfile.TemporaryDirectory() as temp:
+            store = gmail_intake.IntakeStore(Path(temp) / "gmail-intake.json")
+            self.assertTrue(gmail_intake.notice_routines_change(store, routines, alerts.append))
+        self.assertEqual([gmail_intake.ROUTINES_TOO_LONG_ALERT], alerts)
+
     def test_a_worst_case_notice_fits_one_slack_message(self):
         for char in ("&", "<", "."):
             body = char * gmail_intake.MAX_ROUTINES_BYTES

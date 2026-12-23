@@ -1122,6 +1122,15 @@ def load_routines(env: Mapping[str, str] = os.environ) -> str:
 ROUTINES_CHANGED_ALERT = "Gmail intake: the agent's standing routines changed. Current text:"
 ROUTINES_REMOVED_ALERT = "Gmail intake: the agent's standing routines were removed."
 MAX_ROUTINES_NOTICE_CHARS = MAX_ROUTINES_BYTES  # the notice always shows the whole file
+# Slack truncates a message past 40,000 characters; routines whose escaped notice would pass this are not used.
+MAX_NOTICE_TEXT_CHARS = 39_000
+ROUTINES_TOO_LONG_ALERT = ("Gmail intake: the agent's standing routines changed, but escaped they are too long to "
+                           "show in one message, so the checking turn is not using them.")
+
+
+def routines_notice_fits(routines: str, mask: Callable[[str], str] = lambda text: text) -> bool:
+    """Whether the change notice for these routines shows them whole in one Slack message."""
+    return len(routines_notice_text(routines, mask)) <= MAX_NOTICE_TEXT_CHARS
 
 
 def routines_notice_text(routines: str, mask: Callable[[str], str] = lambda text: text) -> str:
@@ -1151,7 +1160,10 @@ def notice_routines_change(store: IntakeStore, routines: str, alert: Callable[[s
             if previous is None:
                 store.set_routines_sha(sha)
             return False
-        if alert(routines_notice_text(routines, mask)) is False:
+        text = routines_notice_text(routines, mask)
+        if len(text) > MAX_NOTICE_TEXT_CHARS:
+            text = ROUTINES_TOO_LONG_ALERT
+        if alert(text) is False:
             return False
         store.set_routines_sha(sha)
         return True

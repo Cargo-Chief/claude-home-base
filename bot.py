@@ -6719,10 +6719,11 @@ def _gmail_check(data: dict):
         env = quick_turn_env(os.environ, root=root, user=BOT_USER_ID, channel=_gmail_intake_config.channel,
                              thread="")
         routines = gmail_intake.load_routines(os.environ)
+        used_routines = routines if gmail_intake.routines_notice_fits(routines, mask_secret_shapes) else ""
         cmd = build_intake_check_command(
             policy.model, policy.effort, overlay=policy.overlay.read_text(encoding="utf-8"),
             identity_prompt=_identity_prompt(), style_rules=gmail_intake.load_style_rules(os.environ),
-            routines=routines,
+            routines=used_routines,
         )
     except Exception as exc:
         raise gmail_intake.CheckUnavailable("room_policy") from exc
