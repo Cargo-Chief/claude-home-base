@@ -3366,13 +3366,15 @@ def build_quick_command(lane: QuickLaneConfig, *, identity_prompt: str = "", rol
 
 
 def build_intake_check_command(model: str, effort: str, *, overlay: str = "", identity_prompt: str = "",
-                               style_rules: str = "") -> list[str]:
+                               style_rules: str = "", routines: str = "") -> list[str]:
     """The mailbox checking turn: the quick lane's restricted shape (Read, Grep, Glob; no shell, no MCP,
-    no session) with the fixed intake prompt, the room's role overlay, the identity and the style rules."""
+    no session) with the fixed intake prompt, the room's role overlay, the identity, the style rules and
+    the agent's standing routines."""
     if not model.startswith("claude-"):
         raise SafetyError("the checking turn needs a Claude model")
     appended = "\n\n".join(
-        part for part in (gmail_intake_check_prompt, overlay.strip(), identity_prompt.strip(), style_rules.strip())
+        part for part in (gmail_intake_check_prompt, overlay.strip(), identity_prompt.strip(), style_rules.strip(),
+                          routines.strip())
         if part
     )
     return [

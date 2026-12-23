@@ -253,6 +253,23 @@ class CheckingTurnTest(unittest.TestCase):
         cmd = self.popen.call_args.args[0]
         self.assertIn(gmail_intake.STYLE_LABEL + "\nPlain words.", cmd[cmd.index("--append-system-prompt") + 1])
 
+    def test_the_routines_file_is_appended_after_the_style_rules_when_set(self):
+        style = Path(self.temp.name) / "SKILL.md"
+        style.write_text("Plain words.")
+        routines = Path(self.temp.name) / "routines.md"
+        routines.write_text("Ask about the daily summary.")
+        self.proc = FakeProc(claude_json("no result"))
+        env = {"HOME": "/h", "GMAIL_CHECK_STYLE_FILE": str(style), "GMAIL_CHECK_ROUTINES_FILE": str(routines)}
+        self.assertIsNone(self.check(env))
+        cmd = self.popen.call_args.args[0]
+        prompt = cmd[cmd.index("--append-system-prompt") + 1]
+        labelled = gmail_intake.ROUTINES_LABEL + "\nAsk about the daily summary."
+        self.assertIn(labelled, prompt)
+        self.assertLess(prompt.index(gmail_intake.STYLE_LABEL), prompt.index(labelled))
+        self.check({"HOME": "/h", "GMAIL_CHECK_STYLE_FILE": str(style)})
+        cmd = self.popen.call_args.args[0]
+        self.assertNotIn(gmail_intake.ROUTINES_LABEL, cmd[cmd.index("--append-system-prompt") + 1])
+
     def assert_unavailable(self, kind):
         with self.assertRaises(gmail_intake.CheckUnavailable) as caught:
             self.check()

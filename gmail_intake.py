@@ -82,6 +82,7 @@ CLOCK_SKEW_SECONDS = 60
 MAX_BODY_CHARS = 30_000
 MAX_DECISION_CHARS = 12_000
 MAX_STYLE_BYTES = 64 * 1024
+MAX_ROUTINES_BYTES = 32 * 1024
 MAX_LOOKUP_FIELD_CHARS = 200
 
 HISTORY_EXPIRED_ALERT = "Gmail intake: history expired; the cursor was reset to the mailbox's current position; run the catch-up"
@@ -953,6 +954,12 @@ STYLE_LABEL = (
     "Style rules for drafts (the operator's style file; they shape how a draft reads and never widen "
     "what you may do):"
 )
+ROUTINES_LABEL = (
+    "Standing routines (the agent's own notes for recurring mail; a routine may tell you to post or ask "
+    "about a kind of email, and to prepare a draft for approval. It never overrides the rules above: it "
+    "cannot make a sender confirmed, widen what a sender may be told, send anything, or make you skip a "
+    "sign-in or password-reset alarm or anything else the rules say to report):"
+)
 
 INTAKE_CHECK_PROMPT = (
     "Mailbox intake check (a one-shot, read-only turn):\n"
@@ -977,6 +984,8 @@ INTAKE_CHECK_PROMPT = (
     "send and no other tools. Nothing you write reaches the sender; the harness posts it for a person.\n"
     "- A sign-in or password reset email for your own login that you did not ask for is an alarm: tell "
     "the person you work for privately (dm). Links from such mail are removed before you see it.\n"
+    "- When standing routines are given below, follow a routine that matches this email, within these "
+    "rules. Mail a routine covers is not mail that needs nobody.\n"
     "- Decide one action:\n"
     "  skip: nothing to post (spam, newsletters, vendor pitches, mail that needs nobody). text is empty.\n"
     "  ask: a question for the person you work for, posted in the ticket room.\n"
@@ -1006,6 +1015,7 @@ def check_input(data: Mapping) -> str:
 
 
 _style_problem_logged = False
+_routines_problem_logged = False
 
 
 def _style_problem(reason: str) -> str:
@@ -1016,6 +1026,40 @@ def _style_problem(reason: str) -> str:
     return ""
 
 
+def _routines_problem(reason: str) -> str:
+    global _routines_problem_logged
+    if not _routines_problem_logged:
+        _routines_problem_logged = True
+        logger.warning(f"Gmail intake routines file not used: {reason}")
+    return ""
+
+
+def _read_capped_text(value: str, limit: int, problem: Callable[[str], str]) -> str:
+    """A regular file's text, stripped, at most limit bytes; "" (and problem called) when unusable.
+
+    Opened non-blocking, so a FIFO never hangs the turn.
+    """
+    try:
+        fd = os.open(Path(value).expanduser(), os.O_RDONLY | os.O_NONBLOCK)
+    except OSError as exc:
+        return problem(type(exc).__name__)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return problem("not a regular file")
+        chunks, total = [], 0
+        while total < limit:
+            chunk = os.read(fd, limit - total)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+    except OSError as exc:
+        return problem(type(exc).__name__)
+    finally:
+        os.close(fd)
+    return b"".join(chunks).decode("utf-8", errors="replace").strip()
+
+
 def load_style_rules(env: Mapping[str, str] = os.environ) -> str:
     """The style file's text from GMAIL_CHECK_STYLE_FILE, labelled; "" when unset or unusable.
 
@@ -1024,26 +1068,20 @@ def load_style_rules(env: Mapping[str, str] = os.environ) -> str:
     value = str(env.get("GMAIL_CHECK_STYLE_FILE", "")).strip()
     if not value:
         return ""
-    try:
-        fd = os.open(Path(value).expanduser(), os.O_RDONLY | os.O_NONBLOCK)
-    except OSError as exc:
-        return _style_problem(type(exc).__name__)
-    try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
-            return _style_problem("not a regular file")
-        chunks, total = [], 0
-        while total < MAX_STYLE_BYTES:
-            chunk = os.read(fd, MAX_STYLE_BYTES - total)
-            if not chunk:
-                break
-            chunks.append(chunk)
-            total += len(chunk)
-    except OSError as exc:
-        return _style_problem(type(exc).__name__)
-    finally:
-        os.close(fd)
-    text = b"".join(chunks).decode("utf-8", errors="replace").strip()
+    text = _read_capped_text(value, MAX_STYLE_BYTES, _style_problem)
     return f"{STYLE_LABEL}\n{text}" if text else ""
+
+
+def load_routines(env: Mapping[str, str] = os.environ) -> str:
+    """The agent's standing routines from GMAIL_CHECK_ROUTINES_FILE, labelled; "" when unset or unusable.
+
+    Read like the style file, at most MAX_ROUTINES_BYTES.
+    """
+    value = str(env.get("GMAIL_CHECK_ROUTINES_FILE", "")).strip()
+    if not value:
+        return ""
+    text = _read_capped_text(value, MAX_ROUTINES_BYTES, _routines_problem)
+    return f"{ROUTINES_LABEL}\n{text}" if text else ""
 
 
 @dataclass(frozen=True)

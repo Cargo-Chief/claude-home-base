@@ -751,6 +751,49 @@ class CheckingTurnTest(unittest.TestCase):
         self.assertEqual(gmail_intake.STYLE_LABEL + "\nShort sentences.", rules)
         self.assertIn("Style rules for drafts", rules)
 
+    def test_a_routines_path_that_is_not_a_regular_file_gives_nothing_and_logs_once(self):
+        with tempfile.TemporaryDirectory() as temp:
+            fifo = Path(temp) / "fifo"
+            os.mkfifo(fifo)
+            gmail_intake._routines_problem_logged = False
+            with self.assertLogs("gmail_intake", level="WARNING") as logs:
+                self.assertEqual("", gmail_intake.load_routines({"GMAIL_CHECK_ROUTINES_FILE": str(fifo)}))
+                self.assertEqual("", gmail_intake.load_routines({"GMAIL_CHECK_ROUTINES_FILE": temp}))
+                logging.getLogger("gmail_intake").warning("end")
+            self.assertEqual(2, len(logs.output))
+            self.assertIn("routines file not used", logs.output[0])
+            big = Path(temp) / "big.md"
+            big.write_bytes(b"x" * (gmail_intake.MAX_ROUTINES_BYTES + 100))
+            routines = gmail_intake.load_routines({"GMAIL_CHECK_ROUTINES_FILE": str(big)})
+            self.assertEqual(gmail_intake.MAX_ROUTINES_BYTES, routines.count("x"))
+
+    def test_routines_come_from_an_optional_file(self):
+        self.assertEqual("", gmail_intake.load_routines({}))
+        self.assertEqual("", gmail_intake.load_routines({"GMAIL_CHECK_ROUTINES_FILE": "/nonexistent/routines.md"}))
+        with tempfile.TemporaryDirectory() as temp:
+            empty = Path(temp) / "empty.md"
+            empty.write_text("  \n")
+            self.assertEqual("", gmail_intake.load_routines({"GMAIL_CHECK_ROUTINES_FILE": str(empty)}))
+            path = Path(temp) / "routines.md"
+            path.write_text("When the daily summary arrives, ask with a draft.\n")
+            routines = gmail_intake.load_routines({"GMAIL_CHECK_ROUTINES_FILE": str(path)})
+        self.assertEqual(gmail_intake.ROUTINES_LABEL + "\nWhen the daily summary arrives, ask with a draft.", routines)
+        self.assertIn("Standing routines", routines)
+        self.assertIn("never overrides the rules above", routines)
+
+    def test_the_prompt_says_to_follow_a_matching_routine(self):
+        prompt = gmail_intake.INTAKE_CHECK_PROMPT
+        self.assertIn("follow a routine that matches this email", prompt)
+        self.assertIn("Mail a routine covers is not mail that needs nobody", prompt)
+
+    def test_routines_are_appended_after_the_style_rules(self):
+        cmd = cargo_chief_safety.build_intake_check_command(
+            "claude-opus-5-6", "high", style_rules="STYLE", routines="ROUTINES")
+        prompt = cmd[cmd.index("--append-system-prompt") + 1]
+        self.assertLess(prompt.index("STYLE"), prompt.index("ROUTINES"))
+        bare = cargo_chief_safety.build_intake_check_command("claude-opus-5-6", "high", routines="  ")
+        self.assertEqual(gmail_intake.INTAKE_CHECK_PROMPT, bare[bare.index("--append-system-prompt") + 1])
+
     def test_a_result_line_parses_strictly(self):
         parse = gmail_intake.parse_intake_result
         for action in ("ask", "draft", "dm"):

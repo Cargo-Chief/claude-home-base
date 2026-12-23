@@ -6718,6 +6718,7 @@ def _gmail_check(data: dict):
         cmd = build_intake_check_command(
             policy.model, policy.effort, overlay=policy.overlay.read_text(encoding="utf-8"),
             identity_prompt=_identity_prompt(), style_rules=gmail_intake.load_style_rules(os.environ),
+            routines=gmail_intake.load_routines(os.environ),
         )
     except Exception as exc:
         raise gmail_intake.CheckUnavailable("room_policy") from exc

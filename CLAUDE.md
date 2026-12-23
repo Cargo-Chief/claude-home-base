@@ -203,7 +203,8 @@ preflight. Keep broadly useful transport improvements separable so they can be p
     (`OWN_ADDRESS_TEXT`, no turn). `WatchRenewer` (`tick` catches everything; `nudge` from `on_no_cursor`;
     `on_renewed` submits a pass). Both start in `_start_gmail_intake` from `main`;
   - the checking turn: `INTAKE_CHECK_PROMPT`, `check_input` (delimited data), `load_style_rules`
-    (`GMAIL_CHECK_STYLE_FILE`, regular files only, non-blocking), `cargo_chief_safety.build_intake_check_command`
+    (`GMAIL_CHECK_STYLE_FILE`) and `load_routines` (`GMAIL_CHECK_ROUTINES_FILE`), both regular files only,
+    non-blocking, `cargo_chief_safety.build_intake_check_command`
     (the quick lane's `QUICK_TOOLS`, `QUICK_DENY_RULES`, `--restricted`, `--strict-mcp-config`; never Bash,
     never Codex), `classify_check_output` and `parse_intake_result` (strict `INTAKE_RESULT` last line), and
     the bot's `_gmail_check` (`_limit_paused`, `quick_turn_env`, `_stop_oneshot_process` shared with
