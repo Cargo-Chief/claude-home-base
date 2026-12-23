@@ -127,6 +127,7 @@ from cargo_chief_safety import (
     own_thread_workspace,
     record_thread_facts,
     mark_thread_answered,
+    mask_secret_shapes,
     thread_entry,
     MY_THREADS_OPENING_CHARS,
     thread_matches,
@@ -6715,13 +6716,16 @@ def _gmail_check(data: dict):
         root = policy.root
         env = quick_turn_env(os.environ, root=root, user=BOT_USER_ID, channel=_gmail_intake_config.channel,
                              thread="")
+        routines = gmail_intake.load_routines(os.environ)
         cmd = build_intake_check_command(
             policy.model, policy.effort, overlay=policy.overlay.read_text(encoding="utf-8"),
             identity_prompt=_identity_prompt(), style_rules=gmail_intake.load_style_rules(os.environ),
-            routines=gmail_intake.load_routines(os.environ),
+            routines=routines,
         )
     except Exception as exc:
         raise gmail_intake.CheckUnavailable("room_policy") from exc
+    # Every change to the routines reaches the person the agent works for; it never fails the check.
+    gmail_intake.notice_routines_change(_gmail_store, routines, _gmail_alert, mask=mask_secret_shapes)
     try:
         proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                 text=True, cwd=root / "docs", env=env, start_new_session=True)

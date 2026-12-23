@@ -402,7 +402,8 @@ class StoreTest(unittest.TestCase):
         self.store.record_skip("m2", "newsletter", "2026-12-21")
         self.assertEqual(0o600, self.path.stat().st_mode & 0o777)
         saved = json.loads(self.path.read_text())
-        self.assertEqual({"cursor", "watch_expiration_ms", "seen", "threads", "retry", "systemic", "skips"}, set(saved))
+        self.assertEqual({"cursor", "watch_expiration_ms", "seen", "threads", "retry", "systemic", "skips",
+                          "routines_sha"}, set(saved))
         self.assertEqual({"thread_id", "key", "attempts", "at", "last"}, set(saved["retry"]["m1"]))
         self.assertEqual({"category", "date", "at"}, set(saved["skips"]["m2"]))
 
@@ -730,7 +731,7 @@ class CheckingTurnTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             fifo = Path(temp) / "fifo"
             os.mkfifo(fifo)
-            gmail_intake._style_problem_logged = False
+            gmail_intake._file_problems_logged.clear()
             with self.assertLogs("gmail_intake", level="WARNING") as logs:
                 self.assertEqual("", gmail_intake.load_style_rules({"GMAIL_CHECK_STYLE_FILE": str(fifo)}))
                 self.assertEqual("", gmail_intake.load_style_rules({"GMAIL_CHECK_STYLE_FILE": temp}))
@@ -753,9 +754,10 @@ class CheckingTurnTest(unittest.TestCase):
 
     def test_a_routines_path_that_is_not_a_regular_file_gives_nothing_and_logs_once(self):
         with tempfile.TemporaryDirectory() as temp:
+            temp = os.path.realpath(temp)
             fifo = Path(temp) / "fifo"
             os.mkfifo(fifo)
-            gmail_intake._routines_problem_logged = False
+            gmail_intake._file_problems_logged.clear()
             with self.assertLogs("gmail_intake", level="WARNING") as logs:
                 self.assertEqual("", gmail_intake.load_routines({"GMAIL_CHECK_ROUTINES_FILE": str(fifo)}))
                 self.assertEqual("", gmail_intake.load_routines({"GMAIL_CHECK_ROUTINES_FILE": temp}))
@@ -771,6 +773,7 @@ class CheckingTurnTest(unittest.TestCase):
         self.assertEqual("", gmail_intake.load_routines({}))
         self.assertEqual("", gmail_intake.load_routines({"GMAIL_CHECK_ROUTINES_FILE": "/nonexistent/routines.md"}))
         with tempfile.TemporaryDirectory() as temp:
+            temp = os.path.realpath(temp)
             empty = Path(temp) / "empty.md"
             empty.write_text("  \n")
             self.assertEqual("", gmail_intake.load_routines({"GMAIL_CHECK_ROUTINES_FILE": str(empty)}))
@@ -783,6 +786,7 @@ class CheckingTurnTest(unittest.TestCase):
 
     def test_routines_refuse_a_symlink_and_drop_nul_bytes(self):
         with tempfile.TemporaryDirectory() as temp:
+            temp = os.path.realpath(temp)
             target = Path(temp) / "other.md"
             target.write_text("not routines\n")
             link = Path(temp) / "routines.md"
@@ -792,6 +796,132 @@ class CheckingTurnTest(unittest.TestCase):
             nul.write_bytes(b"Ask\x00 about it.\n")
             routines = gmail_intake.load_routines({"GMAIL_CHECK_ROUTINES_FILE": str(nul)})
         self.assertEqual(gmail_intake.ROUTINES_LABEL + "\nAsk about it.", routines)
+
+    def test_file_problems_log_once_per_reason(self):
+        gmail_intake._file_problems_logged.clear()
+        with tempfile.TemporaryDirectory() as temp:
+            temp = os.path.realpath(temp)
+            fifo = Path(temp) / "fifo"
+            os.mkfifo(fifo)
+            env = {"GMAIL_CHECK_ROUTINES_FILE": str(fifo)}
+            with self.assertLogs("gmail_intake", level="WARNING") as logs:
+                for _ in range(2):
+                    self.assertEqual("", gmail_intake.load_routines(env))
+                    self.assertEqual("", gmail_intake.load_routines({"GMAIL_CHECK_ROUTINES_FILE": temp + "/none"}))
+                    self.assertEqual("", gmail_intake.load_style_rules({"GMAIL_CHECK_STYLE_FILE": str(fifo)}))
+        self.assertEqual(3, len(logs.output))
+        self.assertIn("routines file not used: not a regular file", logs.output[0])
+        self.assertIn("routines file not used: FileNotFoundError", logs.output[1])
+        self.assertIn("style file not used: not a regular file", logs.output[2])
+
+    def test_an_unknown_home_is_an_unusable_file(self):
+        gmail_intake._file_problems_logged.clear()
+        with self.assertLogs("gmail_intake", level="WARNING") as logs:
+            self.assertEqual("", gmail_intake.load_routines(
+                {"GMAIL_CHECK_ROUTINES_FILE": "~no-such-user-for-this-test/routines.md"}))
+        self.assertIn("RuntimeError", logs.output[0])
+
+    def test_routines_refuse_a_hardlink_and_a_symlinked_directory(self):
+        gmail_intake._file_problems_logged.clear()
+        with tempfile.TemporaryDirectory() as temp:
+            temp = os.path.realpath(temp)
+            real = Path(temp) / "real"
+            real.mkdir()
+            path = real / "routines.md"
+            path.write_text("Ask about it.\n")
+            env = {"GMAIL_CHECK_ROUTINES_FILE": str(path)}
+            self.assertEqual(gmail_intake.ROUTINES_LABEL + "\nAsk about it.", gmail_intake.load_routines(env))
+            linked_dir = Path(temp) / "linked"
+            linked_dir.symlink_to(real)
+            with self.assertLogs("gmail_intake", level="WARNING") as logs:
+                self.assertEqual("", gmail_intake.load_routines(
+                    {"GMAIL_CHECK_ROUTINES_FILE": str(linked_dir / "routines.md")}))
+                os.link(path, Path(temp) / "other.md")
+                self.assertEqual("", gmail_intake.load_routines(env))
+            self.assertIn("symlink in path", logs.output[0])
+            self.assertIn("hardlinked", logs.output[1])
+            # The style file is read the old way: a symlinked directory is fine there.
+            style = gmail_intake.load_style_rules({"GMAIL_CHECK_STYLE_FILE": str(linked_dir / "routines.md")})
+            self.assertEqual(gmail_intake.STYLE_LABEL + "\nAsk about it.", style)
+
+    def test_an_oversized_routines_file_is_cut_and_logged(self):
+        gmail_intake._file_problems_logged.clear()
+        limit = gmail_intake.MAX_ROUTINES_BYTES
+        with tempfile.TemporaryDirectory() as temp:
+            temp = os.path.realpath(temp)
+            exact = Path(temp) / "exact.md"
+            exact.write_bytes(b"y" * limit)
+            with self.assertLogs("gmail_intake", level="WARNING") as logs:
+                exact_text = gmail_intake.load_routines({"GMAIL_CHECK_ROUTINES_FILE": str(exact)})
+                self.assertEqual(gmail_intake.ROUTINES_LABEL + "\n" + "y" * limit, exact_text)
+                big = Path(temp) / "big.md"
+                big.write_bytes(b"x" * (limit + 5))
+                routines = gmail_intake.load_routines({"GMAIL_CHECK_ROUTINES_FILE": str(big)})
+                logging.getLogger("gmail_intake").warning("end")
+        self.assertEqual(limit, routines.count("x"))
+        self.assertEqual(2, len(logs.output))
+        self.assertIn(f"routines file cut: over {limit} bytes; the rest was ignored", logs.output[0])
+
+    def test_the_store_keeps_the_routines_hash(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "gmail-intake.json"
+            store = gmail_intake.IntakeStore(path)
+            self.assertIsNone(store.routines_sha())
+            store.set_routines_sha("a" * 64)
+            store.record_skip("m1", "spam", "2026-01-01")
+            self.assertEqual("a" * 64, gmail_intake.IntakeStore(path).routines_sha())
+            store.set_routines_sha("")
+            self.assertEqual("", store.routines_sha())
+            path.write_text(json.dumps({"routines_sha": "not a hash"}))
+            self.assertIsNone(store.routines_sha())
+
+    def test_the_change_notice_posts_each_change_once(self):
+        alerts = []
+        with tempfile.TemporaryDirectory() as temp:
+            store = gmail_intake.IntakeStore(Path(temp) / "gmail-intake.json")
+            notice = lambda text: gmail_intake.notice_routines_change(store, text, alerts.append)
+            self.assertFalse(notice(""))
+            self.assertEqual("", store.routines_sha())
+            labelled = gmail_intake.ROUTINES_LABEL + "\nAsk about it."
+            self.assertTrue(notice(labelled))
+            self.assertFalse(notice(labelled))
+            self.assertTrue(notice(""))
+            self.assertFalse(notice(""))
+        self.assertEqual([gmail_intake.ROUTINES_CHANGED_ALERT + "\n```\nAsk about it.\n```",
+                          gmail_intake.ROUTINES_REMOVED_ALERT], alerts)
+
+    def test_the_first_routines_seen_count_as_a_change(self):
+        alerts = []
+        with tempfile.TemporaryDirectory() as temp:
+            store = gmail_intake.IntakeStore(Path(temp) / "gmail-intake.json")
+            self.assertTrue(gmail_intake.notice_routines_change(store, "Ask.", alerts.append))
+        self.assertEqual(1, len(alerts))
+
+    def test_the_change_notice_text_is_cut_masked_and_cannot_ping_or_link(self):
+        body = "<!channel> see https://example.com/x and example.org ```done``` " + "z" * 4000
+        text = gmail_intake.routines_notice_text(gmail_intake.ROUTINES_LABEL + "\n" + body,
+                                                 mask=lambda value: value.replace("see", "[redacted]"))
+        self.assertTrue(text.startswith(gmail_intake.ROUTINES_CHANGED_ALERT + "\n```\n"))
+        self.assertTrue(text.endswith("```\n(cut to the first 3500 characters)"))
+        for absent in ("<!channel>", "https://", "example.org", "see", "```done"):
+            self.assertNotIn(absent, text)
+        self.assertIn("&lt;!channel&gt;", text)
+        self.assertEqual(2, text.count("```"))
+        self.assertLess(text.count("z"), 3500)
+
+    def test_an_oversized_prompt_drops_the_routines(self):
+        fixed = len(gmail_intake.INTAKE_CHECK_PROMPT.encode("utf-8"))
+        big = "o" * (cargo_chief_safety.MAX_INTAKE_SYSTEM_PROMPT_BYTES - fixed - 1000)
+        cmd = cargo_chief_safety.build_intake_check_command("claude-opus-5-6", "high", overlay=big,
+                                                            routines="ROUTINES")
+        self.assertIn("ROUTINES", cmd[cmd.index("--append-system-prompt") + 1])
+        with self.assertLogs("bot.safety", level="WARNING") as logs:
+            cmd = cargo_chief_safety.build_intake_check_command("claude-opus-5-6", "high", overlay=big,
+                                                                routines="R" * 2000)
+        prompt = cmd[cmd.index("--append-system-prompt") + 1]
+        self.assertNotIn("RRRR", prompt)
+        self.assertIn(big, prompt)
+        self.assertIn("standing routines left out", logs.output[0])
 
     def test_the_prompt_says_to_follow_a_matching_routine(self):
         prompt = gmail_intake.INTAKE_CHECK_PROMPT

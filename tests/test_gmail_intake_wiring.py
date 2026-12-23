@@ -194,7 +194,9 @@ class CheckingTurnTest(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
-        root = Path(self.temp.name)
+        # Real path: the routines file is refused behind a symlinked directory (macOS /var).
+        root = Path(os.path.realpath(self.temp.name))
+        self.root = root
         overlay = root / "overlay.md"
         overlay.write_text("ROLE RULES")
         self.policy = FakePolicy(root, overlay)
@@ -203,6 +205,7 @@ class CheckingTurnTest(unittest.TestCase):
         self.popen = mock.MagicMock(side_effect=lambda *args, **kwargs: self.proc)
         self.stopped = []
         self.pauses = []
+        self.alerts = []
         import cargo_chief_safety
         from openai_fallback import is_claude_limit_notice
         self.ns = load(
@@ -216,6 +219,8 @@ class CheckingTurnTest(unittest.TestCase):
                                       TimeoutExpired=subprocess.TimeoutExpired),
             stop_process_tree=self.stopped.append, is_claude_limit_notice=is_claude_limit_notice,
             reply_leaks_secret=cargo_chief_safety.reply_leaks_secret, logger=mock.MagicMock(),
+            _gmail_store=gmail_intake.IntakeStore(root / "state" / "gmail-intake.json"),
+            _gmail_alert=self.alerts.append, mask_secret_shapes=cargo_chief_safety.mask_secret_shapes,
         )
 
     def check(self, env=None):
@@ -256,7 +261,7 @@ class CheckingTurnTest(unittest.TestCase):
     def test_the_routines_file_is_appended_after_the_style_rules_when_set(self):
         style = Path(self.temp.name) / "SKILL.md"
         style.write_text("Plain words.")
-        routines = Path(self.temp.name) / "routines.md"
+        routines = self.root / "routines.md"
         routines.write_text("Ask about the daily summary.")
         self.proc = FakeProc(claude_json("no result"))
         env = {"HOME": "/h", "GMAIL_CHECK_STYLE_FILE": str(style), "GMAIL_CHECK_ROUTINES_FILE": str(routines)}
@@ -269,6 +274,40 @@ class CheckingTurnTest(unittest.TestCase):
         self.check({"HOME": "/h", "GMAIL_CHECK_STYLE_FILE": str(style)})
         cmd = self.popen.call_args.args[0]
         self.assertNotIn(gmail_intake.ROUTINES_LABEL, cmd[cmd.index("--append-system-prompt") + 1])
+
+    def test_a_routines_change_is_posted_once_and_a_cleared_file_once(self):
+        routines = self.root / "routines.md"
+        routines.write_text("Ask about the daily summary. <!here>")
+        self.proc = FakeProc(claude_json("no result"))
+        env = {"HOME": "/h", "GMAIL_CHECK_ROUTINES_FILE": str(routines)}
+        self.check(env)
+        self.check(env)
+        self.assertEqual(1, len(self.alerts))
+        self.assertTrue(self.alerts[0].startswith(gmail_intake.ROUTINES_CHANGED_ALERT))
+        self.assertIn("Ask about the daily summary. &lt;!here&gt;", self.alerts[0])
+        self.assertNotIn(gmail_intake.ROUTINES_LABEL, self.alerts[0])
+        routines.write_text("Ask about the weekly summary.")
+        self.check(env)
+        self.assertEqual(2, len(self.alerts))
+        self.assertIn("weekly summary", self.alerts[1])
+        routines.unlink()
+        self.check(env)
+        self.check(env)
+        self.assertEqual([gmail_intake.ROUTINES_REMOVED_ALERT], self.alerts[2:])
+
+    def test_a_failed_change_notice_never_fails_the_check(self):
+        routines = self.root / "routines.md"
+        routines.write_text("Ask about the daily summary.")
+
+        def broken(text):
+            raise RuntimeError("slack down")
+
+        self.ns["_gmail_alert"] = broken
+        line = "INTAKE_RESULT " + json.dumps({"action": "ask", "category": "support", "text": "Q"})
+        self.proc = FakeProc(claude_json(line))
+        decision = self.check({"HOME": "/h", "GMAIL_CHECK_ROUTINES_FILE": str(routines)})
+        self.assertEqual(gmail_intake.IntakeDecision("ask", "support", "Q"), decision)
+        self.assertIsNone(self.ns["_gmail_store"].routines_sha())
 
     def assert_unavailable(self, kind):
         with self.assertRaises(gmail_intake.CheckUnavailable) as caught:
