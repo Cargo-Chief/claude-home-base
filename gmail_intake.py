@@ -82,7 +82,7 @@ CLOCK_SKEW_SECONDS = 60
 MAX_BODY_CHARS = 30_000
 MAX_DECISION_CHARS = 12_000
 MAX_STYLE_BYTES = 64 * 1024
-MAX_ROUTINES_BYTES = 8 * 1024
+MAX_ROUTINES_BYTES = 6 * 1024  # escaped (& becomes &amp;) it still fits one Slack message
 MAX_LOOKUP_FIELD_CHARS = 200
 
 HISTORY_EXPIRED_ALERT = "Gmail intake: history expired; the cursor was reset to the mailbox's current position; run the catch-up"

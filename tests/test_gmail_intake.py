@@ -921,6 +921,13 @@ class CheckingTurnTest(unittest.TestCase):
     def test_the_notice_always_covers_the_whole_routines_file(self):
         self.assertGreaterEqual(gmail_intake.MAX_ROUTINES_NOTICE_CHARS, gmail_intake.MAX_ROUTINES_BYTES)
 
+    def test_a_worst_case_notice_fits_one_slack_message(self):
+        for char in ("&", "<", "."):
+            body = char * gmail_intake.MAX_ROUTINES_BYTES
+            text = gmail_intake.routines_notice_text(gmail_intake.ROUTINES_LABEL + "\n" + body)
+            self.assertLess(len(text), 40_000)
+            self.assertNotIn("(cut to the first", text)
+
     def test_an_oversized_prompt_drops_the_routines(self):
         fixed = len(gmail_intake.INTAKE_CHECK_PROMPT.encode("utf-8"))
         big = "o" * (cargo_chief_safety.MAX_INTAKE_SYSTEM_PROMPT_BYTES - fixed - 1000)

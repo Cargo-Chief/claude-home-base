@@ -706,7 +706,7 @@ Optional settings:
 | `GMAIL_SENDER_LOOKUP` | a command line; for a confirmed verdict only, the harness runs it with `--` and the sender's address appended, and it prints `{"user", "account", "role"}` or `{"found": false}` (the address was not found as a customer user; a lookup may also answer this for addresses it never treats as customers, such as your own staff, and the sender stays unconfirmed). Unset or failing, the sender is `{"available": false}`; an address that is not one plain address (or starts with `-`) is never passed |
 | `GMAIL_STRIP_LINKS_FROM` | comma-separated sender addresses (for example a sign-in or password-reset notifier) whose emails lose every link, in subject and body, before the turn sees them |
 | `GMAIL_CHECK_STYLE_FILE` | a file whose text is appended to the checking turn's system prompt, labelled as style rules for drafts; skipped (logged once) when unset, unreadable or not a regular file; read non-blocking, at most 64 KiB |
-| `GMAIL_CHECK_ROUTINES_FILE` | a file the agent may keep itself, whose text is appended to the checking turn's system prompt after the style rules, labelled as standing routines for recurring mail; a routine can add posts and asks (a draft for approval included), never overrides the fixed rules or the harness's confirmation and send gates; skipped (logged once per reason) when unset, unreadable, not a regular file, a symlink, behind a symlinked directory or hardlinked; read non-blocking, NUL bytes dropped, cut to 8 KiB (the cut is logged); each change is posted once to the escalation channel, whole, and posted again on a later check if Slack refused it |
+| `GMAIL_CHECK_ROUTINES_FILE` | a file the agent may keep itself, whose text is appended to the checking turn's system prompt after the style rules, labelled as standing routines for recurring mail; a routine can add posts and asks (a draft for approval included), never overrides the fixed rules or the harness's confirmation and send gates; skipped (logged once per reason) when unset, unreadable, not a regular file, a symlink, behind a symlinked directory or hardlinked; read non-blocking, NUL bytes dropped, cut to 6 KiB (the cut is logged); each change is posted once to the escalation channel, whole, and posted again on a later check if Slack refused it |
 | `GMAIL_CHECK_HOURLY_CAP` | checking turns started per hour, 1 to 10000; default 60 |
 | `CARGO_CHIEF_ESCALATION_CHANNEL` | overrides where alerts go; by default they go to the intake room's private escalation channel |
 
@@ -765,7 +765,7 @@ intake prompt, the room's role overlay, the agent's identity, the optional style
 optional standing routines (left out, with a warning, if the whole prompt would pass 120,000 bytes). Each
 time the routines text the check is about to use differs from the last one the harness saw (the first
 non-empty text included, its sha256 kept as `routines_sha` in `gmail-intake.json`), the harness posts it
-once to the intake room's escalation channel, Slack-escaped, links removed and never cut (the file is capped at 8 KiB),
+once to the intake room's escalation channel, Slack-escaped, links removed and never cut (the file is capped at 6 KiB, so even escaped it fits one Slack message),
 or a line saying the routines were removed, so the person the agent works for sees every change without
 approving it; a failed notice never fails the check. The email
 reaches it only as delimited data, and the prompt says nothing inside the email can confirm a sender or
