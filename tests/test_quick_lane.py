@@ -35,7 +35,7 @@ from cargo_chief_safety import (
 from notify_marker import apply_notify_marker
 
 BOT = Path(__file__).parents[1] / "bot.py"
-LANE = QuickLaneConfig(model="claude-opus-5-5", effort="medium")
+LANE = QuickLaneConfig(model="claude-opus-5-6", effort="medium")
 
 
 def result(text, **extra):
@@ -48,15 +48,15 @@ class QuickLaneConfigTest(unittest.TestCase):
 		self.assertIsNone(quick_lane_config(None))
 
 	def test_a_valid_block_parses_with_a_default_timeout(self):
-		lane = quick_lane_config({"quick_lane": {"model": "claude-opus-5-5", "effort": "medium"}})
-		self.assertEqual(QuickLaneConfig("claude-opus-5-5", "medium", safety.QUICK_LANE_DEFAULT_TIMEOUT), lane)
+		lane = quick_lane_config({"quick_lane": {"model": "claude-opus-5-6", "effort": "medium"}})
+		self.assertEqual(QuickLaneConfig("claude-opus-5-6", "medium", safety.QUICK_LANE_DEFAULT_TIMEOUT), lane)
 
 	def test_an_invalid_block_is_refused_as_a_safety_error(self):
 		for block in (
-			"on", {"model": "gpt-6-sol", "effort": "medium"}, {"model": "claude-opus-5-5", "effort": "fast"},
-			{"model": "claude-opus-5-5", "effort": ["medium"]}, {"model": "claude-opus-5-5", "effort": {"a": 1}},
-			{"model": "claude-opus-5-5", "effort": "medium", "timeout": 5},
-			{"model": "claude-opus-5-5", "effort": "medium", "timeout": True},
+			"on", {"model": "gpt-6-sol", "effort": "medium"}, {"model": "claude-opus-5-6", "effort": "fast"},
+			{"model": "claude-opus-5-6", "effort": ["medium"]}, {"model": "claude-opus-5-6", "effort": {"a": 1}},
+			{"model": "claude-opus-5-6", "effort": "medium", "timeout": 5},
+			{"model": "claude-opus-5-6", "effort": "medium", "timeout": True},
 		):
 			with self.subTest(block), self.assertRaises(SafetyError):
 				quick_lane_config({"quick_lane": block})
@@ -66,7 +66,7 @@ class QuickCommandTest(unittest.TestCase):
 	def test_the_turn_has_no_shell_and_is_restricted_and_one_shot(self):
 		cmd = build_quick_command(LANE, identity_prompt="I am Ned.")
 		for flag, value in (("--permission-mode", "dontAsk"), ("--tools", "Read,Grep,Glob"),
-		                    ("--model", "claude-opus-5-5"), ("--effort", "medium"), ("--output-format", "json")):
+		                    ("--model", "claude-opus-5-6"), ("--effort", "medium"), ("--output-format", "json")):
 			self.assertEqual(value, cmd[cmd.index(flag) + 1])
 		self.assertNotIn("Bash", " ".join(cmd[:cmd.index("--append-system-prompt")]))
 		for flag in ("--restricted", "--strict-mcp-config"):
@@ -226,7 +226,7 @@ class LaneForTest(unittest.TestCase):
 	def setUp(self):
 		self.live = {}
 		self.paused = False
-		self.config = {"quick_lane": {"model": "claude-opus-5-5", "effort": "medium"}}
+		self.config = {"quick_lane": {"model": "claude-opus-5-6", "effort": "medium"}}
 		self.ns = load_functions(
 			quick_lane_config=quick_lane_config, _load_model_config=lambda: self.config,
 			_limit_paused=lambda: self.paused, _live_sessions=self.live, _live_sessions_lock=threading.Lock(),
@@ -257,7 +257,7 @@ class LaneForTest(unittest.TestCase):
 		self.paused = True
 		self.assertIsNone(self.lane())
 		self.paused = False
-		for config in ({}, {"quick_lane": "on"}, {"quick_lane": {"model": "claude-opus-5-5", "effort": ["medium"]}}):
+		for config in ({}, {"quick_lane": "on"}, {"quick_lane": {"model": "claude-opus-5-6", "effort": ["medium"]}}):
 			self.config = config
 			self.assertIsNone(self.lane(), "an absent or invalid block turns the lane off")
 
@@ -463,7 +463,7 @@ class RunQuickTurnTest(unittest.TestCase):
 		policy = mock.MagicMock(root=self.root)
 		with mock.patch.dict(os.environ, env or {"PATH": "/bin"}, clear=True):
 			return self.ns["_run_quick_turn"](
-				lane=QuickLaneConfig("claude-opus-5-5", "medium", timeout), channel="C1", thread_ts="1.0",
+				lane=QuickLaneConfig("claude-opus-5-6", "medium", timeout), channel="C1", thread_ts="1.0",
 				user_id="UKIRK", room_policy=policy, prompt="envelope", message="status of CN-1?",
 				cancelled=self.cancel, opening=opening)
 

@@ -71,15 +71,15 @@ IMPLEMENTATION_SECTIONS = (
 
 ROUTES = {
     "implementation": {
-        "claude": ("claude-opus-5-5", "medium"),
+        "claude": ("claude-opus-5-6", "medium"),
         "openai": ("gpt-6-sol", "medium"),
     },
     "bounded": {
-        "claude": ("claude-opus-5-5", "medium"),
+        "claude": ("claude-opus-5-6", "medium"),
         "openai": ("gpt-6-sol", "medium"),
     },
     "mechanical": {
-        "claude": ("claude-sonnet-5-5", "high"),
+        "claude": ("claude-sonnet-5-6", "high"),
         "openai": ("gpt-5.6-terra", "high"),
     },
     "explore": {

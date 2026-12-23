@@ -164,7 +164,7 @@ class FakePolicy:
     def __init__(self, root, overlay):
         self.root = root
         self.overlay = overlay
-        self.model = "claude-opus-5-5"
+        self.model = "claude-opus-5-6"
         self.effort = "high"
         self.escalation_channel = "DESC01"
         self.review_only = False

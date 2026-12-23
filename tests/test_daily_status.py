@@ -559,7 +559,7 @@ def _mangled(path):
 def _room(root):
     return {
         "root": str(root), "permission_mode": "auto", "autonomous_overlay": "agent-kit/modes/autonomous.md",
-        "private_escalation_channel": "D1", "backend": "claude", "model": "claude-opus-5-5",
+        "private_escalation_channel": "D1", "backend": "claude", "model": "claude-opus-5-6",
         "effort": "high", "fallback": {"backend": "codex", "model": "gpt-6-sol", "effort": "high"},
     }
 
@@ -714,7 +714,7 @@ class ParkedThreadCoverageTest(_RunDirCase):
         _thread(other, "C0BTN8L6G7P", self.TS, updated_at=5)
         config = self.root / "model-config.json"
         config.write_text(json.dumps({
-            "models": ["claude-opus-5-5"],
+            "models": ["claude-opus-5-6"],
             "channels": {"C1": _room(other), "C2": _room(self.root)},
         }))
         self.assertEqual(thread_roots(self.root, config_file=config), [self.root, other])

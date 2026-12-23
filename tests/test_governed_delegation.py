@@ -441,9 +441,9 @@ class GovernedDelegationTest(unittest.TestCase):
             self.assertEqual(status, json.loads(marker.read_text())["status"])
 
     def test_exact_provider_routes(self):
-        self.assertEqual(("claude-opus-5-5", "medium"), ROUTES["implementation"]["claude"])
+        self.assertEqual(("claude-opus-5-6", "medium"), ROUTES["implementation"]["claude"])
         self.assertEqual(("gpt-6-sol", "medium"), ROUTES["implementation"]["openai"])
-        self.assertEqual(("claude-sonnet-5-5", "high"), ROUTES["mechanical"]["claude"])
+        self.assertEqual(("claude-sonnet-5-6", "high"), ROUTES["mechanical"]["claude"])
         self.assertEqual(("gpt-5.6-terra", "high"), ROUTES["mechanical"]["openai"])
         self.assertEqual(("claude-haiku-5-5", "medium"), ROUTES["explore"]["claude"])
         self.assertEqual(("gpt-6-luna", "medium"), ROUTES["explore"]["openai"])
@@ -1315,7 +1315,7 @@ class GovernedDelegationTest(unittest.TestCase):
             "CARGO_CHIEF_AUDIT_LOG": str(self.work / "audit.log"),
             "CARGO_CHIEF_OWNER_PROVIDER": provider,
             "CARGO_CHIEF_OWNER_MODEL": (
-                "gpt-6-sol" if provider == "openai" else "claude-opus-5-5"
+                "gpt-6-sol" if provider == "openai" else "claude-opus-5-6"
             ),
             "CARGO_CHIEF_OWNER_EFFORT": "high",
             "CLAUDE_THREAD_TS": "T1", "CLAUDE_CHANNEL_ID": "C1",

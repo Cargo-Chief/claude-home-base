@@ -104,7 +104,7 @@ class DelegationTrackerTest(unittest.TestCase):
 
         tracker.observe({
             "type": "assistant", "parent_tool_use_id": "tool-bg",
-            "message": {"model": "claude-sonnet-5-5", "content": []},
+            "message": {"model": "claude-sonnet-5-6", "content": []},
         })
         tracker.observe({
             "type": "system", "subtype": "task_notification",
@@ -121,7 +121,7 @@ class DelegationTrackerTest(unittest.TestCase):
         records = tracker.finish_turn()
         self.assertEqual(1, len(records))
         self.assertEqual("completed", records[0].status)
-        self.assertEqual("claude-sonnet-5-5", records[0].served_model)
+        self.assertEqual("claude-sonnet-5-6", records[0].served_model)
         self.assertEqual(1, records[0].owner_verification_tools)
         self.assertEqual({}, tracker.records)
 

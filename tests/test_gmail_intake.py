@@ -714,7 +714,7 @@ class CheckingTurnTest(unittest.TestCase):
 
     def test_the_command_is_restricted_and_carries_role_identity_and_style(self):
         cmd = cargo_chief_safety.build_intake_check_command(
-            "claude-opus-5-5", "high", overlay="ROLE RULES", identity_prompt="IDENTITY", style_rules="STYLE")
+            "claude-opus-5-6", "high", overlay="ROLE RULES", identity_prompt="IDENTITY", style_rules="STYLE")
         prompt = cmd[cmd.index("--append-system-prompt") + 1]
         for part in (gmail_intake.INTAKE_CHECK_PROMPT, "ROLE RULES", "IDENTITY", "STYLE"):
             self.assertIn(part, prompt)
@@ -1706,7 +1706,7 @@ class SupportRoomExceptionTest(unittest.TestCase):
                 self.assertIs(cargo_chief_safety.QUICK_HARNESS_PROMPT, self.quick(role, channel, env))
 
     def test_the_quick_command_carries_the_room(self):
-        lane = cargo_chief_safety.QuickLaneConfig(model="claude-opus-5-5", effort="medium", timeout=60)
+        lane = cargo_chief_safety.QuickLaneConfig(model="claude-opus-5-6", effort="medium", timeout=60)
         with mock.patch.dict(os.environ, ENV, clear=True):
             cleared = cargo_chief_safety.build_quick_command(lane, role="support", channel_id=CHANNEL)
             plain = cargo_chief_safety.build_quick_command(lane, role="eng", channel_id=CHANNEL)

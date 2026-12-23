@@ -146,7 +146,7 @@ class Room:
         wrapper.write_text('PERMISSIONS_ENV = "CARGO_CHIEF_GITHUB_TOKEN_PERMISSIONS"\\ndef requested_permissions(env=None):\\n    pass\\nMESSAGE = "GitHub granted more than the requested permissions"\\n' if wrapper_downscopes else "print()\n")
         self.policy = RoomPolicy(
             root=self.root, permission_mode="auto", overlay=overlay, escalation_channel="DAPPROVER",
-            backend="claude", model="claude-opus-5-5", effort="high", role="eng",
+            backend="claude", model="claude-opus-5-6", effort="high", role="eng",
             fallback_backend="codex", fallback_model="gpt-6-sol", fallback_effort="high",
             review_only=review_only,
         )
