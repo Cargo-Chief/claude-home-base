@@ -127,6 +127,7 @@ from cargo_chief_safety import (
     own_thread_workspace,
     record_thread_facts,
     mark_thread_answered,
+    mask_secret_shapes,
     thread_entry,
     MY_THREADS_OPENING_CHARS,
     thread_matches,
@@ -6649,20 +6650,22 @@ def _gmail_room_policy() -> RoomPolicy:
     return resolve_room_policy(_load_model_config(), _gmail_intake_config.channel, BOT_USER_ID)
 
 
-def _gmail_alert(text: str) -> None:
-    """Post a fixed intake alert to the intake room's escalation channel (the env override wins)."""
-    audit_logger.warning("GMAIL_INTAKE_ALERT | %s", text)
+def _gmail_alert(text: str) -> bool:
+    """Post an intake alert to the intake room's escalation channel (the env override wins); False if not posted."""
+    audit_logger.warning("GMAIL_INTAKE_ALERT | %s", text.replace("\r", "\\r").replace("\n", "\\n"))
     channel = _gmail_intake_config.escalation_channel if _gmail_intake_config else ""
     if not channel:
         try:
             channel = _gmail_room_policy().escalation_channel
         except Exception as exc:
             logger.warning(f"No escalation channel for a Gmail intake alert: {type(exc).__name__}")
-            return
+            return False
     try:
         slack_client.chat_postMessage(channel=channel, text=text)
     except Exception as exc:
         logger.warning(f"Could not post a Gmail intake alert: {type(exc).__name__}")
+        return False
+    return True
 
 
 def _gmail_run_service(args: list[str]) -> tuple[int, str]:
@@ -6715,9 +6718,16 @@ def _gmail_check(data: dict):
         root = policy.root
         env = quick_turn_env(os.environ, root=root, user=BOT_USER_ID, channel=_gmail_intake_config.channel,
                              thread="")
+        routines = gmail_intake.load_routines(os.environ)
+        # Every change to the routines reaches the person the agent works for, and the checking turn
+        # uses only routines whose notice has posted; neither ever fails the check.
+        gmail_intake.notice_routines_change(_gmail_store, routines, _gmail_alert, mask=mask_secret_shapes)
+        used_routines = (gmail_intake.routines_for_check(routines, mask_secret_shapes)
+                         if gmail_intake.routines_announced(_gmail_store, routines) else "")
         cmd = build_intake_check_command(
             policy.model, policy.effort, overlay=policy.overlay.read_text(encoding="utf-8"),
             identity_prompt=_identity_prompt(), style_rules=gmail_intake.load_style_rules(os.environ),
+            routines=used_routines,
         )
     except Exception as exc:
         raise gmail_intake.CheckUnavailable("room_policy") from exc

@@ -3365,16 +3365,22 @@ def build_quick_command(lane: QuickLaneConfig, *, identity_prompt: str = "", rol
     ]
 
 
+MAX_INTAKE_SYSTEM_PROMPT_BYTES = 120_000
+
+
 def build_intake_check_command(model: str, effort: str, *, overlay: str = "", identity_prompt: str = "",
-                               style_rules: str = "") -> list[str]:
+                               style_rules: str = "", routines: str = "") -> list[str]:
     """The mailbox checking turn: the quick lane's restricted shape (Read, Grep, Glob; no shell, no MCP,
-    no session) with the fixed intake prompt, the room's role overlay, the identity and the style rules."""
+    no session) with the fixed intake prompt, the room's role overlay, the identity, the style rules and
+    the agent's standing routines."""
     if not model.startswith("claude-"):
         raise SafetyError("the checking turn needs a Claude model")
-    appended = "\n\n".join(
-        part for part in (gmail_intake_check_prompt, overlay.strip(), identity_prompt.strip(), style_rules.strip())
-        if part
-    )
+    fixed = (gmail_intake_check_prompt, overlay.strip(), identity_prompt.strip(), style_rules.strip())
+    appended = "\n\n".join(part for part in (*fixed, routines.strip()) if part)
+    if len(appended.encode("utf-8")) > MAX_INTAKE_SYSTEM_PROMPT_BYTES:
+        # One argument is capped at 128 KiB on Linux; the routines are the part the check can do without.
+        logger.warning("Gmail intake checking turn prompt too large; standing routines left out")
+        appended = "\n\n".join(part for part in fixed if part)
     return [
         "claude", "-p",
         "--output-format", "json",
