@@ -592,6 +592,13 @@ class LinkStripTest(unittest.TestCase):
             gmail_intake.IntakeDecision("draft", "billing", "Write to evil.example.org."), False)
         self.assertEqual("ask", unconfirmed.action)
         self.assertIn("evil[.]example[.]org", unconfirmed.text)
+        dm_unconfirmed = gmail_intake.final_decision(
+            gmail_intake.IntakeDecision("dm", "signup", "Draft for approval: Hi Ana"), False)
+        self.assertEqual("dm", dm_unconfirmed.action)
+        self.assertTrue(dm_unconfirmed.text.startswith(gmail_intake.UNCONFIRMED_DM_PREFIX + "\n"))
+        dm_confirmed = gmail_intake.final_decision(
+            gmail_intake.IntakeDecision("dm", "signup", "Draft for approval: Hi Ana"), True)
+        self.assertEqual("Draft for approval: Hi Ana", dm_confirmed.text)
         text = gmail_intake.post_text(posted, "18c0ffee")
         self.assertTrue(text.endswith("\n\ngmail: 18c0ffee"))
 

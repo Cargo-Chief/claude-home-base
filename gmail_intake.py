@@ -111,6 +111,8 @@ CAP_ALERT = (
 )
 OWN_ADDRESS_TEXT = "Mail claiming to be from my own address arrived; I did not open it."
 UNCONFIRMED_PREFIX = "Sender not confirmed by the harness, so this is a question, not a draft for approval."
+UNCONFIRMED_DM_PREFIX = ("Sender not confirmed by the harness, so a reply to the sender below is a question, "
+                         "not a draft for approval.")
 WATCH_FAILED_ALERT = "Gmail intake: watch renewal failed; new mail will stop waking the agent within 48 h"
 
 LINK_REMOVED = "[link removed by the harness]"
@@ -1181,6 +1183,18 @@ def notice_routines_change(store: IntakeStore, routines: str, alert: Callable[[s
         return False
 
 
+def routines_announced(store: IntakeStore, routines: str) -> bool:
+    """Whether these routines are the last text whose change notice posted; False on any failure, so a
+    checking turn never uses routines nobody was shown."""
+    if not routines:
+        return True
+    try:
+        return store.routines_sha() == hashlib.sha256(routines.encode("utf-8")).hexdigest()
+    except Exception as exc:
+        logger.warning(f"Gmail intake routines notice state unreadable: {type(exc).__name__}")
+        return False
+
+
 @dataclass(frozen=True)
 class IntakeDecision:
     action: str
@@ -1800,7 +1814,7 @@ class IntakeWorker:
 
 def final_decision(decision: IntakeDecision, confirmed: bool) -> IntakeDecision:
     """What the harness posts: every link removed, bare hosts defanged outside a confirmed draft, and a draft
-    for an unconfirmed sender turned into an ask."""
+    for an unconfirmed sender turned into an ask, and a dm for one marked as not approvable."""
     text = strip_links(decision.text, every_link=True)
     if decision.action == "draft" and confirmed:
         # A draft is the exact text an approver may send, so its addresses stay intact.
@@ -1808,6 +1822,9 @@ def final_decision(decision: IntakeDecision, confirmed: bool) -> IntakeDecision:
     text = defang_hosts(text)
     if decision.action == "draft":
         return IntakeDecision("ask", decision.category, f"{UNCONFIRMED_PREFIX}\n{text}")
+    if decision.action == "dm" and not confirmed:
+        # A routine's dm may carry a draft; a reply to an unconfirmed sender must not read as approvable.
+        return IntakeDecision("dm", decision.category, f"{UNCONFIRMED_DM_PREFIX}\n{text}")
     return IntakeDecision(decision.action, decision.category, text)
 
 

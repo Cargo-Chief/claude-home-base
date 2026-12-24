@@ -308,6 +308,26 @@ class CheckingTurnTest(unittest.TestCase):
         decision = self.check({"HOME": "/h", "GMAIL_CHECK_ROUTINES_FILE": str(routines)})
         self.assertEqual(gmail_intake.IntakeDecision("ask", "support", "Q"), decision)
         self.assertIsNone(self.ns["_gmail_store"].routines_sha())
+        cmd = self.popen.call_args.args[0]
+        self.assertNotIn(gmail_intake.ROUTINES_LABEL, cmd[cmd.index("--append-system-prompt") + 1])
+
+    def test_routines_are_used_only_once_their_notice_posts(self):
+        routines = self.root / "routines.md"
+        routines.write_text("Ask about the daily summary.")
+        env = {"HOME": "/h", "GMAIL_CHECK_ROUTINES_FILE": str(routines)}
+        self.proc = FakeProc(claude_json("no result"))
+        self.check(env)
+        routines.write_text("Ask about the weekly summary.")
+        self.ns["_gmail_alert"] = lambda text: False
+        self.check(env)
+        prompt = self.popen.call_args.args[0]
+        prompt = prompt[prompt.index("--append-system-prompt") + 1]
+        self.assertNotIn("weekly summary", prompt)
+        self.assertNotIn(gmail_intake.ROUTINES_LABEL, prompt)
+        routines.write_text("Ask about the daily summary.")
+        self.check(env)
+        prompt = self.popen.call_args.args[0]
+        self.assertIn("daily summary", prompt[prompt.index("--append-system-prompt") + 1])
 
     def assert_unavailable(self, kind):
         with self.assertRaises(gmail_intake.CheckUnavailable) as caught:
