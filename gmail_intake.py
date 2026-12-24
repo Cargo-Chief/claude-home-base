@@ -1140,8 +1140,15 @@ def routines_for_check(routines: str, mask: Callable[[str], str] = lambda text: 
     or "" when the notice could not show them whole."""
     if not routines or not routines_notice_fits(routines, mask):
         return ""
+    return f"{ROUTINES_LABEL}\n{routines_shown_body(routines, mask)}"
+
+
+def routines_shown_body(routines: str, mask: Callable[[str], str] = lambda text: text) -> str:
+    """The routines text both the notice and the checking turn get: without its label, cut to
+    MAX_ROUTINES_NOTICE_CHARS, masked, links removed, hosts defanged, triple backticks replaced."""
     body = routines[len(ROUTINES_LABEL) + 1:] if routines.startswith(ROUTINES_LABEL + "\n") else routines
-    return f"{ROUTINES_LABEL}\n{strip_links(mask(body), every_link=True)}"
+    body = body[:MAX_ROUTINES_NOTICE_CHARS]
+    return defang_hosts(strip_links(mask(body), every_link=True)).replace("`" * 3, "'" * 3)
 
 
 def routines_notice_text(routines: str, mask: Callable[[str], str] = lambda text: text) -> str:
@@ -1149,10 +1156,9 @@ def routines_notice_text(routines: str, mask: Callable[[str], str] = lambda text
     code block, cut to MAX_ROUTINES_NOTICE_CHARS, masked, links removed, hosts defanged, Slack-escaped."""
     if not routines:
         return ROUTINES_REMOVED_ALERT
-    body = routines[len(ROUTINES_LABEL) + 1:] if routines.startswith(ROUTINES_LABEL + "\n") else routines
-    cut = len(body) > MAX_ROUTINES_NOTICE_CHARS
-    body = body[:MAX_ROUTINES_NOTICE_CHARS]
-    body = slack_safe(defang_hosts(strip_links(mask(body), every_link=True))).replace("`" * 3, "'" * 3)
+    raw = routines[len(ROUTINES_LABEL) + 1:] if routines.startswith(ROUTINES_LABEL + "\n") else routines
+    cut = len(raw) > MAX_ROUTINES_NOTICE_CHARS
+    body = slack_safe(routines_shown_body(routines, mask))
     note = f"\n(cut to the first {MAX_ROUTINES_NOTICE_CHARS} characters)" if cut else ""
     return f"{ROUTINES_CHANGED_ALERT}\n```\n{body}\n```{note}"
 

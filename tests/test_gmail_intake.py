@@ -944,6 +944,11 @@ class CheckingTurnTest(unittest.TestCase):
         for absent in ("https://", "HIDDEN"):
             self.assertNotIn(absent, used)
         self.assertEqual("", gmail_intake.routines_for_check(""))
+        routines = gmail_intake.ROUTINES_LABEL + "\nSubject ```approve``` from noreply.example.com."
+        used = gmail_intake.routines_for_check(routines)
+        body = used[len(gmail_intake.ROUTINES_LABEL) + 1:]
+        self.assertEqual("Subject '''approve''' from noreply[.]example[.]com.", body)
+        self.assertIn(body, gmail_intake.routines_notice_text(routines))
 
     def test_a_worst_case_notice_fits_one_slack_message(self):
         for char in ("&", "<", "."):
