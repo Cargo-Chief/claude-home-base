@@ -298,13 +298,17 @@ preflight. Keep broadly useful transport improvements separable so they can be p
   `_shutting_down` freezes the journal on the exit signal. A new kind of harness turn must decide whether
   `_journaled` records it. See README
 - A person's turn that neither provider could run waits for Claude's usage-limit reset (`limit_waits.py`,
-  `_wait_for_limit_reset`, `_limit_wait_loop`, `_start_limit_wait`). The coupled pieces: `on_failure` in
-  `_run_openai_fallback` (every person-turn call passes `fallback_failure`, then calls `fallback_finished`)
-  and `on_fallback` for one that raised; `can_wait`, a third list of harness turn kinds that a new kind must
-  join; `usage_resume` beside `restart_note` and `limit_resume` in `process_message_async` (envelope, quick
-  lane, the busy queue); `usage_resumed`, carried by `restart_resume`, the journal entry, `_recover_thread`
-  and `_start_limit_resume` so work restarts itself only once; `_waits_for_limit` in
-  `_recover_interrupted_turns`; `stop`; and the `usage_limit_resume_at` envelope field with its prompt line.
+  `_wait_for_limit_reset`, `_limit_wait_loop`, `_start_limit_wait`). The coupled pieces: `on_outcome` in
+  `_run_openai_fallback` ("ran", "failed", "answered"; every person-turn call passes `fallback_outcome` after
+  `fallback_started`, and an exception before any outcome counts as "failed"); `can_wait`, a third list of
+  harness turn kinds that a new kind must join; `usage_resume` beside `restart_note` and `limit_resume` in
+  `process_message_async` (envelope, quick lane, no steering, the busy queue) and `_usage_resume_dropped` beside
+  every `_limit_resume_dropped` check plus the one inside the Codex turn lock; `usage_resumed` and
+  `limit_resumes`, carried by the wait, `restart_resume`, the journal entry, `_recover_thread` and
+  `_start_limit_resume`; `_waits_for_limit` in `_recover_interrupted_turns`; `stop`, which sets the cancels
+  (`fallback_cancel`, the restart's `cancel`) before it drops the waits, while a save checks its cancel after
+  saving; `_limit_pause["reset"]`, which outlives the pause; and the `usage_limit_resume_at` envelope field with
+  its prompt line.
   Text posted about a failure comes only from `fallback_error_reason`, never from raw provider output. See README
 - A listed peer bot is never a person (`_is_peer_bot` in `handle_mention`, `is_authorized` and the
   `process_message_async` gate). Its mention is heard only in `peer_review.peer_rooms` (`_peer_room`) and

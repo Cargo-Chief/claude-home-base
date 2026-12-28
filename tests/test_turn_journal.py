@@ -422,7 +422,7 @@ class RestartWiringTest(unittest.TestCase):
 	def test_a_turn_is_marked_running_just_before_either_provider_starts(self):
 		self.assertIn("_journal_running('codex')\n                    audit_session_id, fallback_workspace = _run_openai_fallback(", self.process)
 		self.assertIn("_journal_running('claude')\n                    _send_to_claude(session, text)\n                    if not wait_for_turn_completion(", self.process)
-		self.assertIn("elif fallback_requested:\n                        on_fallback = True\n                        _journal_running('codex')", self.process)
+		self.assertIn("elif fallback_requested:\n                        fallback_started()\n                        _journal_running('codex')", self.process)
 
 	def test_a_forwarded_reply_leaves_the_journal(self):
 		self.assertIn("if forward:\n        _journal_forget()", self.process)
@@ -437,7 +437,7 @@ class RestartWiringTest(unittest.TestCase):
 	def test_a_resume_note_never_hands_off_or_steers_but_a_redelivered_message_is_a_persons(self):
 		self.assertIn("restart_note = bool((restart_resume or {}).get('note'))", self.process)
 		self.assertEqual(2, self.process.count("from_handoff=harness_chained or restart_note"))
-		self.assertIn("if session and session.turn_lock.locked() and (peer_turn or restart_note or thread_message):\n                raise _RerouteAfterTurn()", self.process)
+		self.assertIn("if session and session.turn_lock.locked() and (peer_turn or restart_note or usage_resume or thread_message):\n                raise _RerouteAfterTurn()", self.process)
 
 	def test_the_exit_signal_freezes_the_journal(self):
 		main = bot_source("main")

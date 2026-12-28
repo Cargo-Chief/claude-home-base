@@ -7,13 +7,17 @@ reset, as the person who asked. No Slack or bot imports, so the record is testab
 from __future__ import annotations
 
 import json
+import logging
 import os
 from pathlib import Path
 import threading
 import time
 from typing import Callable
 
+from review_requests import _write_json_atomically
 from turn_journal import EVENT_KEYS
+
+logger = logging.getLogger(__name__)
 
 # Past the longest (weekly) limit window, an entry is stale and is dropped with a note.
 MAX_WAIT_SECONDS = 8 * 24 * 3600
@@ -29,10 +33,12 @@ class LimitWaitStore:
         self._entries: dict[str, dict] | None = None
 
     def add(self, event: dict, *, not_before: float, stopped_at: str, handoff_from: str | None = None,
-            note: bool = False) -> None:
+            note: bool = False, limit_resumes: int = 0) -> None:
         """Save the turn's message, after any of the same person's messages already waiting in the thread.
 
-        ``note`` marks an event whose text is home-base's own resume note, not the person's words.
+        ``note`` marks an event whose text is home-base's own resume note, not the person's words. It and
+        ``handoff_from`` stay with joined work, so text the person did not write is never passed off as theirs.
+        ``limit_resumes`` is the turn's count of hard-limit continuations.
         """
         saved = {key: event[key] for key in EVENT_KEYS if key in event}
         with self._lock:
@@ -44,10 +50,11 @@ class LimitWaitStore:
                 files = [*(earlier["event"].get("files") or ()), *(event.get("files") or ())]
                 if files:
                     saved["files"] = files
-                note = note and earlier["note"]
+                note = note or earlier["note"]
+                handoff_from = handoff_from or earlier.get("handoff_from")
             self._save({**entries, _key(event): {
                 "event": saved, "handoff_from": handoff_from, "note": note, "stopped_at": stopped_at,
-                "not_before": float(not_before), "added_at": self._clock(),
+                "not_before": float(not_before), "added_at": self._clock(), "limit_resumes": limit_resumes,
             }})
 
     def has(self, thread_ts: str, *, message_ts: str | None) -> bool:
@@ -68,7 +75,10 @@ class LimitWaitStore:
                 return False
             # Gone from memory first: a failed write must not let dropped work start.
             self._entries = kept
-            self._save(kept)
+            try:
+                self._save(kept)
+            except OSError as exc:
+                logger.warning("Could not write the usage-limit waits: %s", type(exc).__name__)
             return True
 
     def due(self) -> tuple[list[dict], list[dict]]:
@@ -92,16 +102,7 @@ class LimitWaitStore:
         return self._entries
 
     def _save(self, entries: dict[str, dict]) -> None:
-        self._path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        tmp = self._path.with_name(f"{self._path.name}.{os.getpid()}.writing")
-        try:
-            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
-            with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                json.dump(entries, handle)
-            os.replace(tmp, self._path)
-        except BaseException:
-            tmp.unlink(missing_ok=True)
-            raise
+        _write_json_atomically(self._path, entries, ".limit-waits.")
         self._entries = entries
 
 

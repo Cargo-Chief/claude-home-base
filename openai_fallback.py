@@ -93,15 +93,16 @@ _PLAIN_REASONS = (
      "OpenAI could not be reached or is overloaded"),
 )
 _UNSAFE_REASON_RE = re.compile(
-    r"https?://\S+|\S+@\S+|\b(?:sk|org|proj|req|resp|sess)[-_][\w-]+|[A-Za-z0-9+/_=-]{32,}", re.IGNORECASE,
+    r"https?://\S+|\S+@\S+|\b(?:sk|org|proj|req|resp|sess)[-_][\w-]+|(?=[A-Za-z+/_=-]*\d)[A-Za-z0-9+/_=-]{20,}"
+    r"|[A-Za-z0-9+/_=-]{32,}", re.IGNORECASE,
 )
 
 
 def _error_object(detail: object) -> dict:
-    """The JSON error a Codex failure carries, whether parsed, or as text with or without a prefix."""
+    """The provider's own error envelope (an ``error`` object) in a Codex failure, parsed or ending its text; else {}."""
     if isinstance(detail, str) and "{" in detail:
         try:
-            detail, _end = json.JSONDecoder().raw_decode(detail[detail.index("{"):])
+            detail = json.loads(detail[detail.index("{"):])
         except ValueError:
             return {}
     if not isinstance(detail, dict):
@@ -110,9 +111,7 @@ def _error_object(detail: object) -> dict:
     if isinstance(inner, dict):
         return {"status": detail.get("status"), **inner}
     message = detail.get("message")
-    if isinstance(message, str) and "{" in message:
-        return _error_object(message) or detail
-    return detail
+    return _error_object(message) if isinstance(message, str) else {}
 
 
 def provider_error_reason(detail: object) -> str | None:
@@ -123,16 +122,16 @@ def provider_error_reason(detail: object) -> str | None:
     """
     error = _error_object(detail)
     message = error.get("message")
-    if isinstance(message, str) and isinstance(detail, (str, dict)) and (error.get("status") or error.get("type")
-                                                                         or error.get("code")):
+    if isinstance(message, str) and (error.get("status") or error.get("type") or error.get("code")):
         text = _UNSAFE_REASON_RE.sub("[removed]", message)
-        text = " ".join(re.sub(r"[<>`*_~|&\x00-\x1f\x7f]", " ", text).replace("@", " ").split())
+        text = " ".join(re.sub(r"[<>`*_~|&\[\]()!\x00-\x1f\x7f]", " ", text).replace("@", " ").split())
         if len(text) > REASON_MAX_CHARS:
             text = text[:REASON_MAX_CHARS].rsplit(" ", 1)[0] + "..."
         if text:
             status = error.get("status")
             return f"{text.rstrip('.')} (HTTP {status})" if isinstance(status, int) else text.rstrip(".")
-    plain = message if isinstance(message, str) else detail
+    outer = detail.get("message") if isinstance(detail, dict) else detail
+    plain = message if isinstance(message, str) else outer
     if isinstance(plain, str):
         return next((reason for pattern, reason in _PLAIN_REASONS if pattern.search(plain)), None)
     return None
