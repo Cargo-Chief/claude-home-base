@@ -2013,7 +2013,7 @@ class ReviewOnlyRoomTest(unittest.TestCase):
         self.assertEqual({
             "PATH": "/usr/bin",
             "CARGO_CHIEF_GITHUB_TOKEN_PERMISSIONS": (
-                '{"contents":"read","pull_requests":"write","checks":"read","statuses":"read"}'),
+                '{"contents":"read","pull_requests":"write","checks":"read","statuses":"read","actions":"read"}'),
             "CARGO_CHIEF_REVIEW_ONLY": "1",
             "CARGO_CHIEF_REVIEW_SELF_LOGIN": "",
             "CARGO_CHIEF_REVIEW_REQUESTER_LOGIN": "",

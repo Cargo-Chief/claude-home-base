@@ -166,7 +166,8 @@ class CodexReviewTest(Base):
         self.assertTrue(command[1].endswith("with_github_app_token.py"))
         self.assertEqual("codex", command[3])
         self.assertIn('approval_policy="never"', command)
-        self.assertEqual({"contents": "read", "pull_requests": "read", "checks": "read", "statuses": "read"},
+        self.assertEqual({"contents": "read", "pull_requests": "read",
+                          "checks": "read", "statuses": "read", "actions": "read"},
                          json.loads(env[TOKEN_PERMISSIONS_ENV]))
         self.assertEqual("openai", env["CARGO_CHIEF_OWNER_PROVIDER"])
         self.assertIn("ENVELOPE", prompt)
@@ -175,7 +176,8 @@ class CodexReviewTest(Base):
         request, kwargs = self.posted[0]
         self.assertEqual(("approve", ("T1",)), (request.verdict, request.resolve))
         write_env = kwargs["env"]
-        self.assertEqual({"contents": "read", "pull_requests": "write", "checks": "read", "statuses": "read"},
+        self.assertEqual({"contents": "read", "pull_requests": "write",
+                          "checks": "read", "statuses": "read", "actions": "read"},
                          json.loads(write_env[TOKEN_PERMISSIONS_ENV]))
         self.assertEqual("ned", write_env["CARGO_CHIEF_REVIEW_REQUESTER_LOGIN"])
         self.assertEqual("2", write_env["CARGO_CHIEF_REVIEW_PASS"])
