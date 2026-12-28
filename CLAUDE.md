@@ -303,7 +303,8 @@ preflight. Keep broadly useful transport improvements separable so they can be p
   `fallback_started`, and an exception before any outcome counts as "failed"); `can_wait`, a third list of
   harness turn kinds that a new kind must join; `usage_resume` beside `restart_note` and `limit_resume` in
   `process_message_async` (envelope, quick lane, no steering, the busy queue) and `_usage_resume_dropped` beside
-  every `_limit_resume_dropped` check plus the one inside the Codex turn lock; `usage_resumed` and
+  every `_limit_resume_dropped` check plus the one inside the Codex turn lock, with its OpenAI rule repeated in
+  `_recover_thread`; `_drop_limit_wait(..., "resumed")`, which starts nothing unless the removal reached the disk; `usage_resumed` and
   `limit_resumes`, carried by the wait, `restart_resume`, the journal entry, `_recover_thread` and
   `_start_limit_resume`; `_settle_limit_wait`, called wherever a person gets an answer (Codex, Claude, the quick
   lane), which drops the saved request or, through `_limit_restarts`, its restart that has not run yet;

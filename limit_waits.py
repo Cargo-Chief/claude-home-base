@@ -45,8 +45,11 @@ class LimitWaitStore:
         with self._lock:
             entries = self._load()
             earlier = entries.get(_key(event))
+            if earlier and event.get("ts") in _messages(earlier):
+                # Slack sent it again after a restart; replacing the entry would lose the messages joined to it.
+                return
             joined = []
-            if earlier and earlier["event"].get("ts") != event.get("ts"):
+            if earlier:
                 texts = [earlier["event"].get("text"), event.get("text")]
                 saved["text"] = "\n\n".join(text for text in texts if text)
                 files = [*(earlier["event"].get("files") or ()), *(event.get("files") or ())]
@@ -65,11 +68,15 @@ class LimitWaitStore:
         """Whether the message is saved, alone or as part of joined work."""
         with self._lock:
             return any(_thread(entry["event"]) == thread_ts
-                       and message_ts in (entry["event"].get("ts"), *entry.get("joined", ()))
+                       and message_ts in _messages(entry)
                        for entry in self._load().values())
 
-    def remove(self, thread_ts: str, *, user: str | None = None, message_ts: str | None = None) -> bool:
-        """Drop the thread's entries, or only the person's or the message's; True when one was dropped."""
+    def remove(self, thread_ts: str, *, user: str | None = None, message_ts: str | None = None,
+               durable: bool = False) -> bool:
+        """Drop the thread's entries, or only the person's or the message's; True when one was dropped.
+
+        ``durable`` keeps them when the drop cannot be written, so work about to start never also starts after a restart.
+        """
         with self._lock:
             entries = self._load()
             kept = {key: entry for key, entry in entries.items() if not (
@@ -84,6 +91,10 @@ class LimitWaitStore:
             try:
                 self._save(kept)
             except OSError as exc:
+                if durable:
+                    self._entries = entries
+                    logger.warning("Waiting work stays saved, its removal could not be written: %s", type(exc).__name__)
+                    return False
                 # due() writes it again, so a restart does not bring dropped work back.
                 self._unwritten = True
                 logger.warning("Could not write the usage-limit waits: %s", type(exc).__name__)
@@ -122,6 +133,11 @@ class LimitWaitStore:
 
 def _thread(event: dict) -> str:
     return event.get("thread_ts") or event.get("ts") or ""
+
+
+def _messages(entry: dict) -> tuple:
+    """The timestamps of every message the entry holds."""
+    return (entry["event"].get("ts"), *entry.get("joined", ()))
 
 
 def _key(event: dict) -> str:

@@ -96,6 +96,14 @@ class LimitWaitStoreTest(StoreCase):
         self.assertEqual(("4.1", True, "brief\n\nand this"),
                          (entry["handoff_from"], entry["note"], entry["event"]["text"]))
 
+    def test_a_message_sent_again_after_a_restart_keeps_the_messages_joined_to_it(self):
+        self.save("5.1", text="first")
+        self.save("5.2", text="second")
+        for ts in ("5.1", "5.2"):
+            LimitWaitStore(self.path).add(event(ts, text="again"), not_before=9.0, stopped_at="11:00")
+            [entry] = json.loads(self.path.read_text()).values()
+            self.assertEqual(("first\n\nsecond", ["5.1"]), (entry["event"]["text"], entry["joined"]))
+
     def test_a_failed_write_never_leaves_removed_work_to_start(self):
         self.save()
         with mock.patch("review_requests.os.replace", side_effect=OSError("disk")), self.assertLogs("limit_waits"):
@@ -375,6 +383,18 @@ class WaitForResetTest(StoreCase):
         self.ns["_limit_wait_tick"]()
         self.assertEqual(([], "expired"), (self.turns, self.posts[-1]))
 
+    def test_work_does_not_start_until_its_removal_is_written(self):
+        self.fail()
+        self.now = 2000.0
+        with mock.patch("review_requests.os.replace", side_effect=OSError("disk")), self.assertLogs("limit_waits"):
+            self.ns["_limit_wait_tick"]()
+        self.assertEqual([], self.turns)
+        self.assertEqual(("remove", ("E1",)), self.journal[-1][:2])
+        self.assertTrue(LimitWaitStore(self.path).has("5.1", message_ts="5.1"))
+        self.ns["_limit_wait_tick"]()
+        self.assertEqual(1, len(self.turns))
+        self.assertFalse(LimitWaitStore(self.path).has("5.1", message_ts="5.1"))
+
     def test_a_restart_runs_saved_work_only_from_the_wait(self):
         self.fail()
         planned = []
@@ -394,13 +414,13 @@ class FailedTurnTest(unittest.TestCase):
         self.room = Room(review_only=False)
         self.addCleanup(self.room.close)
         self.waits, self.drops, self.prompts = [], [], []
-        self.result = "fail"
+        self.result, self.reply = "fail", "reply"
 
         def run(**kwargs):
             self.prompts.append(kwargs["prompt"])
             if self.result == "raise":
                 raise RuntimeError("no runtime")
-            kwargs["on_text"]("reply")
+            kwargs["on_text"](self.reply)
             if self.result != "timeout":
                 kwargs["on_outcome"]({"fail": "failed"}.get(self.result, "ran"))
             if self.result == "ok":
@@ -435,6 +455,12 @@ class FailedTurnTest(unittest.TestCase):
         self.result = "ok"
         self.turn()
         self.assertEqual(([], [("5.1", "answered", {"user": "UKIRK"})]), (self.waits, self.drops))
+
+    def test_a_codex_reply_that_posts_nothing_leaves_the_wait(self):
+        self.result = "ok"
+        for self.reply in ("SKIP", "  "):
+            self.turn()
+        self.assertEqual([], self.drops)
 
     def test_a_timeout_or_a_late_error_neither_saves_nor_clears(self):
         for self.result in ("timeout", "late"):
@@ -506,7 +532,10 @@ class AnsweredByClaudeTest(unittest.TestCase):
         session, drops = FakeSession(), []
 
         def send(live, text):
-            live._on_text("text")
+            try:
+                live._on_text("text")
+            except OSError:
+                pass  # _deliver_text logs a failed post and goes on
             live.turn_succeeded = succeeded
             live.reporter.stopped = False
 
@@ -524,6 +553,9 @@ class AnsweredByClaudeTest(unittest.TestCase):
     def test_only_a_reply_that_succeeded_counts(self):
         self.assertEqual([(event()["channel"], "5.1", event()["user"])], self.drops(True))
         self.assertEqual([], self.drops(False))
+
+    def test_a_reply_slack_rejected_does_not_count(self):
+        self.assertEqual([], self.drops(True, post_response=mock.Mock(side_effect=OSError("slack"))))
 
     def test_a_quick_answer_counts_and_a_skip_does_not(self):
         for outcome, count in (("answered", 1), ("skipped", 0)):

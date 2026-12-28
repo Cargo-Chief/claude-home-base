@@ -343,6 +343,26 @@ class RecoverThreadTest(unittest.TestCase):
 		self.ns["_recover_thread"](self.plan(resume=resume, redeliver=[waiting_note]), "13:29")
 		self.assertEqual([2, 1], [kwargs["restart_resume"]["limit_resumes"] for _, kwargs in self.turns])
 
+	def test_a_request_restarted_after_a_usage_limit_never_starts_on_openai(self):
+		waiting = self.full("w", "100.2")
+		waiting["usage_resumed"] = True
+		self.ns.update(_pinned_to_openai=lambda thread: True, LIMIT_WAIT_OPENAI_NOTE="on openai",
+		               _audit_limit_wait=mock.Mock(),
+		               _post_limit_note=lambda channel, thread, text: self.posts.append(text))
+		self.ns["_recover_thread"](self.plan(redeliver=[waiting]), "13:29")
+		self.assertEqual(([], ["on openai"]), (self.turns, self.posts))
+		self.journal.remove.assert_called_once_with("w")
+
+	def test_a_saved_note_keeps_the_persons_own_text_and_files(self):
+		waiting = self.full("w", "100.2")
+		waiting.update(usage_resumed=True, note=True)
+		waiting["event"]["text"] = "restarted at 13:00\n\nand this"
+		self.ns["_pinned_to_openai"] = lambda thread: False
+		self.ns["_recover_thread"](self.plan(redeliver=[waiting]), "13:29")
+		[(sent, kwargs)] = self.turns
+		self.assertEqual(("restarted at 13:00\n\nand this", [{"id": "F1"}]), (sent["text"], sent["files"]))
+		self.assertTrue(kwargs["restart_resume"]["note"])
+
 	def test_work_already_restarted_after_a_usage_limit_stays_marked(self):
 		resume = self.full("r", "100.2")
 		resume["usage_resumed"] = True

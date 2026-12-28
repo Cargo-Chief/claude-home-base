@@ -4648,12 +4648,14 @@ def process_message_async(
     )
     # True until Codex reports an outcome, so an exception before that counts as its failure and a later one does not.
     on_fallback = False
+    posted_before_fallback = 0
     # Lets a `stop` before Codex runs, or after it failed, end the turn and keep the request from being saved.
     fallback_cancel = threading.Event()
 
     def fallback_started():
-        nonlocal on_fallback
+        nonlocal on_fallback, posted_before_fallback
         on_fallback = True
+        posted_before_fallback = texts_posted
         _register_quick_cancel(thread_ts, fallback_cancel, add=True)
 
     def fallback_outcome(outcome: str):
@@ -4664,7 +4666,8 @@ def process_message_async(
             _register_quick_cancel(thread_ts, fallback_cancel, add=False)
         if outcome == "failed" and can_wait:
             _wait_for_limit_reset(event, restart_resume, handoff_from=handoff_from, cancelled=fallback_cancel)
-        elif outcome == "answered":
+        elif outcome == "answered" and texts_posted > posted_before_fallback:
+            # A SKIP or an empty reply posts nothing, so it answers nothing.
             answered_meanwhile()
 
     def answered_meanwhile():
@@ -5194,7 +5197,7 @@ def process_message_async(
                     if person_turn:
                         _notify_if_waiting(channel, thread_ts, target=notify_target, last_marked=last_text_marked,
                                            last_text=last_text_posted, stopped=turn_stopped)
-                    if all_texts and session.turn_succeeded and not fallback_requested and not turn_stopped:
+                    if texts_posted and session.turn_succeeded and not fallback_requested and not turn_stopped:
                         answered_meanwhile()
 
         except _ReviewBusy:
@@ -7505,7 +7508,7 @@ def _drop_limit_wait(thread_ts: str, outcome: str, *, event: dict | None = None,
     """Forget work waiting for the usage limit in a thread: all of it, one person's, or one message's."""
     which = {"user": event.get("user", ""), "message_ts": event.get("ts")} if event else {"user": user}
     try:
-        dropped = _limit_waits.remove(thread_ts, **which)
+        dropped = _limit_waits.remove(thread_ts, durable=outcome == "resumed", **which)
     except Exception as exc:
         logger.warning(f"Could not drop the usage-limit wait in {thread_ts}: {type(exc).__name__}")
         return False
@@ -7632,7 +7635,7 @@ def _start_limit_wait(entry: dict) -> None:
             # Shutting down, or the journal cannot be written: it stays saved for a later tick.
             return
         if not _drop_limit_wait(thread_ts, "resumed", event=event):
-            # Stopped, replaced or started since it was read.
+            # Stopped, replaced or started since it was read, or its removal could not be written and it stays saved.
             _journal("remove", replaces)
             return
         _post_limit_note(channel, thread_ts, LIMIT_WAIT_RESUMING_NOTE)
@@ -7718,8 +7721,16 @@ def _recover_thread(plan: dict, restarted_at: str) -> None:
     for entry in ([resume] if resume else []) + redeliver:
         # A running turn resumes with the note; a note that was still waiting goes again as a note, never as a person's message.
         note = entry is resume or bool(entry.get("note"))
-        event = {key: value for key, value in entry["event"].items() if not (note and key == "files")}
-        if note:
+        if entry.get("usage_resumed") and entry is not resume and _pinned_to_openai(thread_ts):
+            # A request restarted after a usage limit never starts on OpenAI.
+            _journal("remove", entry["id"])
+            _audit_limit_wait(thread_ts, "on_openai", entry["event"])
+            _post_limit_note(channel, thread_ts, LIMIT_WAIT_OPENAI_NOTE)
+            continue
+        # A saved note may carry the person's own later messages, so it is sent again as it was.
+        rewrite = entry is resume or (note and not entry.get("usage_resumed"))
+        event = {key: value for key, value in entry["event"].items() if not (rewrite and key == "files")}
+        if rewrite:
             event["text"] = RESTART_RESUME_NOTE.format(at=restarted_at)
         restart = {"at": restarted_at, "attempt": entry["attempt"] + 1, "replaces": entry["id"]}
         if note:
