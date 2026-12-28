@@ -45,6 +45,7 @@ class LimitWaitStore:
         with self._lock:
             entries = self._load()
             earlier = entries.get(_key(event))
+            joined = []
             if earlier and earlier["event"].get("ts") != event.get("ts"):
                 texts = [earlier["event"].get("text"), event.get("text")]
                 saved["text"] = "\n\n".join(text for text in texts if text)
@@ -52,15 +53,19 @@ class LimitWaitStore:
                 if files:
                     saved["files"] = files
                 note = note or earlier["note"]
+                joined = [*earlier.get("joined", ()), earlier["event"].get("ts")]
                 handoff_from = handoff_from or earlier.get("handoff_from")
             self._save({**entries, _key(event): {
                 "event": saved, "handoff_from": handoff_from, "note": note, "stopped_at": stopped_at,
                 "not_before": float(not_before), "added_at": self._clock(), "limit_resumes": limit_resumes,
+                "joined": joined,
             }})
 
     def has(self, thread_ts: str, *, message_ts: str | None) -> bool:
+        """Whether the message is saved, alone or as part of joined work."""
         with self._lock:
-            return any(_thread(entry["event"]) == thread_ts and entry["event"].get("ts") == message_ts
+            return any(_thread(entry["event"]) == thread_ts
+                       and message_ts in (entry["event"].get("ts"), *entry.get("joined", ()))
                        for entry in self._load().values())
 
     def remove(self, thread_ts: str, *, user: str | None = None, message_ts: str | None = None) -> bool:

@@ -31,6 +31,11 @@ class TurnJournal:
         # Set when the previous run's journal could not be read or set aside: this run writes nothing over it.
         self._frozen = False
 
+    @property
+    def frozen(self) -> bool:
+        """Nothing is written this run, so an ``add`` that returns an id has not reached the disk."""
+        return self._frozen
+
     def start(self) -> list[dict]:
         """What the previous run left behind. Each stays recorded until the turn that replaces it starts
         (``add(..., replaces=)``) or it is removed, so a second restart before then finds it again."""

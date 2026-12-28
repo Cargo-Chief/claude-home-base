@@ -186,7 +186,7 @@ def parse_codex_events(lines: Iterable[str]) -> CodexTurnResult:
         elif event_type in {"error", "turn.failed"}:
             detail = event.get("message") or event.get("error") or "Codex turn failed"
             result.error = str(detail)
-            result.reason = provider_error_reason(detail) or result.reason
+            result.reason = provider_error_reason(event) or provider_error_reason(detail) or result.reason
     return result
 
 

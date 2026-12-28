@@ -18,7 +18,8 @@ sys.path.insert(0, str(Path(__file__).parents[1]))
 from cargo_chief_safety import AuthorityPolicy, build_authority_envelope
 from limit_waits import MAX_WAIT_SECONDS, LimitWaitStore
 from openai_fallback import (
-    CodexTurnResult, fallback_error_kind, fallback_error_reason, limit_reset_epoch, provider_error_reason,
+    CodexTurnResult, fallback_error_kind, fallback_error_reason, limit_reset_epoch, parse_codex_events,
+    provider_error_reason,
 )
 from provider_control import use_openai_provider
 from test_review_turn import BOT, ENV, FakeSession, Room, _globals_used, load
@@ -110,6 +111,10 @@ class ErrorReasonTest(unittest.TestCase):
             "type": "invalid_request_error", "message": "The 'gpt-6-sol' model requires a newer version of Codex."}})
         self.assertEqual("The 'gpt-6-sol' model requires a newer version of Codex (HTTP 400)", provider_error_reason(detail))
 
+    def test_a_nested_error_event_keeps_its_message_and_status(self):
+        line = json.dumps({"type": "error", "status": 400, "error": {"type": "invalid_request_error", "message": "Upgrade Codex"}})
+        self.assertEqual("Upgrade Codex (HTTP 400)", parse_codex_events([line]).reason)
+
     def test_credentials_links_and_mentions_never_get_through(self):
         detail = {"error": {"code": "x", "message": "key sk-abc123 for a@b.co at https://x.test/y <!channel> " + "A" * 40}}
         reason = provider_error_reason(detail)
@@ -173,6 +178,7 @@ class LimitPauseTest(unittest.TestCase):
 
 class WaitForResetTest(StoreCase):
     def setUp(self):
+        self.turn_journal = mock.MagicMock(frozen=False)
         super().setUp()
         self.posts = []
         slack = mock.MagicMock()
@@ -197,7 +203,9 @@ class WaitForResetTest(StoreCase):
         self.ns = functions(
             "_wait_for_limit_reset", "_start_limit_wait", "_limit_wait_tick", "_drop_limit_wait", "_waits_for_limit",
             "_recover_interrupted_turns", "_audit_limit_wait", "_pinned_to_openai", "_usage_resume_dropped",
-            "_register_quick_cancel",
+            "_register_quick_cancel", "_post_limit_note", "_settle_limit_wait",
+            _limit_restarts={}, _turn_journal=self.turn_journal, _clear_eyes=lambda channel, ts: None,
+            LIMIT_WAIT_ANSWERED_NOTE="answered",
             _limit_waits=self.store, _limit_pause=self.pause, _limit_pause_lock=threading.Lock(), slack_client=slack,
             _get_provider_override=lambda thread: None, _get_openai_session=lambda thread: None,
             _recovery_admitted=lambda entry: self.admitted, _journal=journal, _limit_paused=lambda: self.paused,
@@ -320,6 +328,47 @@ class WaitForResetTest(StoreCase):
         self.assertEqual([], self.turns)
         self.assertEqual(("remove", ("E1",)), self.journal[-1][:2])
 
+    def test_an_answer_or_a_move_to_openai_after_the_restart_began_drops_it(self):
+        for change, said in (("answer", "answered"), ("pin", "on openai")):
+            self.posts.clear()
+            self.fail()
+            dropped = []
+
+            def turn(sent, restart_resume, **kwargs):
+                dropped.append(self.ns["_usage_resume_dropped"](restart_resume, sent))
+                if change == "answer":
+                    self.ns["_settle_limit_wait"]("C1", "5.1", "UOTHER")
+                    dropped.append(self.ns["_usage_resume_dropped"](restart_resume, sent))
+                    self.ns["_settle_limit_wait"]("C1", "5.1", sent["user"])
+                else:
+                    self.ns["_get_provider_override"] = lambda thread: "openai"
+                dropped.append(self.ns["_usage_resume_dropped"](restart_resume, sent))
+
+            self.ns["process_message_async"] = turn
+            self.now = 2500.0
+            self.ns["_limit_wait_tick"]()
+            self.assertEqual((False, True), (any(dropped[:-1]), dropped[-1]))
+            self.assertEqual(said, self.posts[-1])
+        self.assertEqual({}, self.ns["_limit_restarts"])
+
+    def test_a_failed_note_does_not_break_the_turn_that_answered(self):
+        self.fail()
+        self.ns["slack_client"].chat_postMessage.side_effect = RuntimeError("slack")
+        self.ns["_settle_limit_wait"]("C1", "5.1", event()["user"])
+        self.now = 2500.0
+        self.ns["_limit_wait_tick"]()
+        self.assertEqual([], self.turns)
+
+    def test_work_stays_saved_while_the_journal_cannot_be_written(self):
+        self.fail()
+        self.now = 2500.0
+        self.turn_journal.frozen = True
+        self.ns["_limit_wait_tick"]()
+        self.assertEqual([], self.turns)
+        self.turn_journal.frozen = False
+        self.ns["_limit_wait_tick"]()
+        self.assertEqual(1, len(self.turns))
+
     def test_expired_work_is_dropped_and_said(self):
         self.fail()
         self.now += MAX_WAIT_SECONDS + 1
@@ -331,6 +380,7 @@ class WaitForResetTest(StoreCase):
         planned = []
         self.ns["plan_recovery"] = lambda entries, has_session: planned.extend(entries) or []
         waiting = {"id": "J1", "thread_ts": "5.1", "event": event()}
+        self.fail(sent=event("5.2"))
         other = {"id": "J2", "thread_ts": "5.1", "event": event("5.9")}
         self.ns["_recover_interrupted_turns"]([waiting, other], "10:00")
         self.assertEqual([other], planned)
@@ -365,7 +415,7 @@ class FailedTurnTest(unittest.TestCase):
             _thread_uses_openai=lambda thread: True, _run_openai_fallback=run,
             _take_handoff=lambda *args, **kwargs: None,
             _wait_for_limit_reset=lambda sent, restart, handoff_from, cancelled: self.waits.append((sent["ts"], restart)),
-            _drop_limit_wait=lambda thread, outcome, **which: self.drops.append((thread, outcome, which)),
+            _settle_limit_wait=lambda channel, thread, user: self.drops.append((thread, "answered", {"user": user})),
             _usage_resume_dropped=lambda restart, sent: self.dropped,
         )
         self.dropped = False
@@ -450,38 +500,35 @@ class LimitedClaudeTurnTest(unittest.TestCase):
 class AnsweredByClaudeTest(unittest.TestCase):
     """A Claude reply to the same person settles their waiting request; an error or a dead process does not."""
 
-    def drops(self, succeeded, slack_error=None):
+    def drops(self, succeeded, **names):
         room = Room(review_only=False)
         self.addCleanup(room.close)
-        session, drops, handoffs = FakeSession(), [], []
+        session, drops = FakeSession(), []
 
         def send(live, text):
             live._on_text("text")
             live.turn_succeeded = succeeded
             live.reporter.stopped = False
 
-        def drop(thread, outcome, **which):
-            drops.append(outcome)
-            ns["slack_client"].chat_postMessage.side_effect = slack_error
-            return True
-
         ns = load(
             resolve_room_policy=lambda config, channel, user: room.policy, _send_to_claude=send,
             wait_for_turn_completion=lambda *args, **kwargs: True, _take_handoff=lambda *args, **kwargs: None,
-            _drop_limit_wait=drop, audit_interaction=lambda *args: handoffs.append("finished"),
+            _settle_limit_wait=lambda *who: drops.append(who), **names,
         )
         ns["_get_or_create_live_session"] = lambda *args, **kwargs: session
         session.workspace = None
         with mock.patch.dict(os.environ, ENV, clear=True):
             ns["process_message_async"](event())
-        return drops, handoffs
+        return drops
 
     def test_only_a_reply_that_succeeded_counts(self):
-        self.assertEqual(["answered"], self.drops(True)[0])
-        self.assertEqual([], self.drops(False)[0])
+        self.assertEqual([(event()["channel"], "5.1", event()["user"])], self.drops(True))
+        self.assertEqual([], self.drops(False))
 
-    def test_a_failed_note_does_not_break_the_turn(self):
-        self.assertEqual((["answered"], ["finished"]), self.drops(True, RuntimeError("slack")))
+    def test_a_quick_answer_counts_and_a_skip_does_not(self):
+        for outcome, count in (("answered", 1), ("skipped", 0)):
+            quick = {"_quick_lane_for": lambda *args, **kwargs: {"on": True}, "_run_quick_turn": lambda **kwargs: outcome}
+            self.assertEqual(count, len(self.drops(False, **quick)), outcome)
 
 
 class FallbackRunnerTest(unittest.TestCase):
@@ -565,7 +612,7 @@ class StopTest(StoreCase):
         slack = mock.MagicMock()
         slack.chat_postMessage.side_effect = lambda **kwargs: posts.append(kwargs["text"])
         import re
-        ns = functions("_maybe_stop_from_message", "_drop_limit_wait", "_audit_limit_wait",
+        ns = functions("_maybe_stop_from_message", "_drop_limit_wait", "_audit_limit_wait", "_post_limit_note",
                        LIMIT_WAIT_STOPPED_NOTE="won't pick up", re=re, _limit_waits=self.store, slack_client=slack,
                        is_authorized=lambda user: True, SafetyError=ValueError, _live_sessions={}, _openai_processes={},
                        _quick_cancels={}, _handoff_stops=set(), _live_sessions_lock=threading.Lock(),
@@ -573,6 +620,13 @@ class StopTest(StoreCase):
         self.assertTrue(ns["_maybe_stop_from_message"](event("5.4", text="stop")))
         self.assertEqual(["won't pick up"], posts)
         self.assertFalse(ns["_maybe_stop_from_message"](event("5.5", text="stop")), "nothing left to stop")
+        self.save()
+        process = mock.MagicMock()
+        process.poll.return_value = None
+        ns.update(_openai_processes={"5.1": process}, _openai_stopped=set())
+        slack.chat_postMessage.side_effect = [RuntimeError("slack"), None]
+        self.assertTrue(ns["_maybe_stop_from_message"](event("5.6", text="stop")))
+        process.terminate.assert_called_once()
 
 
 class EnvelopeTest(unittest.TestCase):

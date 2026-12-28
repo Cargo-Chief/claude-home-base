@@ -206,6 +206,7 @@ from notify_marker import apply_notify_marker, ends_with_open_question
 from process_control import close_process_tree, stop_process_tree
 from slack_transport import NoUnfurlMixin, RecentEvents
 from openai_fallback import (
+    CodexTurnResult,
     fallback_error_kind,
     fallback_error_reason,
     SYNTHETIC_MODEL,
@@ -1090,6 +1091,8 @@ _work_queue: list = []
 _work_queue_lock = threading.Lock()
 # Quick turns and queued work a "stop" in their thread can cancel.
 _quick_cancels: dict[str, set] = {}
+# (thread, person) -> set when that person gets an answer while their usage-limit restart has yet to run.
+_limit_restarts: dict[tuple[str, str], threading.Event] = {}
 QUEUED_WORK_EXPIRED = "No work session freed up within a day, so I dropped this. Ask me again when you're ready."
 QUICK_LANE_SLOTS = 2  # concurrent quick-answer turns, separate from work sessions
 QUICK_LANE_QUEUE_WAIT = 60  # seconds a message waits for a quick slot before taking the normal path
@@ -4573,6 +4576,8 @@ def process_message_async(
             # The thread's own session decides what it ignores; a skip never drops its message.
             outcome = "handoff"
         if outcome != "handoff":
+            if outcome == "answered":
+                _settle_limit_wait(channel, thread_ts, user_id)
             _clear_eyes(reaction_channel, reaction_msg_ts)
             return
         quick_handed_off = True
@@ -4664,12 +4669,8 @@ def process_message_async(
 
     def answered_meanwhile():
         """This person got an answer here, so their earlier request does not also start on its own."""
-        if can_wait and not restart_resume and _drop_limit_wait(thread_ts, "answered", user=user_id):
-            try:
-                slack_client.chat_postMessage(channel=channel, thread_ts=thread_ts, text=LIMIT_WAIT_ANSWERED_NOTE)
-            except Exception as exc:
-                # The turn is done; a failed note must not cost it the claims it left.
-                logger.warning(f"Could not post the answered note in {thread_ts}: {type(exc).__name__}")
+        if can_wait and not restart_resume:
+            _settle_limit_wait(channel, thread_ts, user_id)
 
     start = time.time()
     # Only a person's own message to the bot (DM or @mention) gets the note, once; harness turns stay silent.
@@ -6132,7 +6133,7 @@ def _maybe_stop_from_message(event: dict) -> bool:
     # After the cancels, so a request being saved right now is either seen here or sees its cancel.
     wait_dropped = _drop_limit_wait(thread_ts, "stopped")
     if wait_dropped:
-        slack_client.chat_postMessage(channel=event.get("channel"), thread_ts=thread_ts, text=LIMIT_WAIT_STOPPED_NOTE)
+        _post_limit_note(event.get("channel", ""), thread_ts, LIMIT_WAIT_STOPPED_NOTE)
     if openai_process and openai_process.poll() is None:
         with _live_sessions_lock:
             _openai_stopped.add(thread_ts)
@@ -7513,6 +7514,25 @@ def _drop_limit_wait(thread_ts: str, outcome: str, *, event: dict | None = None,
     return dropped
 
 
+def _post_limit_note(channel: str, thread_ts: str, text: str) -> None:
+    """Say something about waiting work; a failed post never stops the step it describes."""
+    try:
+        slack_client.chat_postMessage(channel=channel, thread_ts=thread_ts, text=text)
+    except Exception as exc:
+        logger.warning(f"Could not post a usage-limit note in {thread_ts}: {type(exc).__name__}")
+
+
+def _settle_limit_wait(channel: str, thread_ts: str, user: str) -> None:
+    """The person got an answer in the thread: their saved request, or its restart not yet running, is dropped."""
+    if _drop_limit_wait(thread_ts, "answered", user=user):
+        _post_limit_note(channel, thread_ts, LIMIT_WAIT_ANSWERED_NOTE)
+    # After the drop: a restart registers itself before it takes the saved request, so one of the two finds it.
+    with _live_sessions_lock:
+        restart = _limit_restarts.get((thread_ts, user))
+    if restart is not None:
+        restart.set()
+
+
 def _pinned_to_openai(thread_ts: str) -> bool:
     """The thread runs on OpenAI even when Claude is available."""
     return use_openai_provider(_get_provider_override(thread_ts), limit_paused=False,
@@ -7521,6 +7541,8 @@ def _pinned_to_openai(thread_ts: str) -> bool:
 
 def _usage_resume_dropped(restart_resume: dict, event: dict) -> bool:
     """Whether restarted work must not start after all; checked at each step before it runs."""
+    channel, thread_ts = event.get("channel", ""), event.get("thread_ts") or event.get("ts") or ""
+    note = None
     if restart_resume["cancel"].is_set():
         reason = "stopped"
     elif _shutting_down.is_set():
@@ -7528,10 +7550,16 @@ def _usage_resume_dropped(restart_resume: dict, event: dict) -> bool:
         reason = "shutdown"
     elif not _recovery_admitted({"event": event, "channel": event.get("channel", "")}):
         reason = "not_admitted"
+    elif restart_resume["answered"].is_set():
+        reason, note = "answered", LIMIT_WAIT_ANSWERED_NOTE
+    elif _pinned_to_openai(thread_ts):
+        reason, note = "on_openai", LIMIT_WAIT_OPENAI_NOTE
     else:
         return False
-    _clear_eyes(event.get("channel", ""), event.get("ts", ""))
-    _audit_limit_wait(event.get("thread_ts") or event.get("ts") or "", reason, event)
+    _clear_eyes(channel, event.get("ts", ""))
+    _audit_limit_wait(thread_ts, reason, event)
+    if note:
+        _post_limit_note(channel, thread_ts, note)
     return True
 
 
@@ -7587,9 +7615,16 @@ def _start_limit_wait(entry: dict) -> None:
         if _drop_limit_wait(thread_ts, "on_openai", event=event):
             slack_client.chat_postMessage(channel=channel, thread_ts=thread_ts, text=LIMIT_WAIT_OPENAI_NOTE)
         return
-    # Registered before the wait is dropped, so a `stop` always finds one or the other.
-    cancel = threading.Event()
+    if _turn_journal.frozen:
+        # The restart could not be recorded, so the request stays saved until home-base can write again.
+        logger.warning(f"Usage-limit restart in {thread_ts} waits: the turn journal is frozen")
+        return
+    # Registered before the wait is dropped, so a `stop` or an answer always finds one or the other.
+    cancel, answered = threading.Event(), threading.Event()
     _register_quick_cancel(thread_ts, cancel, add=True)
+    key = (thread_ts, event.get("user", ""))
+    with _live_sessions_lock:
+        _limit_restarts[key] = answered
     try:
         replaces = _journal("add", event, handoff_from=handoff_from, note=entry["note"], limit_resumes=limit_resumes,
                             usage_resumed=True)
@@ -7600,16 +7635,16 @@ def _start_limit_wait(entry: dict) -> None:
             # Stopped, replaced or started since it was read.
             _journal("remove", replaces)
             return
-        try:
-            slack_client.chat_postMessage(channel=channel, thread_ts=thread_ts, text=LIMIT_WAIT_RESUMING_NOTE)
-        except Exception as exc:
-            logger.warning(f"Could not post the usage-limit note in {thread_ts}: {type(exc).__name__}")
+        _post_limit_note(channel, thread_ts, LIMIT_WAIT_RESUMING_NOTE)
         process_message_async(event, handoff_from=handoff_from, restart_resume={
             "at": entry["stopped_at"], "attempt": 0, "note": entry["note"], "usage_limit": True, "usage_resumed": True,
-            "limit_resumes": limit_resumes, "replaces": replaces, "cancel": cancel,
+            "limit_resumes": limit_resumes, "replaces": replaces, "cancel": cancel, "answered": answered,
         })
     finally:
         _register_quick_cancel(thread_ts, cancel, add=False)
+        with _live_sessions_lock:
+            if _limit_restarts.get(key) is answered:
+                del _limit_restarts[key]
 
 
 def _limit_wait_tick() -> None:
@@ -7621,11 +7656,7 @@ def _limit_wait_tick() -> None:
         event = entry["event"]
         thread_ts = event.get("thread_ts") or event.get("ts") or ""
         if _drop_limit_wait(thread_ts, "expired", event=event):
-            try:
-                slack_client.chat_postMessage(channel=event.get("channel", ""), thread_ts=thread_ts,
-                                              text=LIMIT_WAIT_EXPIRED_NOTE)
-            except Exception as exc:
-                logger.warning(f"Could not post the expiry note in {thread_ts}: {type(exc).__name__}")
+            _post_limit_note(event.get("channel", ""), thread_ts, LIMIT_WAIT_EXPIRED_NOTE)
     for entry in due:
         event = entry["event"]
         if not _thread_busy(event.get("channel", ""), event.get("thread_ts") or event.get("ts") or ""):

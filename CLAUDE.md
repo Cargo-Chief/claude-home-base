@@ -305,7 +305,9 @@ preflight. Keep broadly useful transport improvements separable so they can be p
   `process_message_async` (envelope, quick lane, no steering, the busy queue) and `_usage_resume_dropped` beside
   every `_limit_resume_dropped` check plus the one inside the Codex turn lock; `usage_resumed` and
   `limit_resumes`, carried by the wait, `restart_resume`, the journal entry, `_recover_thread` and
-  `_start_limit_resume`; `_waits_for_limit` in `_recover_interrupted_turns`; `stop`, which sets the cancels
+  `_start_limit_resume`; `_settle_limit_wait`, called wherever a person gets an answer (Codex, Claude, the quick
+  lane), which drops the saved request or, through `_limit_restarts`, its restart that has not run yet;
+  `_waits_for_limit` in `_recover_interrupted_turns`; `stop`, which sets the cancels
   (`fallback_cancel`, the restart's `cancel`) before it drops the waits, while a save checks its cancel after
   saving; `_limit_pause["reset"]`, which outlives the pause; and the `usage_limit_resume_at` envelope field with
   its prompt line.
