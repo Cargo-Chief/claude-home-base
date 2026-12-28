@@ -31,6 +31,7 @@ class LimitWaitStore:
         self._clock = clock
         self._lock = threading.Lock()
         self._entries: dict[str, dict] | None = None
+        self._unwritten = False
 
     def add(self, event: dict, *, not_before: float, stopped_at: str, handoff_from: str | None = None,
             note: bool = False, limit_resumes: int = 0) -> None:
@@ -78,6 +79,8 @@ class LimitWaitStore:
             try:
                 self._save(kept)
             except OSError as exc:
+                # due() writes it again, so a restart does not bring dropped work back.
+                self._unwritten = True
                 logger.warning("Could not write the usage-limit waits: %s", type(exc).__name__)
             return True
 
@@ -86,6 +89,11 @@ class LimitWaitStore:
         now = self._clock()
         with self._lock:
             entries = sorted(self._load().values(), key=lambda entry: entry["added_at"])
+            if self._unwritten:
+                try:
+                    self._save(self._entries)
+                except OSError:
+                    pass
         expired = [entry for entry in entries if now - entry["added_at"] > MAX_WAIT_SECONDS]
         return [entry for entry in entries if entry["not_before"] <= now and entry not in expired], expired
 
@@ -104,6 +112,7 @@ class LimitWaitStore:
     def _save(self, entries: dict[str, dict]) -> None:
         _write_json_atomically(self._path, entries, ".limit-waits.")
         self._entries = entries
+        self._unwritten = False
 
 
 def _thread(event: dict) -> str:

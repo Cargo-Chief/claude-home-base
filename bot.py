@@ -1171,6 +1171,8 @@ class LiveSession:
     record_person: str | None = None
     # Set by the running turn's first assistant event; a result before it may answer no message
     turn_output_seen: bool = False
+    # The turn ended in a result that was not an error.
+    turn_succeeded: bool = False
     # Set while an interrupt is pending, so the interrupted turn's result always ends it
     interrupting: bool = False
 
@@ -1864,6 +1866,7 @@ def _reader_loop(session: LiveSession) -> None:
                     # Ending the turn here would drop the reply that follows.
                     logger.warning(f"Ignored a result that answered no message in thread {session.thread_ts}")
                     continue
+                session.turn_succeeded = data.get("subtype") == "success" and not data.get("is_error")
                 session.pending_tools.clear()
                 for record in session.delegation_tracker.finish_turn():
                     audit_logger.info(format_delegation_audit(
@@ -2899,13 +2902,15 @@ def _run_openai_fallback(
     resume_only: bool = False,
     opening: str | None = None,
     on_outcome=None,
+    cancelled: threading.Event | None = None,
 ) -> tuple[str | None, ThreadWorkspace]:
     """Run one profile-governed Codex turn, apply the shared harness claims, and return the session and workspace.
 
     ``resume_only`` (a review notice) raises ``_NoLiveSession`` unless the thread's recorded Codex
     session resumes in this cwd as ``user_id``. ``record_user=False`` keeps the recorded person.
     ``on_outcome`` hears "ran" as soon as Codex exits without a provider failure, then "answered" once its reply
-    is posted; or only "failed", after the failure is posted. A stopped or timed-out turn only "ran".
+    is posted; or only "failed", after the failure is posted. A stopped or timed-out turn, and a failed one that
+    had already escalated or parked its work, only "ran". Setting ``cancelled`` before Codex starts stops the turn.
     """
     validate_codex_runtime(protected=_codex_protected())
     for warning in preflight_room(policy):
@@ -3003,8 +3008,11 @@ def _run_openai_fallback(
                 _openai_processes.pop(thread_ts, None)
             else:
                 _openai_processes[thread_ts] = process
+        if process is not None and cancelled is not None and cancelled.is_set():
+            # A `stop` that came while Codex was starting found no process to end.
+            process.terminate()
 
-    result = run_codex_turn(
+    result = CodexTurnResult() if cancelled is not None and cancelled.is_set() else run_codex_turn(
         command,
         governed_prompt,
         cwd=str(cwd),
@@ -3015,7 +3023,7 @@ def _run_openai_fallback(
         max_duration=max_duration,
     )
     with _live_sessions_lock:
-        stopped = thread_ts in _openai_stopped
+        stopped = thread_ts in _openai_stopped or bool(cancelled is not None and cancelled.is_set())
         _openai_stopped.discard(thread_ts)
     provider_failed = bool(result.error) and not stopped and fallback_error_kind(result.error) != "timeout"
     if on_outcome and not provider_failed:
@@ -3159,8 +3167,11 @@ def _run_openai_fallback(
         session_id or "none", len(result.texts), time.time() - started,
         "none" if stopped or not result.error else fallback_error_reason(result),
     )
-    if on_outcome and (provider_failed or answered):
-        on_outcome("failed" if provider_failed else "answered")
+    if on_outcome and provider_failed:
+        # An escalated or parked request already reached a person; running it again would repeat that.
+        on_outcome("ran" if delivered or attempted or parking else "failed")
+    elif on_outcome and answered:
+        on_outcome("answered")
     return session_id, workspace
 
 
@@ -4632,7 +4643,7 @@ def process_message_async(
     )
     # True until Codex reports an outcome, so an exception before that counts as its failure and a later one does not.
     on_fallback = False
-    # Lets a `stop` that lands after Codex exits still keep the request from being saved.
+    # Lets a `stop` before Codex runs, or after it failed, end the turn and keep the request from being saved.
     fallback_cancel = threading.Event()
 
     def fallback_started():
@@ -4643,6 +4654,9 @@ def process_message_async(
     def fallback_outcome(outcome: str):
         nonlocal on_fallback
         on_fallback = False
+        if outcome == "ran":
+            # Too late to stop; a `stop` from here on is an ordinary message.
+            _register_quick_cancel(thread_ts, fallback_cancel, add=False)
         if outcome == "failed" and can_wait:
             _wait_for_limit_reset(event, restart_resume, handoff_from=handoff_from, cancelled=fallback_cancel)
         elif outcome == "answered":
@@ -4651,7 +4665,11 @@ def process_message_async(
     def answered_meanwhile():
         """This person got an answer here, so their earlier request does not also start on its own."""
         if can_wait and not restart_resume and _drop_limit_wait(thread_ts, "answered", user=user_id):
-            slack_client.chat_postMessage(channel=channel, thread_ts=thread_ts, text=LIMIT_WAIT_ANSWERED_NOTE)
+            try:
+                slack_client.chat_postMessage(channel=channel, thread_ts=thread_ts, text=LIMIT_WAIT_ANSWERED_NOTE)
+            except Exception as exc:
+                # The turn is done; a failed note must not cost it the claims it left.
+                logger.warning(f"Could not post the answered note in {thread_ts}: {type(exc).__name__}")
 
     start = time.time()
     # Only a person's own message to the bot (DM or @mention) gets the note, once; harness turns stay silent.
@@ -4767,6 +4785,7 @@ def process_message_async(
                         resume_only=bool(notice),
                         opening=opening,
                         on_outcome=fallback_outcome,
+                        cancelled=fallback_cancel,
                     )
                     handoff_request = _take_handoff(
                         fallback_workspace, user_id=user_id, channel=channel, thread_ts=thread_ts,
@@ -4950,6 +4969,7 @@ def process_message_async(
                     session._turn_done.clear()
                     session.turn_output_seen = False
                     session.interrupting = False
+                    session.turn_succeeded = False
                     session.turn_senders = {user_id}
                     session.record_person = None if forward else process_user
                     session.limit_notices.clear()
@@ -5126,6 +5146,7 @@ def process_message_async(
                                 record_user=not forward,
                                 opening=opening,
                                 on_outcome=fallback_outcome,
+                                cancelled=fallback_cancel,
                             )
 
                     # Check if the process died without producing a response
@@ -5172,7 +5193,7 @@ def process_message_async(
                     if person_turn:
                         _notify_if_waiting(channel, thread_ts, target=notify_target, last_marked=last_text_marked,
                                            last_text=last_text_posted, stopped=turn_stopped)
-                    if all_texts and not fallback_requested and not turn_stopped:
+                    if all_texts and session.turn_succeeded and not fallback_requested and not turn_stopped:
                         answered_meanwhile()
 
         except _ReviewBusy:
@@ -5237,12 +5258,14 @@ def process_message_async(
                 # Nothing reached the thread, so it gets the note it would have had.
                 _post_notice_idle(channel, thread_ts, notice, "idle_resume_failed")
                 return
-            slack_client.chat_postMessage(
-                channel=channel, thread_ts=thread_ts,
-                text=f"Something went wrong: {e}",
-            )
-            if on_fallback:
-                fallback_outcome("failed")
+            try:
+                slack_client.chat_postMessage(
+                    channel=channel, thread_ts=thread_ts,
+                    text=f"Something went wrong: {e}",
+                )
+            finally:
+                if on_fallback:
+                    fallback_outcome("failed")
             return
         finally:
             if held_thread_lock is not None:

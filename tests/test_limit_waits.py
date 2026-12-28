@@ -101,6 +101,7 @@ class LimitWaitStoreTest(StoreCase):
             self.assertTrue(self.store.remove("5.1"))
         self.now = 3000.0
         self.assertEqual(([], []), self.store.due())
+        self.assertEqual({}, json.loads(self.path.read_text()), "written again, so a restart does not revive it")
 
 
 class ErrorReasonTest(unittest.TestCase):
@@ -390,6 +391,13 @@ class FailedTurnTest(unittest.TestCase):
             self.turn()
         self.assertEqual(([], []), (self.waits, self.drops))
 
+    def test_a_failure_is_saved_even_when_slack_is_down_too(self):
+        self.result = "raise"
+        self.ns["slack_client"].chat_postMessage.side_effect = RuntimeError("slack down")
+        with self.assertRaises(RuntimeError):
+            self.turn()
+        self.assertEqual([("5.1", None)], self.waits)
+
     def test_restarted_work_that_was_stopped_never_reaches_codex(self):
         self.dropped = True
         self.turn(restart_resume={"at": "10:00", "attempt": 0, "usage_limit": True, "usage_resumed": True})
@@ -439,10 +447,47 @@ class LimitedClaudeTurnTest(unittest.TestCase):
         self.assertEqual(["5.1"], waits)
 
 
+class AnsweredByClaudeTest(unittest.TestCase):
+    """A Claude reply to the same person settles their waiting request; an error or a dead process does not."""
+
+    def drops(self, succeeded, slack_error=None):
+        room = Room(review_only=False)
+        self.addCleanup(room.close)
+        session, drops, handoffs = FakeSession(), [], []
+
+        def send(live, text):
+            live._on_text("text")
+            live.turn_succeeded = succeeded
+            live.reporter.stopped = False
+
+        def drop(thread, outcome, **which):
+            drops.append(outcome)
+            ns["slack_client"].chat_postMessage.side_effect = slack_error
+            return True
+
+        ns = load(
+            resolve_room_policy=lambda config, channel, user: room.policy, _send_to_claude=send,
+            wait_for_turn_completion=lambda *args, **kwargs: True, _take_handoff=lambda *args, **kwargs: None,
+            _drop_limit_wait=drop, audit_interaction=lambda *args: handoffs.append("finished"),
+        )
+        ns["_get_or_create_live_session"] = lambda *args, **kwargs: session
+        session.workspace = None
+        with mock.patch.dict(os.environ, ENV, clear=True):
+            ns["process_message_async"](event())
+        return drops, handoffs
+
+    def test_only_a_reply_that_succeeded_counts(self):
+        self.assertEqual(["answered"], self.drops(True)[0])
+        self.assertEqual([], self.drops(False)[0])
+
+    def test_a_failed_note_does_not_break_the_turn(self):
+        self.assertEqual((["answered"], ["finished"]), self.drops(True, RuntimeError("slack")))
+
+
 class FallbackRunnerTest(unittest.TestCase):
     """The Codex runner's own part: the posted reason, the failure callback and the saved session."""
 
-    def run_turn(self, result, *, stopped=False, saved=None):
+    def run_turn(self, result, *, stopped=False, saved=None, cancelled=None, escalated=False):
         self.texts, self.outcomes = [], []
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
@@ -452,10 +497,26 @@ class FallbackRunnerTest(unittest.TestCase):
                      "parking_claim_file", "delegation_request_file", "implementation_claim_file",
                      "bundle_claim_file"):
             setattr(workspace, name, root / name)
+        self.process = mock.MagicMock()
+
+        def run(*args, on_process, **kwargs):
+            if cancelled == "starting":
+                cancel.set()
+            if escalated:
+                (root / "escalation_receipt_file").write_text("sent")
+            on_process(self.process)
+            on_process(None)
+            self.ran = True
+            return result
+
+        self.ran = False
+        cancel = threading.Event()
+        if cancelled == "before":
+            cancel.set()
         ns = functions(
             "_run_openai_fallback", os=os, sys=sys, Path=Path, SafetyError=ValueError, CLAUDE_TIMEOUT=1, MAX_TURN_RUNTIME=1,
             prepare_thread_workspace=lambda *args, **kwargs: workspace, resolve_thread_bundle=lambda workspace: None,
-            bundle_release_file=lambda claim: root / "release", run_codex_turn=lambda *args, **kwargs: result,
+            bundle_release_file=lambda claim: root / "release", run_codex_turn=run, CodexTurnResult=CodexTurnResult,
             _get_openai_session=lambda thread: saved, _get_openai_session_cwd=lambda thread: root.resolve(),
             _openai_stopped={"5.1"} if stopped else set(), _live_sessions_lock=threading.Lock(), _openai_processes={},
             _apply_bundle_release=lambda *args, **kwargs: None, delegation_verification_status=lambda path: None,
@@ -464,7 +525,7 @@ class FallbackRunnerTest(unittest.TestCase):
         )
         ns["_run_openai_fallback"](
             policy=mock.MagicMock(root=root), channel="D1", thread_ts="5.1", user_id="UKIRK", prompt="p",
-            on_text=self.texts.append, on_outcome=self.outcomes.append,
+            on_text=self.texts.append, on_outcome=self.outcomes.append, cancelled=cancel,
         )
         return ns["_save_openai_session"].called
 
@@ -472,6 +533,17 @@ class FallbackRunnerTest(unittest.TestCase):
         saved = self.run_turn(CodexTurnResult(session_id="c1", error="exit 1", reason="the model is too new"))
         self.assertEqual((False, ["failed"]), (saved, self.outcomes))
         self.assertEqual(["OpenAI fallback could not complete this turn: the model is too new."], self.texts)
+
+    def test_a_stop_while_codex_starts_ends_the_turn(self):
+        self.run_turn(CodexTurnResult(session_id="c1", texts=["done"]), cancelled="before")
+        self.assertEqual((False, [], ["ran"]), (self.ran, self.texts, self.outcomes))
+        self.run_turn(CodexTurnResult(session_id="c1", error="exit 1"), cancelled="starting")
+        self.process.terminate.assert_called_once()
+        self.assertEqual(([], ["ran"]), (self.texts, self.outcomes))
+
+    def test_a_failed_turn_that_already_escalated_does_not_run_again(self):
+        self.run_turn(CodexTurnResult(session_id="c1", error="exit 1"), escalated=True)
+        self.assertEqual(["ran"], self.outcomes)
 
     def test_only_a_thread_already_on_codex_keeps_a_failed_turns_session(self):
         self.assertFalse(self.run_turn(CodexTurnResult(session_id="c1", texts=["working"], error="exit 1")))
