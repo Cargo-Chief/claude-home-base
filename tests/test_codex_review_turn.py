@@ -29,7 +29,7 @@ from cargo_chief_safety import (
     prepare_thread_workspace,
     review_turn_env,
 )
-from openai_fallback import CodexTurnResult, fallback_error_kind
+from openai_fallback import CodexTurnResult, fallback_error_kind, fallback_error_reason
 from review_fallback import (
     DEFERRED_FIRST_AT_KEY,
     POST_REQUEST_FILE_NAME,
@@ -77,6 +77,7 @@ def load(**overrides):
         "github_wrapper_path": github_wrapper_path, "build_codex_review_prompt": build_codex_review_prompt,
         "review_checkout": review_checkout, "read_post_request": read_post_request,
         "PostRequestError": PostRequestError, "fallback_error_kind": fallback_error_kind,
+        "fallback_error_reason": fallback_error_reason,
         "REVIEW_FILE_NAME": REVIEW_FILE_NAME, "POST_REQUEST_FILE_NAME": POST_REQUEST_FILE_NAME,
         "DEFERRED_REPLY": DEFERRED_REPLY, "PROVIDER_REPLY": "paused", "WRAPPER_REPLY": "old wrapper",
         "CODEX_UNAVAILABLE_REPLY": CODEX_UNAVAILABLE_REPLY, "DEFERRED_FIRST_AT_KEY": DEFERRED_FIRST_AT_KEY,
@@ -207,7 +208,10 @@ class CodexReviewTest(Base):
         self.write_request = False
         self.assertEqual("unavailable", self.review())
         self.assertEqual([], self.posted)
-        self.assertEqual([], self.texts)
+        self.assertEqual(["The OpenAI fallback could not run this review: OpenAI gave no reason."], self.texts)
+        self.ns["DEFERRED_FIRST_AT_KEY"] = "ts"
+        self.assertEqual("unavailable", self.review())
+        self.assertEqual(1, len(self.texts), "a replay that fails again posts nothing new")
 
     def test_a_timeout_says_so_and_posts_nothing(self):
         self.result = CodexTurnResult(error="Codex fallback timed out")

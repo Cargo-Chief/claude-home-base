@@ -207,6 +207,7 @@ from process_control import close_process_tree, stop_process_tree
 from slack_transport import NoUnfurlMixin, RecentEvents
 from openai_fallback import (
     fallback_error_kind,
+    fallback_error_reason,
     SYNTHETIC_MODEL,
     is_claude_limit_notice,
     limit_reset_epoch,
@@ -220,6 +221,7 @@ from provider_control import (
 )
 from reply_routing import ReplyRouteStore
 import gmail_intake
+from limit_waits import LimitWaitStore
 from turn_journal import TurnJournal, plan_recovery
 from review_requests import (
     QUEUE_FULL_REPLY,
@@ -982,6 +984,7 @@ FORWARDS_MAX_AGE_SECONDS = 14 * 24 * 3600
 _reply_routes = ReplyRouteStore(FORWARDS_FILE, max_age_seconds=FORWARDS_MAX_AGE_SECONDS)
 # Person turns in flight, so a restart resumes them instead of dropping them (turn_journal.py).
 _turn_journal = TurnJournal(STATE_DIR / "turn-journal.json")
+_limit_waits = LimitWaitStore(STATE_DIR / "limit-waits.json")
 _journal_turn = threading.local()
 # Set by the exit signal: a turn the shutdown itself unwinds keeps its entry for the next start.
 _shutting_down = threading.Event()
@@ -1042,6 +1045,19 @@ RESTART_RESUME_NOTE = (
     "Home-base restarted at {at} while you were working in this thread, and the restart cut your turn "
     "off. Pick the work back up from where it stopped."
 )
+LIMIT_WAIT_NOTE = (
+    "Claude's usage limit resets at about {when}. I'll pick this up again on my own then; reply `stop` here "
+    "to cancel that."
+)
+LIMIT_WAIT_AGAIN_NOTE = (
+    "I already restarted this once after an earlier usage limit, so it needs a person now: send it again "
+    "when you want me to continue."
+)
+LIMIT_WAIT_NO_RESET_NOTE = "I can't tell when Claude is available again, so please send this again later."
+LIMIT_WAIT_OPENAI_NOTE = "This thread runs on OpenAI, so I won't retry on my own. Please send it again later."
+LIMIT_WAIT_RESUMING_NOTE = "Claude's usage limit has reset; picking this back up."
+LIMIT_WAIT_EXPIRED_NOTE = "This waited more than a week for Claude, so I've dropped it. Send it again if it still needs doing."
+LIMIT_WAIT_POLL = 60
 RESTART_STATUS_LINE = ":warning: _interrupted by a home-base restart_"
 TURN_LIMIT_RESUME_NOTE = (
     "Your last turn in this thread reached its {limit} hard limit and home-base stopped it at {at}. "
@@ -1206,7 +1222,8 @@ REMINDER_EVERY = 10
 # pinned per thread.
 LIMIT_PAUSE_FALLBACK = 1800  # seconds, if the reset time can't be parsed
 _limit_pause_lock = threading.Lock()
-_limit_pause = {"until": 0.0, "announced": False}
+# "known" is False while the end is a guess because the notice named no reset time.
+_limit_pause = {"until": 0.0, "announced": False, "known": False}
 
 
 def _parse_limit_reset(text: str) -> float:
@@ -1229,7 +1246,9 @@ def _enter_limit_pause(text: str, *, announce: bool = True) -> float | None:
     announce=False (a harness-only turn that posts nothing) the pause is set
     and the announcement is left for the next turn that can make it."""
     with _limit_pause_lock:
-        _limit_pause["until"] = max(_limit_pause["until"], _parse_limit_reset(text))
+        until = _parse_limit_reset(text)
+        if until >= _limit_pause["until"]:
+            _limit_pause.update(until=until, known=limit_reset_epoch(text) is not None)
         if not announce or _limit_pause["announced"]:
             return None
         _limit_pause["announced"] = True
@@ -2869,11 +2888,14 @@ def _run_openai_fallback(
     record_user: bool = True,
     resume_only: bool = False,
     opening: str | None = None,
+    on_failure=None,
 ) -> tuple[str | None, ThreadWorkspace]:
     """Run one profile-governed Codex turn, apply the shared harness claims, and return the session and workspace.
 
     ``resume_only`` (a review notice) raises ``_NoLiveSession`` unless the thread's recorded Codex
     session resumes in this cwd as ``user_id``. ``record_user=False`` keeps the recorded person.
+    ``on_failure`` is called after the failure is posted when the provider failed the turn, not when it was
+    stopped or ran out of time.
     """
     validate_codex_runtime(protected=_codex_protected())
     for warning in preflight_room(policy):
@@ -2985,7 +3007,9 @@ def _run_openai_fallback(
     with _live_sessions_lock:
         stopped = thread_ts in _openai_stopped
         _openai_stopped.discard(thread_ts)
-    if result.session_id:
+    # A first turn that failed before Codex said anything leaves no session, so the thread is not pinned to it.
+    never_ran = bool(result.error) and not stopped and not result.texts and not saved_session_id
+    if result.session_id and not never_ran:
         session_id = result.session_id
         _save_openai_session(thread_ts, session_id, cwd, channel=channel,
                              user_id=user_id if record_user else None)
@@ -3066,11 +3090,12 @@ def _run_openai_fallback(
             delivered=False, parking=parking, parking_refused=bool(parking_refused)
         ))
     elif result.error:
+        reason = fallback_error_reason(result)
         logger.warning(
-            "OpenAI fallback turn failed in thread %s (kind=%s)",
-            thread_ts, fallback_error_kind(result.error),
+            "OpenAI fallback turn failed in thread %s (kind=%s): %s",
+            thread_ts, fallback_error_kind(result.error), reason,
         )
-        on_text("OpenAI fallback could not complete this turn.")
+        on_text(f"OpenAI fallback could not complete this turn: {reason}.")
     elif verification_status in {"allocation_exhausted", "budget_exhausted"}:
         pass
     elif verification_missing:
@@ -3115,10 +3140,13 @@ def _run_openai_fallback(
 
     audit_logger.info(
         "FALLBACK_INTERACTION | PROVIDER:openai | MODEL:%s | EFFORT:%s | USER:%s | CHANNEL:%s "
-        "| THREAD:%s | SESSION:%s | RESP_BLOCKS:%d | DURATION:%.1fs",
+        "| THREAD:%s | SESSION:%s | RESP_BLOCKS:%d | DURATION:%.1fs | ERROR:%s",
         policy.fallback_model, policy.fallback_effort, user_id, channel, thread_ts,
         session_id or "none", len(result.texts), time.time() - started,
+        "none" if stopped or not result.error else fallback_error_reason(result),
     )
+    if on_failure and result.error and not stopped and fallback_error_kind(result.error) != "timeout":
+        on_failure()
     return session_id, workspace
 
 
@@ -3286,8 +3314,12 @@ def _run_codex_review(
         posted = "timeout"
     elif result.error and not post_file.exists():
         # Nothing to post: Codex (or the App token the wrapper mints for it) never got that far.
-        logger.warning("Codex review failed in thread %s (kind=%s, session=%s)",
-                       thread_ts, kind, "yes" if result.session_id else "none")
+        reason = fallback_error_reason(result)
+        logger.warning("Codex review failed in thread %s (kind=%s, session=%s): %s",
+                       thread_ts, kind, "yes" if result.session_id else "none", reason)
+        if DEFERRED_FIRST_AT_KEY not in admission.event:
+            # A replay that fails again says nothing new in the thread.
+            on_text(f"The OpenAI fallback could not run this review: {reason}.")
         outcome, posted = "unavailable", "failed"
     else:
         if result.error:
@@ -4141,6 +4173,7 @@ def _journaled(func):
                 replaces=(restart_resume or {}).get("replaces"),
                 note=bool((restart_resume or {}).get("note")),
                 limit_resumes=(restart_resume or {}).get("limit_resumes", 0),
+                usage_resumed=bool((restart_resume or {}).get("usage_resumed")),
             )
         previous = getattr(_journal_turn, "entry", None)
         _journal_turn.entry = entry
@@ -4228,6 +4261,8 @@ def process_message_async(
     restart_note = bool((restart_resume or {}).get("note"))
     # A continuation home-base starts itself after a hard-limit stop; it may continue again, up to the cap.
     limit_resume = bool((restart_resume or {}).get("turn_limit"))
+    # Work a usage limit stopped, sent again after the reset.
+    usage_resume = bool((restart_resume or {}).get("usage_limit"))
     if limit_resume:
         # Newer work before it starts removes this entry too, so a restart won't bring it back; once running, it stays.
         restart_resume["pending"]["entry"] = getattr(_journal_turn, "entry", None)
@@ -4460,8 +4495,9 @@ def process_message_async(
         handoff_from=handoff_from,
         review_notice=review_notice["pr"] if review_notice else None,
         peer_agent=bool(peer_turn),
-        restart_resume=None if limit_resume else (restart_resume or {}).get("at"),
+        restart_resume=None if limit_resume or usage_resume else (restart_resume or {}).get("at"),
         turn_limit_resume=(restart_resume or {}).get("at") if limit_resume else None,
+        usage_limit_resume=(restart_resume or {}).get("at") if usage_resume else None,
         thread_message_from=(thread_message or {}).get("message_from"),
         pr_wake=(thread_message or {}).get("pr_wake"),
     )
@@ -4482,7 +4518,7 @@ def process_message_async(
     quick_cancel = threading.Event()
     lane = _quick_lane_for(event, thread_ts, channel,
                            harness_turn=bool(review or handoff_from or review_notice or peer_turn or forward or restart_note
-                                             or thread_message),
+                                             or usage_resume or thread_message),
                            use_openai=use_openai, review_only=room_policy.review_only)
     if lane is not None:
         # A fresh one-shot turn has no session context, so outside a DM an unmentioned message always
@@ -4574,6 +4610,28 @@ def process_message_async(
         last_text_posted = text_block
         last_text_marked = marked
         first_text_sent = True
+
+    # Work a person asked this agent for, which home-base can start again after a usage limit.
+    can_wait = not (review or review_notice or peer_turn or thread_message or forward) and bool(
+        is_dm or event.get("type") == "app_mention" or has_existing_session or has_live_process
+        or handoff_from or restart_resume
+    )
+    fallback_failed = False
+    # Set while a Codex turn runs, so an exception it raises counts as its failure.
+    on_fallback = False
+
+    def fallback_failure():
+        nonlocal fallback_failed
+        fallback_failed = True
+        if can_wait:
+            _wait_for_limit_reset(event, restart_resume, handoff_from=handoff_from)
+
+    def fallback_finished():
+        nonlocal on_fallback
+        on_fallback = False
+        if can_wait and all_texts and not fallback_failed:
+            # Codex answered the person in this thread, so nothing of theirs waits for Claude any more.
+            _drop_limit_wait(thread_ts, user=user_id)
 
     start = time.time()
     # Only a person's own message to the bot (DM or @mention) gets the note, once; harness turns stay silent.
@@ -4671,6 +4729,7 @@ def process_message_async(
                             raise _NoLiveSession("provider_changed")
                         raise _RerouteAfterTurn()
                     turn_deadline = time.monotonic() + MAX_TURN_RUNTIME
+                    on_fallback = True
                     _journal_running("codex")
                     audit_session_id, fallback_workspace = _run_openai_fallback(
                         policy=room_policy,
@@ -4683,7 +4742,9 @@ def process_message_async(
                         record_user=not forward,
                         resume_only=bool(notice),
                         opening=opening,
+                        on_failure=fallback_failure,
                     )
+                    fallback_finished()
                     handoff_request = _take_handoff(
                         fallback_workspace, user_id=user_id, channel=channel, thread_ts=thread_ts,
                         review=review, from_handoff=harness_chained or restart_note, forwarded=bool(forward),
@@ -4964,6 +5025,7 @@ def process_message_async(
                                 "at": time.strftime("%Y-%m-%d %H:%M %Z"), "limit": format_elapsed(turn_limit),
                                 "replaces": getattr(_journal_turn, "entry", None), "cancel": threading.Event(),
                                 "since": limit_hit_at, "entry": None, "count": resumes + 1,
+                                "usage_resumed": bool((restart_resume or {}).get("usage_resumed")),
                             }
                             _register_quick_cancel(thread_ts, continuation["cancel"], add=True)
                             with _live_sessions_lock:
@@ -5016,6 +5078,7 @@ def process_message_async(
                             all_texts.append(note)
                             post_response(channel, note, thread_ts=thread_ts)
                     elif fallback_requested:
+                        on_fallback = True
                         _journal_running("codex")
                         fallback_context = _fetch_thread_context(channel, thread_ts, msg_ts)
                         fallback_prompt = text
@@ -5035,7 +5098,9 @@ def process_message_async(
                                 max_duration=max(0.001, turn_deadline - time.monotonic()),
                                 record_user=not forward,
                                 opening=opening,
+                                on_failure=fallback_failure,
                             )
+                        fallback_finished()
 
                     # Check if the process died without producing a response
                     if (not all_texts and not skip_detected and session.proc.poll() is not None
@@ -5096,8 +5161,8 @@ def process_message_async(
                 # A hand-back waits for a slot rather than leaving the note while every session is mid-turn.
                 logger.info(f"Notice for thread {thread_ts} is waiting for a work session")
                 wait_for_slot = True
-            elif quick_handed_off or limit_resume:
-                # A message the quick lane handed on, or a promised continuation, is work: it queues for a slot.
+            elif quick_handed_off or limit_resume or usage_resume:
+                # A message the quick lane handed on, or promised work home-base starts again, is work: it queues for a slot.
                 with _work_queue_lock:
                     queue_full = not queued_noted and len(_work_queue) >= QUEUED_WORK_MAX
                 if not queue_full:
@@ -5148,6 +5213,8 @@ def process_message_async(
                 channel=channel, thread_ts=thread_ts,
                 text=f"Something went wrong: {e}",
             )
+            if on_fallback and not fallback_failed:
+                fallback_failure()
             return
         finally:
             if held_thread_lock is not None:
@@ -6007,6 +6074,7 @@ def _maybe_stop_from_message(event: dict) -> bool:
         session = _live_sessions.get(thread_ts)
         openai_process = _openai_processes.get(thread_ts)
         quick_cancels = list(_quick_cancels.get(thread_ts, ()))
+    wait_dropped = _drop_limit_wait(thread_ts)
     for quick_cancel in quick_cancels:
         # Quick answers in progress, and work queued for a slot, end here too.
         quick_cancel.set()
@@ -6040,6 +6108,12 @@ def _maybe_stop_from_message(event: dict) -> bool:
             slack_client.chat_postMessage(
                 channel=event.get("channel"), thread_ts=thread_ts,
                 text="Stopped: dropped the quick answer or queued request in this thread",
+            )
+            return True
+        if wait_dropped:
+            slack_client.chat_postMessage(
+                channel=event.get("channel"), thread_ts=thread_ts,
+                text="Stopped: I won't pick this up when Claude's usage limit resets",
             )
             return True
         return False  # nothing running here — treat as a normal message
@@ -7347,7 +7421,8 @@ def _start_limit_resume(event: dict, continuation: dict, *, handoff_from: str | 
     resumed = {key: value for key, value in event.items() if key != "files"}
     resumed["text"] = TURN_LIMIT_RESUME_NOTE.format(limit=continuation["limit"], at=continuation["at"])
     restart = {"at": continuation["at"], "attempt": 0, "replaces": continuation["replaces"], "note": True,
-               "turn_limit": True, "pending": continuation, "limit_resumes": continuation["count"]}
+               "turn_limit": True, "pending": continuation, "limit_resumes": continuation["count"],
+               "usage_resumed": continuation["usage_resumed"]}
 
     def release():
         _register_quick_cancel(thread_ts, continuation["cancel"], add=False)
@@ -7370,8 +7445,109 @@ def _start_limit_resume(event: dict, continuation: dict, *, handoff_from: str | 
         _drop_limit_resume(restart, resumed, "start_failed")
 
 
+def _drop_limit_wait(thread_ts: str, **which) -> bool:
+    """Forget work waiting for the usage limit in a thread; True when there was some."""
+    try:
+        return _limit_waits.remove(thread_ts, **which)
+    except Exception as exc:
+        logger.warning(f"Could not drop the usage-limit wait in {thread_ts}: {type(exc).__name__}")
+        return False
+
+
+def _waits_for_limit(entry: dict) -> bool:
+    """The journaled turn's message is saved to start again after the usage limit."""
+    try:
+        return _limit_waits.has(entry["thread_ts"], message_ts=entry["event"].get("ts"))
+    except Exception as exc:
+        logger.warning(f"Could not read the usage-limit waits: {type(exc).__name__}")
+        return False
+
+
+def _wait_for_limit_reset(event: dict, restart_resume: dict | None, *, handoff_from: str | None) -> None:
+    """Neither provider could run a person's turn: save it for the usage-limit reset, or say they must resend it."""
+    user, channel = event.get("user", ""), event.get("channel", "")
+    thread_ts = event.get("thread_ts") or event.get("ts") or ""
+    restart = restart_resume or {}
+    with _limit_pause_lock:
+        until = _limit_pause["until"] if _limit_pause["known"] else 0.0
+    if _get_provider_override(thread_ts) == "openai" or _get_openai_session(thread_ts):
+        outcome, note = "on_openai", LIMIT_WAIT_OPENAI_NOTE
+    elif restart.get("usage_resumed"):
+        outcome, note = "needs_person", LIMIT_WAIT_AGAIN_NOTE
+    elif not until:
+        outcome, note = "reset_unknown", LIMIT_WAIT_NO_RESET_NOTE
+    else:
+        outcome, note = "waiting", LIMIT_WAIT_NOTE.format(
+            when=time.strftime("%H:%M UTC on %b %d", time.gmtime(until)).replace(" 0", " "))
+        try:
+            _limit_waits.add(event, not_before=until, stopped_at=time.strftime("%Y-%m-%d %H:%M %Z"),
+                             handoff_from=handoff_from, note=bool(restart.get("note")))
+        except Exception as exc:
+            logger.error(f"Could not save the usage-limit wait in {thread_ts}: {type(exc).__name__}")
+            outcome, note = "save_failed", LIMIT_WAIT_NO_RESET_NOTE
+    audit_logger.info("USAGE_LIMIT_WAIT | USER:%s | CHANNEL:%s | THREAD:%s | OUTCOME:%s",
+                      user, channel, thread_ts, outcome)
+    slack_client.chat_postMessage(channel=channel, thread_ts=thread_ts, text=note)
+
+
+def _start_limit_wait(entry: dict) -> None:
+    """Start one saved request again after the reset, as the person, never as an approver."""
+    event, channel = entry["event"], entry["event"].get("channel", "")
+    user, thread_ts = event.get("user", ""), event.get("thread_ts") or event.get("ts") or ""
+    admitted = _recovery_admitted({"event": event, "channel": channel})
+    restart = {"at": entry["stopped_at"], "attempt": 0, "note": entry["note"], "usage_limit": True,
+               "usage_resumed": True}
+    if admitted:
+        # Journaled before the wait is forgotten, so a restart in between still finds it.
+        restart["replaces"] = _journal("add", event, handoff_from=entry.get("handoff_from"), note=entry["note"],
+                                       usage_resumed=True)
+    if not _drop_limit_wait(thread_ts, user=user, message_ts=event.get("ts")):
+        # Stopped or replaced since it was read.
+        _journal("remove", restart.get("replaces"))
+        return
+    audit_logger.info("USAGE_LIMIT_WAIT | USER:%s | CHANNEL:%s | THREAD:%s | OUTCOME:%s",
+                      user, channel, thread_ts, "resumed" if admitted else "not_admitted")
+    if not admitted:
+        return
+    try:
+        slack_client.chat_postMessage(channel=channel, thread_ts=thread_ts, text=LIMIT_WAIT_RESUMING_NOTE)
+    except Exception as exc:
+        logger.warning(f"Could not post the usage-limit note in {thread_ts}: {type(exc).__name__}")
+    threading.Thread(
+        target=process_message_async, args=(event,),
+        kwargs={"handoff_from": entry.get("handoff_from"), "restart_resume": restart}, daemon=True,
+    ).start()
+
+
+def _limit_wait_tick() -> None:
+    """Start the requests whose usage limit has reset; tell the person about one that waited too long."""
+    if _shutting_down.is_set() or _limit_paused():
+        return
+    due, expired = _limit_waits.due()
+    for entry in expired:
+        event = entry["event"]
+        thread_ts = event.get("thread_ts") or event.get("ts") or ""
+        if _drop_limit_wait(thread_ts, user=event.get("user", ""), message_ts=event.get("ts")):
+            slack_client.chat_postMessage(channel=event.get("channel", ""), thread_ts=thread_ts,
+                                          text=LIMIT_WAIT_EXPIRED_NOTE)
+    for entry in due:
+        _start_limit_wait(entry)
+
+
+def _limit_wait_loop() -> None:
+    while not _shutting_down.wait(LIMIT_WAIT_POLL):
+        try:
+            _limit_wait_tick()
+        except Exception as exc:
+            logger.warning(f"Usage-limit wait tick failed: {type(exc).__name__}")
+
+
 def _recover_interrupted_turns(entries: list[dict], restarted_at: str) -> None:
     """Resume, re-deliver or park each thread's interrupted work; one worker per thread keeps its order."""
+    for entry in [entry for entry in entries if _waits_for_limit(entry)]:
+        # Already saved to start after the usage limit, maybe with earlier messages; it runs once, from there.
+        _journal("remove", entry["id"])
+        entries = [other for other in entries if other is not entry]
     for plan in plan_recovery(entries, _has_saved_session):
         threading.Thread(target=_recover_thread, args=(plan, restarted_at), daemon=True).start()
 
@@ -7418,6 +7594,8 @@ def _recover_thread(plan: dict, restarted_at: str) -> None:
         if entry.get("limit_resumes"):
             # A restart neither resets nor spends the thread's run of hard-limit continuations.
             restart["limit_resumes"] = entry["limit_resumes"]
+        if entry.get("usage_resumed"):
+            restart["usage_resumed"] = True
         process_message_async(event, handoff_from=entry.get("handoff_from"), restart_resume=restart)
 
 
@@ -7796,6 +7974,7 @@ def main():
     except Exception as exc:
         logger.warning(f"Could not reset PR wait state at startup: {type(exc).__name__}")
     threading.Thread(target=_pr_wait_loop, daemon=True).start()
+    threading.Thread(target=_limit_wait_loop, daemon=True).start()
     if _gmail_intake_config is not None:
         _start_gmail_intake()
         logger.info("Gmail push intake on")

@@ -59,8 +59,10 @@ class TurnJournal:
             return [json.loads(json.dumps(entry)) for entry in previous]
 
     def add(self, event: dict, *, handoff_from: str | None = None, attempt: int = 0,
-            replaces: str | None = None, note: bool = False, limit_resumes: int = 0) -> str:
-        """Record a turn; ``limit_resumes`` is how many hard-limit continuations led to it, kept across restarts."""
+            replaces: str | None = None, note: bool = False, limit_resumes: int = 0,
+            usage_resumed: bool = False) -> str:
+        """Record a turn; ``limit_resumes`` is how many hard-limit continuations led to it, and ``usage_resumed``
+        whether home-base already restarted it after a usage limit. Both are kept across restarts."""
         entry_id = uuid.uuid4().hex
         entry = {
             "id": entry_id,
@@ -71,6 +73,7 @@ class TurnJournal:
             "attempt": attempt,
             "note": note,
             "limit_resumes": limit_resumes,
+            "usage_resumed": usage_resumed,
             "state": "waiting",
             "status_ts": None,
             "added_at": time.time(),

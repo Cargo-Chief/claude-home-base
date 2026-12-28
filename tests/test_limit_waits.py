@@ -1,0 +1,392 @@
+"""Work neither provider could run: why it failed, and starting it again when Claude's usage limit resets."""
+
+import ast
+import json
+import os
+from pathlib import Path
+import stat
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).parent))
+sys.path.insert(0, str(Path(__file__).parents[1]))
+
+from cargo_chief_safety import AuthorityPolicy, build_authority_envelope
+from limit_waits import MAX_WAIT_SECONDS, LimitWaitStore
+from openai_fallback import (
+    CodexTurnResult, fallback_error_kind, fallback_error_reason, limit_reset_epoch, provider_error_reason,
+)
+from test_review_turn import BOT, ENV, FakeSession, Room, _globals_used, load
+
+
+def event(ts="5.1", *, text="build it", user="UKIRK", **extra):
+    return {"type": "message", "user": user, "channel": "D1", "channel_type": "im", "thread_ts": "5.1",
+            "ts": ts, "text": text, **extra}
+
+
+def functions(*names, **overrides):
+    nodes = [node for node in ast.parse(BOT.read_text(encoding="utf-8")).body
+             if isinstance(node, ast.FunctionDef) and node.name in names]
+    namespace = {name: mock.MagicMock(name=name) for name in _globals_used(nodes)}
+    namespace.update({"time": time, "threading": threading}, **overrides)
+    exec(compile(ast.Module(body=nodes, type_ignores=[]), str(BOT), "exec"), namespace)
+    return namespace
+
+
+class StoreCase(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.path = Path(temp.name) / "limit-waits.json"
+        self.now = 1000.0
+        self.store = LimitWaitStore(self.path, clock=lambda: self.now)
+
+    def save(self, *args, not_before=2000.0, **kwargs):
+        self.store.add(event(*args, **kwargs), not_before=not_before, stopped_at="10:00")
+
+
+class LimitWaitStoreTest(StoreCase):
+    def test_work_is_due_after_the_reset_and_survives_a_restart(self):
+        self.save(blocks=["dropped"])
+        self.assertEqual(([], []), self.store.due())
+        self.now = 2000.0
+        reopened = LimitWaitStore(self.path, clock=lambda: self.now)
+        [entry], expired = reopened.due()
+        self.assertEqual(("build it", "10:00", []), (entry["event"]["text"], entry["stopped_at"], expired))
+        self.assertNotIn("blocks", entry["event"])
+        self.assertEqual(0o600, stat.S_IMODE(self.path.stat().st_mode))
+
+    def test_a_persons_messages_are_kept_together_and_another_persons_apart(self):
+        self.save("5.1", text="first", files=[{"id": "F1"}])
+        self.save("5.2", text="second", files=[{"id": "F2"}])
+        self.save("5.3", text="other", user="UANN")
+        self.now = 3000.0
+        due, _ = self.store.due()
+        self.assertEqual({"UKIRK": ("first\n\nsecond", 2), "UANN": ("other", 0)}, {
+            entry["event"]["user"]: (entry["event"]["text"], len(entry["event"].get("files", ()))) for entry in due
+        })
+        self.assertTrue(self.store.remove("5.1", user="UANN"))
+        self.assertFalse(self.store.remove("5.1", message_ts="9.9"))
+        self.assertTrue(self.store.has("5.1", message_ts="5.2"))
+        self.assertTrue(self.store.remove("5.1"))
+        self.assertEqual({}, json.loads(self.path.read_text()))
+
+    def test_work_waiting_over_a_week_expires(self):
+        self.save()
+        self.now += MAX_WAIT_SECONDS + 1
+        due, [expired] = self.store.due()
+        self.assertEqual(([], "5.1"), (due, expired["event"]["ts"]))
+
+    def test_an_unreadable_file_is_set_aside(self):
+        self.path.write_text("{not json")
+        self.save()
+        self.assertEqual(1, len(list(self.path.parent.glob("*.corrupt-*"))))
+        self.assertEqual(1, len(json.loads(self.path.read_text())))
+
+    def test_a_failed_write_never_leaves_removed_work_to_start(self):
+        self.save()
+        with mock.patch("limit_waits.os.replace", side_effect=OSError("disk")), self.assertRaises(OSError):
+            self.store.remove("5.1")
+        self.now = 3000.0
+        self.assertEqual(([], []), self.store.due())
+
+
+class ErrorReasonTest(unittest.TestCase):
+    def test_a_structured_error_is_quoted_with_its_status(self):
+        detail = json.dumps({"type": "error", "status": 400, "error": {
+            "type": "invalid_request_error", "message": "The 'gpt-6-sol' model requires a newer version of Codex."}})
+        self.assertEqual("The 'gpt-6-sol' model requires a newer version of Codex (HTTP 400)", provider_error_reason(detail))
+
+    def test_credentials_links_and_mentions_never_get_through(self):
+        detail = {"error": {"code": "x", "message": "key sk-abc123 for a@b.co at https://x.test/y <!channel> " + "A" * 40}}
+        reason = provider_error_reason(detail)
+        for leaked in ("sk-abc123", "a@b.co", "https://", "<", "A" * 40):
+            self.assertNotIn(leaked, reason)
+
+    def test_free_text_is_never_quoted(self):
+        self.assertEqual("OpenAI is rate limiting this account", provider_error_reason("429 too many requests: customer Acme"))
+        self.assertIsNone(provider_error_reason("customer Acme said no"))
+
+    def test_every_failure_has_a_reason(self):
+        self.assertEqual("it ran out of time", fallback_error_reason(CodexTurnResult(error="Codex fallback timed out")))
+        self.assertEqual("OpenAI gave no reason", fallback_error_reason(CodexTurnResult(error="exit 1")))
+
+
+class LimitPauseTest(unittest.TestCase):
+    def setUp(self):
+        self.pause = {"until": 0.0, "announced": False, "known": False}
+        self.ns = functions("_enter_limit_pause", "_parse_limit_reset", _limit_pause=self.pause,
+                            _limit_pause_lock=threading.Lock(), limit_reset_epoch=limit_reset_epoch, LIMIT_PAUSE_FALLBACK=1)
+
+    def test_only_a_stated_reset_counts_as_known(self):
+        self.ns["_enter_limit_pause"]("You've hit your limit")
+        self.assertFalse(self.pause["known"])
+        self.ns["_enter_limit_pause"]("You've hit your limit · resets 4pm (UTC)")
+        self.assertTrue(self.pause["known"])
+        self.ns["_enter_limit_pause"]("You've hit your limit")
+        self.assertTrue(self.pause["known"], "a shorter guess never replaces a stated reset")
+
+
+class WaitForResetTest(StoreCase):
+    def setUp(self):
+        super().setUp()
+        self.posts = []
+        slack = mock.MagicMock()
+        slack.chat_postMessage.side_effect = lambda **kwargs: self.posts.append(kwargs["text"])
+        self.pause = {"until": 2000.0, "announced": True, "known": True}
+        self.turns = []
+        self.journal = []
+        self.paused = False
+        self.admitted = True
+
+        def journal(method, *args, **kwargs):
+            self.journal.append((method, args, kwargs))
+            return "E1"
+
+        class Now:
+            def __init__(self, target, args, kwargs, daemon):
+                self.start = lambda: target(*args, **kwargs)
+
+        self.ns = functions(
+            "_wait_for_limit_reset", "_start_limit_wait", "_limit_wait_tick", "_drop_limit_wait", "_waits_for_limit",
+            "_recover_interrupted_turns",
+            _limit_waits=self.store, _limit_pause=self.pause, _limit_pause_lock=threading.Lock(), slack_client=slack,
+            _get_provider_override=lambda thread: None, _get_openai_session=lambda thread: None,
+            _recovery_admitted=lambda entry: self.admitted, _journal=journal, _limit_paused=lambda: self.paused,
+            _shutting_down=threading.Event(), threading=mock.MagicMock(Thread=Now),
+            process_message_async=lambda sent, **kwargs: self.turns.append((sent, kwargs)),
+            LIMIT_WAIT_NOTE="waits until {when}", LIMIT_WAIT_AGAIN_NOTE="again", LIMIT_WAIT_NO_RESET_NOTE="no reset",
+            LIMIT_WAIT_OPENAI_NOTE="on openai", LIMIT_WAIT_RESUMING_NOTE="resuming", LIMIT_WAIT_EXPIRED_NOTE="expired",
+        )
+
+    def fail(self, restart=None, sent=None):
+        self.ns["_wait_for_limit_reset"](sent or event(), restart, handoff_from="4.1")
+
+    def test_the_work_starts_once_after_the_reset_as_the_persons_request(self):
+        self.fail()
+        self.assertEqual(["waits until 00:33 UTC on Jan 1"], self.posts)
+        self.ns["_limit_wait_tick"]()
+        self.assertEqual([], self.turns)
+        self.now, self.paused = 2000.0, True
+        self.ns["_limit_wait_tick"]()
+        self.assertEqual([], self.turns, "a newer limit still holds it")
+        self.paused = False
+        self.ns["_limit_wait_tick"]()
+        self.ns["_limit_wait_tick"]()
+        [(sent, kwargs)] = self.turns
+        self.assertEqual(("build it", "4.1"), (sent["text"], kwargs["handoff_from"]))
+        restart = kwargs["restart_resume"]
+        self.assertTrue(restart["usage_limit"] and restart["usage_resumed"])
+        self.assertEqual("E1", restart["replaces"], "the turn replaces the entry journaled before the wait was dropped")
+        self.assertEqual("resuming", self.posts[-1])
+
+    def test_work_it_must_not_start_alone_is_left_to_the_person(self):
+        self.fail({"usage_resumed": True})
+        self.pause["known"] = False
+        self.fail()
+        self.ns["_get_openai_session"] = lambda thread: "codex-1"
+        self.fail()
+        self.ns["_get_openai_session"] = lambda thread: None
+        self.ns["_get_provider_override"] = lambda thread: "openai"
+        self.fail()
+        self.assertEqual(["again", "no reset", "on openai", "on openai"], self.posts)
+        self.assertFalse(self.store.has("5.1", message_ts="5.1"))
+
+    def test_a_person_no_longer_allowed_starts_nothing_and_hears_nothing(self):
+        self.fail()
+        self.now, self.admitted = 2000.0, False
+        self.ns["_limit_wait_tick"]()
+        self.assertEqual(([], 1), (self.turns, len(self.posts)))
+        self.assertFalse(self.store.has("5.1", message_ts="5.1"))
+
+    def test_work_stopped_after_it_was_read_does_not_start(self):
+        self.fail()
+        self.now = 2000.0
+        [entry], _ = self.store.due()
+        self.store.remove("5.1")
+        self.ns["_start_limit_wait"](entry)
+        self.assertEqual([], self.turns)
+        self.assertEqual(("remove", ("E1",)), self.journal[-1][:2])
+
+    def test_expired_work_is_dropped_and_said(self):
+        self.fail()
+        self.now += MAX_WAIT_SECONDS + 1
+        self.ns["_limit_wait_tick"]()
+        self.assertEqual(([], "expired"), (self.turns, self.posts[-1]))
+
+    def test_a_restart_runs_saved_work_only_from_the_wait(self):
+        self.fail()
+        planned = []
+        self.ns["plan_recovery"] = lambda entries, has_session: planned.extend(entries) or []
+        waiting = {"id": "J1", "thread_ts": "5.1", "event": event()}
+        other = {"id": "J2", "thread_ts": "5.1", "event": event("5.9")}
+        self.ns["_recover_interrupted_turns"]([waiting, other], "10:00")
+        self.assertEqual([other], planned)
+        self.assertIn(("remove", ("J1",), {}), self.journal)
+
+
+class FailedTurnTest(unittest.TestCase):
+    """Which turns are saved when the Codex fallback fails, through the real message handler."""
+
+    def setUp(self):
+        self.room = Room(review_only=False)
+        self.addCleanup(self.room.close)
+        self.waits, self.drops, self.prompts = [], [], []
+        self.result = "fail"
+
+        def run(**kwargs):
+            self.prompts.append(kwargs["prompt"])
+            if self.result == "raise":
+                raise RuntimeError("no runtime")
+            kwargs["on_text"]("reply")
+            if self.result == "fail":
+                kwargs["on_failure"]()
+            return None, mock.MagicMock()
+
+        self.ns = load(
+            resolve_room_policy=lambda config, channel, user: self.room.policy,
+            needs_relevance_prefix=lambda **kwargs: False,
+            _thread_uses_openai=lambda thread: True, _run_openai_fallback=run,
+            _take_handoff=lambda *args, **kwargs: None,
+            _wait_for_limit_reset=lambda sent, restart, handoff_from: self.waits.append((sent["ts"], restart)),
+            _drop_limit_wait=lambda thread, **which: self.drops.append((thread, which)),
+        )
+
+    def turn(self, sent=None, **kwargs):
+        with mock.patch.dict(os.environ, ENV, clear=True):
+            self.ns["process_message_async"](sent or event(), **kwargs)
+
+    def test_a_failed_turn_is_saved_once_however_it_failed(self):
+        self.turn()
+        self.result = "raise"
+        self.turn(event("5.2"))
+        self.assertEqual([("5.1", None), ("5.2", None)], self.waits)
+        self.assertEqual([], self.drops)
+
+    def test_a_turn_codex_answered_clears_the_persons_wait(self):
+        self.result = "ok"
+        self.turn()
+        self.assertEqual(([], [("5.1", {"user": "UKIRK"})]), (self.waits, self.drops))
+
+    def test_chatter_not_addressed_to_the_agent_is_not_saved(self):
+        self.ns["_get_session"] = lambda thread: None
+        self.ns["_creation_opening"] = lambda *args: None
+        self.ns["_fetch_thread_context"] = lambda *args: None
+        self.turn(event(channel_type="channel"))
+        self.assertEqual([], self.waits)
+
+    def test_a_restarted_request_is_never_an_approver_and_says_what_it_is(self):
+        self.turn(restart_resume={"at": "10:00", "attempt": 0, "usage_limit": True, "usage_resumed": True})
+        self.assertIn('"usage_limit_resume_at": "10:00"', self.prompts[0].replace('":"', '": "'))
+        self.assertNotIn("restart_resume_at", self.prompts[0])
+        self.assertTrue(self.waits[0][1]["usage_resumed"])
+
+
+class LimitedClaudeTurnTest(unittest.TestCase):
+    """Claude hits its limit mid-turn, and the Codex replay of that turn fails."""
+
+    def test_the_turn_is_saved(self):
+        room = Room(review_only=False)
+        self.addCleanup(room.close)
+        session = FakeSession()
+        waits = []
+
+        def send(live, text):
+            live.limit_notices = {"limit"}
+            live._on_text("limit")
+
+        def run(**kwargs):
+            kwargs["on_failure"]()
+            return None, None
+
+        ns = load(
+            resolve_room_policy=lambda config, channel, user: room.policy, _run_openai_fallback=run,
+            _send_to_claude=send,
+            wait_for_turn_completion=lambda *args, **kwargs: True, _take_handoff=lambda *args, **kwargs: None,
+            _wait_for_limit_reset=lambda sent, restart, handoff_from: waits.append(sent["ts"]),
+        )
+        ns["_get_or_create_live_session"] = lambda *args, **kwargs: session
+        ns["_fetch_thread_context"] = lambda *args: None
+        with mock.patch.dict(os.environ, ENV, clear=True):
+            ns["process_message_async"](event())
+        self.assertEqual(["5.1"], waits)
+
+
+class FallbackRunnerTest(unittest.TestCase):
+    """The Codex runner's own part: the posted reason, the failure callback and the saved session."""
+
+    def run_turn(self, result, *, stopped=False, saved=None):
+        self.texts, self.failures = [], []
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name)
+        workspace = mock.MagicMock(path=root)
+        for name in ("escalation_message_file", "escalation_receipt_file", "escalation_attempt_file",
+                     "parking_claim_file", "delegation_request_file", "implementation_claim_file",
+                     "bundle_claim_file"):
+            setattr(workspace, name, root / name)
+        ns = functions(
+            "_run_openai_fallback", os=os, sys=sys, Path=Path, SafetyError=ValueError, CLAUDE_TIMEOUT=1, MAX_TURN_RUNTIME=1,
+            prepare_thread_workspace=lambda *args, **kwargs: workspace, resolve_thread_bundle=lambda workspace: None,
+            bundle_release_file=lambda claim: root / "release", run_codex_turn=lambda *args, **kwargs: result,
+            _get_openai_session=lambda thread: saved, _get_openai_session_cwd=lambda thread: root.resolve(),
+            _openai_stopped={"5.1"} if stopped else set(), _live_sessions_lock=threading.Lock(), _openai_processes={},
+            _apply_bundle_release=lambda *args, **kwargs: None, delegation_verification_status=lambda path: None,
+            fallback_error_kind=fallback_error_kind, fallback_error_reason=fallback_error_reason,
+            preflight_room=lambda policy: [], PEER_AGENTS_ENV="PEERS",
+        )
+        ns["_run_openai_fallback"](
+            policy=mock.MagicMock(root=root), channel="D1", thread_ts="5.1", user_id="UKIRK", prompt="p",
+            on_text=self.texts.append, on_failure=lambda: self.failures.append(1),
+        )
+        return ns["_save_openai_session"].called
+
+    def test_a_failed_first_turn_posts_why_and_does_not_pin_the_thread(self):
+        saved = self.run_turn(CodexTurnResult(session_id="c1", error="exit 1", reason="the model is too new"))
+        self.assertEqual((False, 1), (saved, len(self.failures)))
+        self.assertEqual(["OpenAI fallback could not complete this turn: the model is too new."], self.texts)
+
+    def test_a_turn_that_got_going_keeps_its_session(self):
+        self.assertTrue(self.run_turn(CodexTurnResult(session_id="c1", texts=["working"], error="exit 1")))
+        self.assertTrue(self.run_turn(CodexTurnResult(session_id="c1", error="exit 1"), saved="c1"))
+
+    def test_a_stopped_or_timed_out_turn_is_not_a_provider_failure(self):
+        self.run_turn(CodexTurnResult(session_id="c1", error="exit 1"), stopped=True)
+        self.assertEqual([], self.failures)
+        self.assertTrue(self.run_turn(CodexTurnResult(session_id="c1", texts=["x"], error="Codex fallback timed out")))
+        self.assertEqual([], self.failures)
+
+
+class StopTest(StoreCase):
+    def test_stop_in_a_quiet_thread_cancels_the_wait_and_says_so(self):
+        self.save()
+        posts = []
+        slack = mock.MagicMock()
+        slack.chat_postMessage.side_effect = lambda **kwargs: posts.append(kwargs["text"])
+        import re
+        ns = functions("_maybe_stop_from_message", "_drop_limit_wait", re=re, _limit_waits=self.store, slack_client=slack,
+                       is_authorized=lambda user: True, SafetyError=ValueError, _live_sessions={}, _openai_processes={},
+                       _quick_cancels={}, _handoff_stops=set(), _live_sessions_lock=threading.Lock(),
+                       prepare_thread_workspace=mock.MagicMock(side_effect=ValueError("none")))
+        self.assertTrue(ns["_maybe_stop_from_message"](event("5.4", text="stop")))
+        self.assertIn("won't pick this up", posts[0])
+        self.assertFalse(ns["_maybe_stop_from_message"](event("5.5", text="stop")), "nothing left to stop")
+
+
+class EnvelopeTest(unittest.TestCase):
+    def test_the_restarted_request_keeps_operator_authority_only(self):
+        authority = AuthorityPolicy(frozenset({"UKIRK"}), frozenset({"UKIRK"}))
+        text = build_authority_envelope(authority, sender_id="UKIRK", sender_name="Kirk", channel_id="C1",
+                                        permission_mode="auto", message="m", usage_limit_resume="10:00")
+        payload = json.loads(text.split("\n")[1])
+        self.assertEqual(("authorized_operator", False),
+                         (payload["current_sender"]["authority"], payload["current_sender"]["named_approver"]))
+        self.assertEqual("10:00", payload["usage_limit_resume_at"])
+
+
+if __name__ == "__main__":
+    unittest.main()
