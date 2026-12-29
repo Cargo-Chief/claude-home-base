@@ -183,6 +183,8 @@ def parse_codex_events(lines: Iterable[str]) -> CodexTurnResult:
             usage = event.get("usage")
             if isinstance(usage, dict):
                 result.usage = usage
+            # Codex also reports errors it recovers from, such as a dropped stream it reconnects.
+            result.error = result.reason = None
         elif event_type in {"error", "turn.failed"}:
             detail = event.get("message") or event.get("error") or "Codex turn failed"
             result.error = str(detail)

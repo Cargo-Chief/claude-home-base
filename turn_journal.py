@@ -16,7 +16,7 @@ import uuid
 from pathlib import Path
 
 # The event keys kept for a re-delivery; nothing else from Slack's payload is stored.
-EVENT_KEYS = ("type", "user", "channel", "channel_type", "thread_ts", "ts", "text", "files")
+EVENT_KEYS = ("type", "user", "channel", "channel_type", "thread_ts", "ts", "text", "files", "client_msg_id")
 # A message that never ran is re-delivered at most this many times across restarts.
 MAX_REDELIVERIES = 2
 
@@ -30,6 +30,8 @@ class TurnJournal:
         self._entries: dict[str, dict] = {}
         # Set when the previous run's journal could not be read or set aside: this run writes nothing over it.
         self._frozen = False
+        # Set when a replaced entry is gone from memory but may still be on disk.
+        self._unwritten = False
 
     @property
     def frozen(self) -> bool:
@@ -92,6 +94,7 @@ class TurnJournal:
                 # A failed add leaves no orphan for a later write to persist. The replaced entry stays gone:
                 # its turn runs now, and an unrecorded turn is better than one that runs twice.
                 del self._entries[entry_id]
+                self._unwritten = self._unwritten or replaced is not None
                 raise
         return entry_id
 
@@ -124,8 +127,9 @@ class TurnJournal:
                 self._write()
 
     def remove(self, entry_id: str | None) -> None:
+        """Drop an entry, and write out any earlier drop that did not reach the disk."""
         with self._lock:
-            if self._entries.pop(entry_id or "", None) is not None:
+            if self._entries.pop(entry_id or "", None) is not None or self._unwritten:
                 self._write()
 
     def _write(self) -> None:
@@ -139,6 +143,7 @@ class TurnJournal:
             with os.fdopen(fd, "w", encoding="utf-8") as handle:
                 json.dump({"version": 1, "entries": list(self._entries.values())}, handle)
             os.replace(tmp, self._path)
+            self._unwritten = False
         except BaseException:
             tmp.unlink(missing_ok=True)
             raise

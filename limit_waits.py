@@ -45,7 +45,7 @@ class LimitWaitStore:
         with self._lock:
             entries = self._load()
             earlier = entries.get(_key(event))
-            if earlier and event.get("ts") in _messages(earlier):
+            if earlier and message_id(event) in _messages(earlier):
                 # Slack sent it again after a restart; replacing the entry would lose the messages joined to it.
                 return
             joined = []
@@ -56,7 +56,7 @@ class LimitWaitStore:
                 if files:
                     saved["files"] = files
                 note = note or earlier["note"]
-                joined = [*earlier.get("joined", ()), earlier["event"].get("ts")]
+                joined = [*earlier.get("joined", ()), message_id(earlier["event"])]
                 handoff_from = handoff_from or earlier.get("handoff_from")
             self._save({**entries, _key(event): {
                 "event": saved, "handoff_from": handoff_from, "note": note, "stopped_at": stopped_at,
@@ -64,14 +64,14 @@ class LimitWaitStore:
                 "joined": joined,
             }})
 
-    def has(self, thread_ts: str, *, message_ts: str | None) -> bool:
+    def has(self, thread_ts: str, *, message: str | None) -> bool:
         """Whether the message is saved, alone or as part of joined work."""
         with self._lock:
             return any(_thread(entry["event"]) == thread_ts
-                       and message_ts in _messages(entry)
+                       and message in _messages(entry)
                        for entry in self._load().values())
 
-    def remove(self, thread_ts: str, *, user: str | None = None, message_ts: str | None = None,
+    def remove(self, thread_ts: str, *, user: str | None = None, message: str | None = None,
                durable: bool = False) -> bool:
         """Drop the thread's entries, or only the person's or the message's; True when one was dropped.
 
@@ -82,7 +82,7 @@ class LimitWaitStore:
             kept = {key: entry for key, entry in entries.items() if not (
                 _thread(entry["event"]) == thread_ts
                 and user in (None, entry["event"].get("user"))
-                and message_ts in (None, entry["event"].get("ts"))
+                and message in (None, message_id(entry["event"]))
             )}
             if len(kept) == len(entries):
                 return False
@@ -135,9 +135,14 @@ def _thread(event: dict) -> str:
     return event.get("thread_ts") or event.get("ts") or ""
 
 
+def message_id(event: dict) -> str | None:
+    """What tells two messages apart: every button click on one message carries that message's ``ts``."""
+    return event.get("client_msg_id") or event.get("ts")
+
+
 def _messages(entry: dict) -> tuple:
-    """The timestamps of every message the entry holds."""
-    return (entry["event"].get("ts"), *entry.get("joined", ()))
+    """The id of every message the entry holds."""
+    return (message_id(entry["event"]), *entry.get("joined", ()))
 
 
 def _key(event: dict) -> str:

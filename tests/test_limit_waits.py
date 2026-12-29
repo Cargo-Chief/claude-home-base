@@ -16,7 +16,7 @@ sys.path.insert(0, str(Path(__file__).parent))
 sys.path.insert(0, str(Path(__file__).parents[1]))
 
 from cargo_chief_safety import AuthorityPolicy, build_authority_envelope
-from limit_waits import MAX_WAIT_SECONDS, LimitWaitStore
+from limit_waits import MAX_WAIT_SECONDS, LimitWaitStore, message_id
 from openai_fallback import (
     CodexTurnResult, fallback_error_kind, fallback_error_reason, limit_reset_epoch, parse_codex_events,
     provider_error_reason,
@@ -34,6 +34,7 @@ def functions(*names, **overrides):
     nodes = [node for node in ast.parse(BOT.read_text(encoding="utf-8")).body
              if isinstance(node, ast.FunctionDef) and node.name in names]
     namespace = {name: mock.MagicMock(name=name) for name in _globals_used(nodes)}
+    namespace["message_id"] = message_id
     namespace.update({"time": time, "threading": threading}, **overrides)
     exec(compile(ast.Module(body=nodes, type_ignores=[]), str(BOT), "exec"), namespace)
     return namespace
@@ -62,6 +63,16 @@ class LimitWaitStoreTest(StoreCase):
         self.assertNotIn("blocks", entry["event"])
         self.assertEqual(0o600, stat.S_IMODE(self.path.stat().st_mode))
 
+    def test_two_clicks_on_one_message_are_both_kept_and_a_repeat_delivery_is_not(self):
+        self.save("5.1", text="first", client_msg_id="b1:1")
+        self.save("5.1", text="second", client_msg_id="b1:2")
+        self.save("5.1", text="second", client_msg_id="b1:2")
+        self.store = LimitWaitStore(self.path, clock=lambda: 3000.0)
+        self.save("5.1", text="first", client_msg_id="b1:1")
+        [entry], _ = self.store.due()
+        self.assertEqual("first\n\nsecond", entry["event"]["text"])
+        self.assertTrue(self.store.has("5.1", message="b1:1"))
+
     def test_a_persons_messages_are_kept_together_and_another_persons_apart(self):
         self.save("5.1", text="first", files=[{"id": "F1"}])
         self.save("5.2", text="second", files=[{"id": "F2"}])
@@ -72,8 +83,8 @@ class LimitWaitStoreTest(StoreCase):
             entry["event"]["user"]: (entry["event"]["text"], len(entry["event"].get("files", ()))) for entry in due
         })
         self.assertTrue(self.store.remove("5.1", user="UANN"))
-        self.assertFalse(self.store.remove("5.1", message_ts="9.9"))
-        self.assertTrue(self.store.has("5.1", message_ts="5.2"))
+        self.assertFalse(self.store.remove("5.1", message="9.9"))
+        self.assertTrue(self.store.has("5.1", message="5.2"))
         self.assertTrue(self.store.remove("5.1"))
         self.assertEqual({}, json.loads(self.path.read_text()))
 
@@ -241,7 +252,7 @@ class WaitForResetTest(StoreCase):
     def test_a_stop_that_lands_while_saving_wins(self):
         self.run_failed_turn(cancelled=True)
         self.assertEqual([], self.posts)
-        self.assertFalse(self.store.has("5.1", message_ts="5.1"))
+        self.assertFalse(self.store.has("5.1", message="5.1"))
 
     def test_a_stop_after_the_wait_is_gone_reaches_the_starting_turn(self):
         self.run_failed_turn()
@@ -264,7 +275,7 @@ class WaitForResetTest(StoreCase):
         self.ns["_limit_wait_tick"]()
         self.busy, self.written = False, None
         self.ns["_limit_wait_tick"]()
-        self.assertEqual(([], True), (self.turns, self.store.has("5.1", message_ts="5.1")))
+        self.assertEqual(([], True), (self.turns, self.store.has("5.1", message="5.1")))
         self.written = "E1"
         self.ns["_limit_wait_tick"]()
         self.assertEqual(1, len(self.turns))
@@ -275,13 +286,13 @@ class WaitForResetTest(StoreCase):
         self.ns["_get_provider_override"] = lambda thread: "openai"
         self.ns["_limit_wait_tick"]()
         self.assertEqual(([], "on openai"), (self.turns, self.posts[-1]))
-        self.assertFalse(self.store.has("5.1", message_ts="5.1"))
+        self.assertFalse(self.store.has("5.1", message="5.1"))
 
     def test_a_thread_set_to_claude_is_saved_despite_an_old_codex_session(self):
         self.ns["_get_openai_session"] = lambda thread: "codex-1"
         self.ns["_get_provider_override"] = lambda thread: "claude"
         self.run_failed_turn()
-        self.assertTrue(self.store.has("5.1", message_ts="5.1"))
+        self.assertTrue(self.store.has("5.1", message="5.1"))
 
     def test_the_hard_limit_count_survives_the_wait(self):
         self.run_failed_turn({"limit_resumes": 3})
@@ -318,14 +329,14 @@ class WaitForResetTest(StoreCase):
         self.ns["_get_provider_override"] = lambda thread: "openai"
         self.run_failed_turn()
         self.assertEqual(["again", "no reset", "on openai", "on openai"], self.posts)
-        self.assertFalse(self.store.has("5.1", message_ts="5.1"))
+        self.assertFalse(self.store.has("5.1", message="5.1"))
 
     def test_a_person_no_longer_allowed_starts_nothing_and_hears_nothing(self):
         self.run_failed_turn()
         self.now, self.admitted = 2000.0, False
         self.ns["_limit_wait_tick"]()
         self.assertEqual(([], 1), (self.turns, len(self.posts)))
-        self.assertFalse(self.store.has("5.1", message_ts="5.1"))
+        self.assertFalse(self.store.has("5.1", message="5.1"))
 
     def test_work_stopped_after_it_was_read_does_not_start(self):
         self.run_failed_turn()
@@ -390,10 +401,10 @@ class WaitForResetTest(StoreCase):
             self.ns["_limit_wait_tick"]()
         self.assertEqual([], self.turns)
         self.assertEqual(("remove", ("E1",)), self.journal[-1][:2])
-        self.assertTrue(LimitWaitStore(self.path).has("5.1", message_ts="5.1"))
+        self.assertTrue(LimitWaitStore(self.path).has("5.1", message="5.1"))
         self.ns["_limit_wait_tick"]()
         self.assertEqual(1, len(self.turns))
-        self.assertFalse(LimitWaitStore(self.path).has("5.1", message_ts="5.1"))
+        self.assertFalse(LimitWaitStore(self.path).has("5.1", message="5.1"))
 
     def test_a_restart_runs_saved_work_only_from_the_wait(self):
         self.run_failed_turn()

@@ -134,6 +134,15 @@ class JournalWriteFailureTest(unittest.TestCase):
 		self.assertEqual(["100.4"], kept, "neither the failed add nor the entry whose turn now runs comes back")
 		self.assertEqual([], list(self.path.parent.glob("*.writing")), "no temp file with message text is left")
 
+	def test_a_replaced_entry_a_failed_add_left_on_disk_goes_with_the_next_removal(self):
+		old = self.journal.add(event("100.2"))
+		with mock.patch("turn_journal.os.replace", side_effect=OSError("disk full")):
+			with self.assertRaises(OSError):
+				self.journal.add(event("100.3"), replaces=old)
+		self.assertEqual(1, len(json.loads(self.path.read_text())["entries"]))
+		self.journal.remove(None)
+		self.assertEqual([], json.loads(self.path.read_text())["entries"])
+
 
 class JournalStartFailureTest(unittest.TestCase):
 	def setUp(self):
@@ -275,6 +284,13 @@ class JournaledWrapperTest(unittest.TestCase):
 		self.journal.add.side_effect = OSError("disk")
 		self.wrapped({"ts": "1"})
 		self.assertEqual(1, len(self.calls))
+		self.journal.remove.assert_not_called()
+
+	def test_a_restart_turn_it_could_not_record_still_clears_the_entry_it_replaced(self):
+		self.journal.add.side_effect = OSError("disk")
+		self.wrapped({"ts": "1"}, restart_resume={"at": "now", "attempt": 0, "replaces": "OLD"})
+		self.assertEqual(1, len(self.calls))
+		self.journal.remove.assert_called_once_with(None)
 
 
 class RecoverThreadTest(unittest.TestCase):

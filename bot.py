@@ -222,7 +222,7 @@ from provider_control import (
 )
 from reply_routing import ReplyRouteStore
 import gmail_intake
-from limit_waits import LimitWaitStore
+from limit_waits import LimitWaitStore, message_id
 from turn_journal import TurnJournal, plan_recovery
 from review_requests import (
     QUEUE_FULL_REPLY,
@@ -3223,6 +3223,17 @@ def _codex_review_ready() -> bool:
     return True
 
 
+def _post_review_unavailable(admission: ReviewAdmission, on_text, reason: str) -> None:
+    """Say once why Codex could not run a review; a replay that fails again says nothing new."""
+    if DEFERRED_FIRST_AT_KEY in admission.event:
+        return
+    try:
+        on_text(f"The OpenAI fallback could not run this review: {reason}.")
+    except Exception as exc:
+        # The review is still deferred by the caller.
+        logger.warning(f"Could not post why the review of {admission.pr} did not run: {type(exc).__name__}")
+
+
 def _strip_review_marker(texts: list[str]) -> list[str]:
     kept = []
     for text in texts:
@@ -3282,6 +3293,7 @@ def _run_codex_review(
     was posted, else "done".
     """
     if not _codex_review_ready():
+        _post_review_unavailable(admission, on_text, "Codex could not start")
         return "unavailable"
     if not github_wrapper_downscopes(policy.root):
         on_text(WRAPPER_REPLY)
@@ -3355,13 +3367,7 @@ def _run_codex_review(
         reason = fallback_error_reason(result)
         logger.warning("Codex review failed in thread %s (kind=%s, session=%s): %s",
                        thread_ts, kind, "yes" if result.session_id else "none", reason)
-        if DEFERRED_FIRST_AT_KEY not in admission.event:
-            # A replay that fails again says nothing new in the thread.
-            try:
-                on_text(f"The OpenAI fallback could not run this review: {reason}.")
-            except Exception as exc:
-                # The review is still deferred by the caller.
-                logger.warning(f"Could not post why the review failed in {thread_ts}: {type(exc).__name__}")
+        _post_review_unavailable(admission, on_text, reason)
         outcome, posted = "unavailable", "failed"
     else:
         if result.error:
@@ -4208,7 +4214,8 @@ def _journaled(func):
                 restart_resume=None, thread_message=None):
         entry = None
         # A thread message is never journaled: a restart would resend it as the person's own message.
-        if review_admission is None and review_notice is None and peer_turn is None and thread_message is None:
+        journaled = review_admission is None and review_notice is None and peer_turn is None and thread_message is None
+        if journaled:
             entry = _journal(
                 "add", event, handoff_from=handoff_from,
                 attempt=(restart_resume or {}).get("attempt", 0),
@@ -4225,6 +4232,9 @@ def _journaled(func):
         finally:
             if getattr(_journal_turn, "entry", None):
                 _journal("remove", _journal_turn.entry)
+            elif journaled and entry is None and (restart_resume or {}).get("replaces"):
+                # Recording this turn failed, so the entry it replaced may still be on disk.
+                _journal("remove", None)
             _journal_turn.entry = previous
 
     return wrapper
@@ -4877,6 +4887,7 @@ def process_message_async(
                         if review_on_codex and not _codex_review_ready():
                             # Deferred before its cap is charged; a replay re-admits it.
                             _clear_eyes(reaction_channel, reaction_msg_ts)
+                            _post_review_unavailable(review_admission, on_text, "Codex could not start")
                             _defer_review(review_admission)
                             return
                     if not review:
@@ -7523,7 +7534,7 @@ def _audit_limit_wait(thread_ts: str, outcome: str, event: dict | None = None) -
 
 def _drop_limit_wait(thread_ts: str, outcome: str, *, event: dict | None = None, user: str | None = None) -> bool:
     """Forget work waiting for the usage limit in a thread: all of it, one person's, or one message's."""
-    which = {"user": event.get("user", ""), "message_ts": event.get("ts")} if event else {"user": user}
+    which = {"user": event.get("user", ""), "message": message_id(event)} if event else {"user": user}
     try:
         dropped = _limit_waits.remove(thread_ts, durable=outcome == "resumed", **which)
     except Exception as exc:
@@ -7586,7 +7597,7 @@ def _usage_resume_dropped(restart_resume: dict, event: dict) -> bool:
 def _waits_for_limit(entry: dict) -> bool:
     """The journaled turn's message is saved to start again after the usage limit."""
     try:
-        return _limit_waits.has(entry["thread_ts"], message_ts=entry["event"].get("ts"))
+        return _limit_waits.has(entry["thread_ts"], message=message_id(entry["event"]))
     except Exception as exc:
         logger.warning(f"Could not read the usage-limit waits: {type(exc).__name__}")
         return False

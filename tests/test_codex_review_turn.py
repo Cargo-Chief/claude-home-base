@@ -55,7 +55,7 @@ from tests.test_review_turn import _globals_used
 BOT = Path(__file__).parents[1] / "bot.py"
 FUNCTIONS = (
     "_run_codex_review", "_defer_review", "_continue_review_after_limit", "_strip_review_marker",
-    "_limit_pause_until", "_codex_review_ready",
+    "_limit_pause_until", "_codex_review_ready", "_post_review_unavailable",
 )
 PR = "https://github.com/Cargo-Chief/c4/pull/123"
 
@@ -203,6 +203,8 @@ class CodexReviewTest(Base):
         self.ns["validate_codex_runtime"] = mock.MagicMock(side_effect=SafetyError("no codex"))
         self.assertEqual("unavailable", self.review())
         self.assertEqual([], self.runs)
+        self.assertEqual(["The OpenAI fallback could not run this review: Codex could not start."], self.texts)
+        self.texts.clear()
         self.result = CodexTurnResult(error="Codex fallback exited with status 1")
         self.ns["validate_codex_runtime"] = lambda **_: None
         self.write_request = False
