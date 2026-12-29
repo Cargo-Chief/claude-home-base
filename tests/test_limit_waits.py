@@ -388,6 +388,15 @@ class WaitForResetTest(StoreCase):
         self.ns["_limit_wait_tick"]()
         self.assertEqual(1, len(self.turns))
 
+    def test_a_removal_that_was_not_written_is_written_during_the_pause(self):
+        self.run_failed_turn()
+        with mock.patch("review_requests.os.replace", side_effect=OSError("disk")), self.assertLogs("limit_waits"):
+            self.assertTrue(self.store.remove("5.1"))
+        self.assertTrue(LimitWaitStore(self.path).has("5.1", message="5.1"))
+        self.paused = True
+        self.ns["_limit_wait_tick"]()
+        self.assertFalse(LimitWaitStore(self.path).has("5.1", message="5.1"))
+
     def test_expired_work_is_dropped_and_said(self):
         self.run_failed_turn()
         self.now += MAX_WAIT_SECONDS + 1
@@ -646,6 +655,13 @@ class FallbackRunnerTest(unittest.TestCase):
                 self.run_turn(CodexTurnResult(session_id="c1", error="exit 1"),
                               on_text=mock.Mock(side_effect=OSError("slack")), **{how: True})
             self.assertEqual(["ran"], self.outcomes)
+
+    def test_a_partly_posted_answer_still_counts(self):
+        for effects, said in (([None, OSError("slack")], ["ran", "answered"]), ([OSError("slack")], ["ran"])):
+            with self.subTest(said=said), self.assertRaises(OSError):
+                self.run_turn(CodexTurnResult(session_id="c1", texts=["one", "two"]),
+                              on_text=mock.Mock(side_effect=effects))
+            self.assertEqual(said, self.outcomes)
 
     def test_only_a_thread_already_on_codex_keeps_a_failed_turns_session(self):
         self.assertFalse(self.run_turn(CodexTurnResult(session_id="c1", texts=["working"], error="exit 1")))

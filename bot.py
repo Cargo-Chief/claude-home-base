@@ -3140,9 +3140,15 @@ def _run_openai_fallback(
         )
         on_text("Delegate result withheld: independent owner verification is missing.")
     else:
-        for text_block in result.texts:
-            on_text(text_block)
-        answered = bool(result.texts)
+        try:
+            for text_block in result.texts:
+                on_text(text_block)
+                answered = True
+        except Exception:
+            # The part that was posted is still an answer.
+            if on_outcome and answered:
+                on_outcome("answered")
+            raise
     if verification_status == "budget_exhausted":
         consumed = consume_budget_exhaustion(workspace.delegate_verification_file)
         recovery = (
@@ -7680,9 +7686,12 @@ def _start_limit_wait(entry: dict) -> None:
 
 def _limit_wait_tick() -> None:
     """Start the requests whose usage limit has reset; tell the person about one that waited too long."""
-    if _shutting_down.is_set() or _limit_paused():
+    if _shutting_down.is_set():
         return
+    # Read before the pause check: it also writes out a removal that failed earlier.
     due, expired = _limit_waits.due()
+    if _limit_paused():
+        return
     for entry in expired:
         event = entry["event"]
         thread_ts = event.get("thread_ts") or event.get("ts") or ""
