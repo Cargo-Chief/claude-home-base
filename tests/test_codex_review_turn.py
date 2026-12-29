@@ -213,6 +213,12 @@ class CodexReviewTest(Base):
         self.assertEqual("unavailable", self.review())
         self.assertEqual(1, len(self.texts), "a replay that fails again posts nothing new")
 
+    def test_a_failure_notice_slack_rejects_still_defers_the_review(self):
+        self.result = CodexTurnResult(error="Codex fallback exited with status 1")
+        self.write_request = False
+        self.texts = mock.Mock(append=mock.Mock(side_effect=OSError("slack")))
+        self.assertEqual("unavailable", self.review())
+
     def test_a_timeout_says_so_and_posts_nothing(self):
         self.result = CodexTurnResult(error="Codex fallback timed out")
         self.assertEqual("done", self.review())

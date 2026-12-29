@@ -307,7 +307,7 @@ preflight. Keep broadly useful transport improvements separable so they can be p
   `_recover_thread`; `_drop_limit_wait(..., "resumed")`, which starts nothing unless the removal reached the disk; `usage_resumed` and
   `limit_resumes`, carried by the wait, `restart_resume`, the journal entry, `_recover_thread` and
   `_start_limit_resume`; `_settle_limit_wait`, called wherever a person gets an answer (Codex, Claude, the quick
-  lane), which drops the saved request or, through `_limit_restarts`, its restart that has not run yet;
+  lane; `answers_posted`, never a home-base post marked `notice`), which drops the saved request or, through `_limit_restarts`, its restart that has not run yet;
   `_waits_for_limit` in `_recover_interrupted_turns`; `stop`, which sets the cancels
   (`fallback_cancel`, the restart's `cancel`) before it drops the waits, while a save checks its cancel after
   saving; `_limit_pause["reset"]`, which outlives the pause; and the `usage_limit_resume_at` envelope field with

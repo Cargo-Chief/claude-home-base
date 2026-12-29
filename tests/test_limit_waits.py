@@ -225,7 +225,7 @@ class WaitForResetTest(StoreCase):
             LIMIT_WAIT_OPENAI_NOTE="on openai", LIMIT_WAIT_RESUMING_NOTE="resuming", LIMIT_WAIT_EXPIRED_NOTE="expired",
         )
 
-    def fail(self, restart=None, sent=None, cancelled=False):
+    def run_failed_turn(self, restart=None, sent=None, cancelled=False):
         cancel = threading.Event()
         if cancelled:
             cancel.set()
@@ -233,18 +233,18 @@ class WaitForResetTest(StoreCase):
 
     def test_a_reset_that_passed_during_the_codex_turn_still_restarts_the_work(self):
         self.now = 2500.0
-        self.fail()
+        self.run_failed_turn()
         self.assertEqual(["now"], self.posts)
         self.ns["_limit_wait_tick"]()
         self.assertEqual(1, len(self.turns))
 
     def test_a_stop_that_lands_while_saving_wins(self):
-        self.fail(cancelled=True)
+        self.run_failed_turn(cancelled=True)
         self.assertEqual([], self.posts)
         self.assertFalse(self.store.has("5.1", message_ts="5.1"))
 
     def test_a_stop_after_the_wait_is_gone_reaches_the_starting_turn(self):
-        self.fail()
+        self.run_failed_turn()
         self.now = 2000.0
         dropped = []
 
@@ -259,7 +259,7 @@ class WaitForResetTest(StoreCase):
         self.assertEqual(([False, True], {}), (dropped, self.cancels))
 
     def test_work_waits_while_its_thread_is_busy_or_the_journal_is_closed(self):
-        self.fail()
+        self.run_failed_turn()
         self.now, self.busy = 2000.0, True
         self.ns["_limit_wait_tick"]()
         self.busy, self.written = False, None
@@ -270,7 +270,7 @@ class WaitForResetTest(StoreCase):
         self.assertEqual(1, len(self.turns))
 
     def test_a_thread_moved_to_openai_meanwhile_is_told_and_starts_nothing(self):
-        self.fail()
+        self.run_failed_turn()
         self.now = 2000.0
         self.ns["_get_provider_override"] = lambda thread: "openai"
         self.ns["_limit_wait_tick"]()
@@ -280,18 +280,18 @@ class WaitForResetTest(StoreCase):
     def test_a_thread_set_to_claude_is_saved_despite_an_old_codex_session(self):
         self.ns["_get_openai_session"] = lambda thread: "codex-1"
         self.ns["_get_provider_override"] = lambda thread: "claude"
-        self.fail()
+        self.run_failed_turn()
         self.assertTrue(self.store.has("5.1", message_ts="5.1"))
 
     def test_the_hard_limit_count_survives_the_wait(self):
-        self.fail({"limit_resumes": 3})
+        self.run_failed_turn({"limit_resumes": 3})
         self.now = 2000.0
         self.ns["_limit_wait_tick"]()
         self.assertEqual(3, self.turns[0][1]["restart_resume"]["limit_resumes"])
         self.assertEqual(3, self.journal[0][2]["limit_resumes"])
 
     def test_the_work_starts_once_after_the_reset_as_the_persons_request(self):
-        self.fail()
+        self.run_failed_turn()
         self.assertEqual(["waits until 00:33 UTC on Jan 1"], self.posts)
         self.ns["_limit_wait_tick"]()
         self.assertEqual([], self.turns)
@@ -309,26 +309,26 @@ class WaitForResetTest(StoreCase):
         self.assertEqual("resuming", self.posts[-1])
 
     def test_work_it_must_not_start_alone_is_left_to_the_person(self):
-        self.fail({"usage_resumed": True})
+        self.run_failed_turn({"usage_resumed": True})
         self.pause["reset"] = 0.0
-        self.fail()
+        self.run_failed_turn()
         self.ns["_get_openai_session"] = lambda thread: "codex-1"
-        self.fail()
+        self.run_failed_turn()
         self.ns["_get_openai_session"] = lambda thread: None
         self.ns["_get_provider_override"] = lambda thread: "openai"
-        self.fail()
+        self.run_failed_turn()
         self.assertEqual(["again", "no reset", "on openai", "on openai"], self.posts)
         self.assertFalse(self.store.has("5.1", message_ts="5.1"))
 
     def test_a_person_no_longer_allowed_starts_nothing_and_hears_nothing(self):
-        self.fail()
+        self.run_failed_turn()
         self.now, self.admitted = 2000.0, False
         self.ns["_limit_wait_tick"]()
         self.assertEqual(([], 1), (self.turns, len(self.posts)))
         self.assertFalse(self.store.has("5.1", message_ts="5.1"))
 
     def test_work_stopped_after_it_was_read_does_not_start(self):
-        self.fail()
+        self.run_failed_turn()
         self.now = 2000.0
         [entry], _ = self.store.due()
         self.store.remove("5.1")
@@ -339,7 +339,7 @@ class WaitForResetTest(StoreCase):
     def test_an_answer_or_a_move_to_openai_after_the_restart_began_drops_it(self):
         for change, said in (("answer", "answered"), ("pin", "on openai")):
             self.posts.clear()
-            self.fail()
+            self.run_failed_turn()
             dropped = []
 
             def turn(sent, restart_resume, **kwargs):
@@ -360,7 +360,7 @@ class WaitForResetTest(StoreCase):
         self.assertEqual({}, self.ns["_limit_restarts"])
 
     def test_a_failed_note_does_not_break_the_turn_that_answered(self):
-        self.fail()
+        self.run_failed_turn()
         self.ns["slack_client"].chat_postMessage.side_effect = RuntimeError("slack")
         self.ns["_settle_limit_wait"]("C1", "5.1", event()["user"])
         self.now = 2500.0
@@ -368,7 +368,7 @@ class WaitForResetTest(StoreCase):
         self.assertEqual([], self.turns)
 
     def test_work_stays_saved_while_the_journal_cannot_be_written(self):
-        self.fail()
+        self.run_failed_turn()
         self.now = 2500.0
         self.turn_journal.frozen = True
         self.ns["_limit_wait_tick"]()
@@ -378,13 +378,13 @@ class WaitForResetTest(StoreCase):
         self.assertEqual(1, len(self.turns))
 
     def test_expired_work_is_dropped_and_said(self):
-        self.fail()
+        self.run_failed_turn()
         self.now += MAX_WAIT_SECONDS + 1
         self.ns["_limit_wait_tick"]()
         self.assertEqual(([], "expired"), (self.turns, self.posts[-1]))
 
     def test_work_does_not_start_until_its_removal_is_written(self):
-        self.fail()
+        self.run_failed_turn()
         self.now = 2000.0
         with mock.patch("review_requests.os.replace", side_effect=OSError("disk")), self.assertLogs("limit_waits"):
             self.ns["_limit_wait_tick"]()
@@ -396,11 +396,11 @@ class WaitForResetTest(StoreCase):
         self.assertFalse(LimitWaitStore(self.path).has("5.1", message_ts="5.1"))
 
     def test_a_restart_runs_saved_work_only_from_the_wait(self):
-        self.fail()
+        self.run_failed_turn()
         planned = []
         self.ns["plan_recovery"] = lambda entries, has_session: planned.extend(entries) or []
         waiting = {"id": "J1", "thread_ts": "5.1", "event": event()}
-        self.fail(sent=event("5.2"))
+        self.run_failed_turn(sent=event("5.2"))
         other = {"id": "J2", "thread_ts": "5.1", "event": event("5.9")}
         self.ns["_recover_interrupted_turns"]([waiting, other], "10:00")
         self.assertEqual([other], planned)
@@ -526,14 +526,14 @@ class LimitedClaudeTurnTest(unittest.TestCase):
 class AnsweredByClaudeTest(unittest.TestCase):
     """A Claude reply to the same person settles their waiting request; an error or a dead process does not."""
 
-    def drops(self, succeeded, **names):
+    def drops(self, succeeded, notice=False, **names):
         room = Room(review_only=False)
         self.addCleanup(room.close)
         session, drops = FakeSession(), []
 
         def send(live, text):
             try:
-                live._on_text("text")
+                live._on_text("text", notice=notice)
             except OSError:
                 pass  # _deliver_text logs a failed post and goes on
             live.turn_succeeded = succeeded
@@ -554,6 +554,9 @@ class AnsweredByClaudeTest(unittest.TestCase):
         self.assertEqual([(event()["channel"], "5.1", event()["user"])], self.drops(True))
         self.assertEqual([], self.drops(False))
 
+    def test_a_home_base_notice_is_not_an_answer(self):
+        self.assertEqual([], self.drops(True, notice=True))
+
     def test_a_reply_slack_rejected_does_not_count(self):
         self.assertEqual([], self.drops(True, post_response=mock.Mock(side_effect=OSError("slack"))))
 
@@ -566,7 +569,7 @@ class AnsweredByClaudeTest(unittest.TestCase):
 class FallbackRunnerTest(unittest.TestCase):
     """The Codex runner's own part: the posted reason, the failure callback and the saved session."""
 
-    def run_turn(self, result, *, stopped=False, saved=None, cancelled=None, escalated=False):
+    def run_turn(self, result, *, stopped=False, saved=None, cancelled=None, escalated=False, parked=False, on_text=None):
         self.texts, self.outcomes = [], []
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
@@ -583,6 +586,8 @@ class FallbackRunnerTest(unittest.TestCase):
                 cancel.set()
             if escalated:
                 (root / "escalation_receipt_file").write_text("sent")
+            if parked:
+                (root / "parking_claim_file").write_text("plan")
             on_process(self.process)
             on_process(None)
             self.ran = True
@@ -604,7 +609,7 @@ class FallbackRunnerTest(unittest.TestCase):
         )
         ns["_run_openai_fallback"](
             policy=mock.MagicMock(root=root), channel="D1", thread_ts="5.1", user_id="UKIRK", prompt="p",
-            on_text=self.texts.append, on_outcome=self.outcomes.append, cancelled=cancel,
+            on_text=on_text or self.texts.append, on_outcome=self.outcomes.append, cancelled=cancel,
         )
         return ns["_save_openai_session"].called
 
@@ -623,6 +628,13 @@ class FallbackRunnerTest(unittest.TestCase):
     def test_a_failed_turn_that_already_escalated_does_not_run_again(self):
         self.run_turn(CodexTurnResult(session_id="c1", error="exit 1"), escalated=True)
         self.assertEqual(["ran"], self.outcomes)
+
+    def test_a_slack_error_after_escalating_or_parking_does_not_make_it_a_failure(self):
+        for how in ("escalated", "parked"):
+            with self.subTest(how=how), self.assertRaises(OSError):
+                self.run_turn(CodexTurnResult(session_id="c1", error="exit 1"),
+                              on_text=mock.Mock(side_effect=OSError("slack")), **{how: True})
+            self.assertEqual(["ran"], self.outcomes)
 
     def test_only_a_thread_already_on_codex_keeps_a_failed_turns_session(self):
         self.assertFalse(self.run_turn(CodexTurnResult(session_id="c1", texts=["working"], error="exit 1")))

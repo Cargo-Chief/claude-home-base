@@ -1649,12 +1649,12 @@ def _track_context(session: LiveSession, data: dict) -> None:
             _ctx_warned_threads.discard(session.thread_ts)
 
 
-def _deliver_text(session: LiveSession, text: str) -> None:
-    """Post turn text; a failed Slack call is logged so the reader keeps draining the process."""
+def _deliver_text(session: LiveSession, text: str, notice: bool = False) -> None:
+    """Post turn text, or home-base's own ``notice``; a failed Slack call is logged so the reader keeps draining."""
     if session.reporter:
         session.reporter.delivered()
     try:
-        session._on_text(text)
+        session._on_text(text, notice=True) if notice else session._on_text(text)
     except Exception as e:
         logger.warning(f"Failed to post to thread {session.thread_ts}: {e}")
 
@@ -1885,7 +1885,7 @@ def _reader_loop(session: LiveSession) -> None:
                         thread_ts=session.thread_ts,
                     )
                     if release_note and session._on_text:
-                        _deliver_text(session, release_note)
+                        _deliver_text(session, release_note, notice=True)
                 if not session.review and session.workspace and session.workspace.bundle_claim_file.exists():
                     try:
                         bundle = consume_bundle_claim(
@@ -1899,7 +1899,7 @@ def _reader_loop(session: LiveSession) -> None:
                             session.user_id, session.channel, session.thread_ts, str(exc),
                         )
                         if session._on_text:
-                            _deliver_text(session, f"Worktree bundle mapping refused: {exc}")
+                            _deliver_text(session, f"Worktree bundle mapping refused: {exc}", notice=True)
                     else:
                         if bundle:
                             audit_logger.info(
@@ -1919,7 +1919,7 @@ def _reader_loop(session: LiveSession) -> None:
                             session.user_id, session.channel, session.thread_ts, parking_refused,
                         )
                         if session._on_text and not session.private_escalation_pending:
-                            _deliver_text(session, f"Parking record refused: {parking_refused}")
+                            _deliver_text(session, f"Parking record refused: {parking_refused}", notice=True)
                     else:
                         if parking:
                             audit_logger.info(
@@ -3032,6 +3032,12 @@ def _run_openai_fallback(
     if on_outcome and not provider_failed:
         on_outcome("ran")
     answered = False
+    # An escalated or parked request already reached a person, so running it again would repeat that. Said as soon
+    # as it is known: a Slack error later in this turn must not turn it into a failure.
+    reached_person = provider_failed and (
+        workspace.escalation_receipt_file.is_file() or workspace.escalation_attempt_file.is_file())
+    if on_outcome and reached_person:
+        on_outcome("ran")
     # A first turn the provider failed leaves no session, so the thread is not pinned to it.
     if result.session_id and (saved_session_id or not provider_failed):
         session_id = result.session_id
@@ -3044,7 +3050,7 @@ def _run_openai_fallback(
         workspace, user_id=user_id, channel=channel, thread_ts=thread_ts, provider="openai",
     )
     if release_note:
-        on_text(release_note)
+        on_text(release_note, notice=True)
     if workspace.bundle_claim_file.exists():
         try:
             claimed = consume_bundle_claim(
@@ -3084,6 +3090,10 @@ def _run_openai_fallback(
                     parking.path.relative_to(workspace.root),
                 )
 
+    if provider_failed and parking and not reached_person:
+        reached_person = True
+        if on_outcome:
+            on_outcome("ran")
     delivered = workspace.escalation_receipt_file.is_file()
     attempted = workspace.escalation_attempt_file.is_file()
     verification_status = delegation_verification_status(
@@ -3171,8 +3181,8 @@ def _run_openai_fallback(
         "none" if stopped or not result.error else fallback_error_reason(result),
     )
     if on_outcome and provider_failed:
-        # An escalated or parked request already reached a person; running it again would repeat that.
-        on_outcome("ran" if delivered or attempted or parking else "failed")
+        if not reached_person:
+            on_outcome("failed")
     elif on_outcome and answered:
         on_outcome("answered")
     return session_id, workspace
@@ -3347,7 +3357,11 @@ def _run_codex_review(
                        thread_ts, kind, "yes" if result.session_id else "none", reason)
         if DEFERRED_FIRST_AT_KEY not in admission.event:
             # A replay that fails again says nothing new in the thread.
-            on_text(f"The OpenAI fallback could not run this review: {reason}.")
+            try:
+                on_text(f"The OpenAI fallback could not run this review: {reason}.")
+            except Exception as exc:
+                # The review is still deferred by the caller.
+                logger.warning(f"Could not post why the review failed in {thread_ts}: {type(exc).__name__}")
         outcome, posted = "unavailable", "failed"
     else:
         if result.error:
@@ -4593,6 +4607,8 @@ def process_message_async(
 
     # Agent text this call posted to the thread; a hard-limit stop reads it as visible progress.
     texts_posted = 0
+    # Posts that were the agent's own words, not a home-base notice.
+    answers_posted = 0
     # A leading [[notify]] mentions the thread's person when a named approver; review, peer and forwarded
     # turns drop it (on a forward, process_user is the private replier, not the thread's person).
     notify_target = process_user if not (review or peer_turn or forward) and authority.can_approve(process_user) else None
@@ -4603,9 +4619,9 @@ def process_message_async(
     last_text_posted = ""
     last_text_marked = False
 
-    def on_text(text_block: str):
+    def on_text(text_block: str, *, notice: bool = False):
         """Called for each text block Claude produces — post it to Slack immediately."""
-        nonlocal first_text_sent, skip_detected, fallback_requested, texts_posted
+        nonlocal first_text_sent, skip_detected, fallback_requested, texts_posted, answers_posted
         nonlocal last_text_posted, last_text_marked
 
         # Usage-limit notices are synthesized by the CLI, not the model; the reader records only those.
@@ -4640,6 +4656,7 @@ def process_message_async(
         last_text_posted = text_block
         last_text_marked = marked
         first_text_sent = True
+        answers_posted += not notice
 
     # Work a person asked this agent for, which home-base can start again after a usage limit.
     can_wait = not (review or review_notice or peer_turn or thread_message or forward) and bool(
@@ -4648,14 +4665,14 @@ def process_message_async(
     )
     # True until Codex reports an outcome, so an exception before that counts as its failure and a later one does not.
     on_fallback = False
-    posted_before_fallback = 0
+    answers_before_fallback = 0
     # Lets a `stop` before Codex runs, or after it failed, end the turn and keep the request from being saved.
     fallback_cancel = threading.Event()
 
     def fallback_started():
-        nonlocal on_fallback, posted_before_fallback
+        nonlocal on_fallback, answers_before_fallback
         on_fallback = True
-        posted_before_fallback = texts_posted
+        answers_before_fallback = answers_posted
         _register_quick_cancel(thread_ts, fallback_cancel, add=True)
 
     def fallback_outcome(outcome: str):
@@ -4666,7 +4683,7 @@ def process_message_async(
             _register_quick_cancel(thread_ts, fallback_cancel, add=False)
         if outcome == "failed" and can_wait:
             _wait_for_limit_reset(event, restart_resume, handoff_from=handoff_from, cancelled=fallback_cancel)
-        elif outcome == "answered" and texts_posted > posted_before_fallback:
+        elif outcome == "answered" and answers_posted > answers_before_fallback:
             # A SKIP or an empty reply posts nothing, so it answers nothing.
             answered_meanwhile()
 
@@ -5197,7 +5214,7 @@ def process_message_async(
                     if person_turn:
                         _notify_if_waiting(channel, thread_ts, target=notify_target, last_marked=last_text_marked,
                                            last_text=last_text_posted, stopped=turn_stopped)
-                    if texts_posted and session.turn_succeeded and not fallback_requested and not turn_stopped:
+                    if answers_posted and session.turn_succeeded and not fallback_requested and not turn_stopped:
                         answered_meanwhile()
 
         except _ReviewBusy:
@@ -7722,7 +7739,7 @@ def _recover_thread(plan: dict, restarted_at: str) -> None:
         # A running turn resumes with the note; a note that was still waiting goes again as a note, never as a person's message.
         note = entry is resume or bool(entry.get("note"))
         if entry.get("usage_resumed") and entry is not resume and _pinned_to_openai(thread_ts):
-            # A request restarted after a usage limit never starts on OpenAI.
+            # As for a live restart: a thread set to OpenAI meanwhile does not start it.
             _journal("remove", entry["id"])
             _audit_limit_wait(thread_ts, "on_openai", entry["event"])
             _post_limit_note(channel, thread_ts, LIMIT_WAIT_OPENAI_NOTE)
