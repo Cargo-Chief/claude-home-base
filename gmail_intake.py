@@ -789,7 +789,7 @@ def address_of(from_header: str) -> str:
     return address if EMAIL_RE.fullmatch(address) else ""
 
 
-_QUOTED_SIGNATURE_RE = re.compile(r'(?i)\bheader\.b\s*=\s*"[A-Za-z0-9+/=]*"')
+_QUOTED_SIGNATURE_RE = re.compile(r'(?ai)\bheader\.b\s*=\s*"[A-Za-z0-9+/=]*"')
 
 
 def confirmed_verdict(verdict: str, from_address: str) -> bool:
@@ -831,7 +831,7 @@ def confirmed_verdict(verdict: str, from_address: str) -> bool:
     match = re.fullmatch(r"(?is)dmarc\s*=\s*pass\b(.*)", dmarc[0])
     if not match:
         return False
-    header_from = re.findall(r"(?i)\bheader\.from\s*=\s*([A-Za-z0-9.-]+)(?=\s|$)", match.group(1))
+    header_from = re.findall(r"(?ai)\bheader\.from\s*=\s*([A-Za-z0-9.-]+)(?=\s|$)", match.group(1))
     return len(header_from) == 1 and header_from[0].lower().rstrip(".") == domain
 
 

@@ -1063,6 +1063,8 @@ class CheckingTurnTest(unittest.TestCase):
             ("mx.google.com; dmarc=pass header.from=example.net_evil.example.org", "a@example.net"),
             ('mx.google.com; dmarc=pass header.from=example.net"x"', "a@example.net"),
             ("mx.google.com; dmarc=pass header.from=example.net\u00e4.org", "a@example.net"),
+            ('mx.google.com; dkim=pass header.b="\u212a"; dmarc=pass header.from=example.net', "a@example.net"),
+            ("mx.google.com; dmarc=pass header.from=\u212aexample.net", "a@kexample.net"),
             ("mx.google.com; dmarc=pass header.from=example.net; spf=pass header.from=example.org",
              "a@example.net"),
             ("mx.google.com; dkim=pass Header.From=example.org; dmarc=pass header.from=example.net",
