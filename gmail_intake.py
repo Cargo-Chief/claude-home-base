@@ -789,19 +789,25 @@ def address_of(from_header: str) -> str:
     return address if EMAIL_RE.fullmatch(address) else ""
 
 
+_QUOTED_SIGNATURE_RE = re.compile(r'(?ai)\bheader\.b\s*=\s*"[A-Za-z0-9+/=]*"')
+
+
 def confirmed_verdict(verdict: str, from_address: str) -> bool:
     """Whether Gmail's verdict shows a DMARC pass for the From address's own domain (case-insensitive).
 
     The verdict is the script's ``Gmail-Authentication`` value: the authserv-id, then ``;``-separated
-    method results. Exactly one dmarc result must be present and it must pass for that domain. Anything
-    ambiguous fails closed: a quote, a backslash, unbalanced parentheses, a second ``dmarc=`` or a second
-    ``header.from`` anywhere. Parenthesised comments are dropped before parsing.
+    method results. Exactly one dmarc result must be present and it must pass for exactly that domain.
+    Gmail's quoted signature prefix (``header.b="..."``, base64 only) is emptied and parenthesised
+    comments are dropped first, since a relay's ``arc=`` comment carries its own ``dmarc=``. Anything
+    ambiguous fails closed: a backslash or any other quote anywhere (an envelope sender can be a quoted
+    string), unbalanced parentheses, or a second ``dmarc=`` or ``header.from`` outside the comments.
     """
     domain = from_address.rpartition("@")[2].strip().lower() if "@" in (from_address or "") else ""
     text = str(verdict or "")
-    if not domain or '"' in text or "\\" in text:
+    if not domain or "\\" in text:
         return False
-    if len(re.findall(r"(?i)dmarc\s*=", text)) != 1 or text.lower().count("header.from") > 1:
+    text = _QUOTED_SIGNATURE_RE.sub("header.b=_", text)
+    if '"' in text:
         return False
     uncommented, depth = [], 0
     for char in text:
@@ -815,14 +821,17 @@ def confirmed_verdict(verdict: str, from_address: str) -> bool:
             uncommented.append(char)
     if depth:
         return False
-    results = [part.strip() for part in "".join(uncommented).split(";")[1:]]
+    plain = "".join(uncommented)
+    if len(re.findall(r"(?i)dmarc\s*=", plain)) != 1 or plain.lower().count("header.from") > 1:
+        return False
+    results = [part.strip() for part in plain.split(";")[1:]]
     dmarc = [part for part in results if re.match(r"(?i)dmarc\s*=", part)]
     if len(dmarc) != 1:
         return False
     match = re.fullmatch(r"(?is)dmarc\s*=\s*pass\b(.*)", dmarc[0])
     if not match:
         return False
-    header_from = re.findall(r"(?i)\bheader\.from\s*=\s*([A-Za-z0-9.-]+)", match.group(1))
+    header_from = re.findall(r"(?ai)\bheader\.from\s*=\s*([A-Za-z0-9.-]+)(?=\s|$)", match.group(1))
     return len(header_from) == 1 and header_from[0].lower().rstrip(".") == domain
 
 
