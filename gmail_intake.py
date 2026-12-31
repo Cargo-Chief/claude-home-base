@@ -736,7 +736,6 @@ def lookup_env(env: Mapping[str, str]) -> dict[str, str]:
 # The script's stderr line for a ``get`` whose message Gmail no longer has (an attachment 404 reads
 # "message body failed", so it does not match).
 _GET_NOT_FOUND_RE = re.compile(r"(?m)^message failed: HTTP 404\b")
-_QUOTED_VALUE_RE = re.compile(r'"[^"\\\r\n]*"')
 
 
 def run_service_script(python: str, script: Path, args: list[str], *, env: Mapping[str, str],
@@ -790,20 +789,24 @@ def address_of(from_header: str) -> str:
     return address if EMAIL_RE.fullmatch(address) else ""
 
 
+_QUOTED_SIGNATURE_RE = re.compile(r'(?i)\bheader\.b\s*=\s*"[A-Za-z0-9+/=]*"')
+
+
 def confirmed_verdict(verdict: str, from_address: str) -> bool:
     """Whether Gmail's verdict shows a DMARC pass for the From address's own domain (case-insensitive).
 
     The verdict is the script's ``Gmail-Authentication`` value: the authserv-id, then ``;``-separated
-    method results. Exactly one dmarc result must be present and it must pass for that domain. Quoted
-    values (``header.b="..."``) are emptied and parenthesised comments dropped first, since a relay's
-    ``arc=`` comment carries its own ``dmarc=``. Anything ambiguous fails closed: a backslash, a stray
-    quote, unbalanced parentheses, or a second ``dmarc=`` or ``header.from`` outside the comments.
+    method results. Exactly one dmarc result must be present and it must pass for exactly that domain.
+    Gmail's quoted signature prefix (``header.b="..."``, base64 only) is emptied and parenthesised
+    comments are dropped first, since a relay's ``arc=`` comment carries its own ``dmarc=``. Anything
+    ambiguous fails closed: a backslash or any other quote anywhere (an envelope sender can be a quoted
+    string), unbalanced parentheses, or a second ``dmarc=`` or ``header.from`` outside the comments.
     """
     domain = from_address.rpartition("@")[2].strip().lower() if "@" in (from_address or "") else ""
     text = str(verdict or "")
     if not domain or "\\" in text:
         return False
-    text = _QUOTED_VALUE_RE.sub("_", text)
+    text = _QUOTED_SIGNATURE_RE.sub("header.b=_", text)
     if '"' in text:
         return False
     uncommented, depth = [], 0
@@ -828,7 +831,7 @@ def confirmed_verdict(verdict: str, from_address: str) -> bool:
     match = re.fullmatch(r"(?is)dmarc\s*=\s*pass\b(.*)", dmarc[0])
     if not match:
         return False
-    header_from = re.findall(r"(?i)\bheader\.from\s*=\s*([A-Za-z0-9.-]+)", match.group(1))
+    header_from = re.findall(r"(?i)\bheader\.from\s*=\s*([A-Za-z0-9.-]+)(?=\s|$)", match.group(1))
     return len(header_from) == 1 and header_from[0].lower().rstrip(".") == domain
 
 

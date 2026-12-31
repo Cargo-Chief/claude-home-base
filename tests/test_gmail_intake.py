@@ -1026,7 +1026,7 @@ class CheckingTurnTest(unittest.TestCase):
                            "a@example.net"))
         self.assertTrue(ok("mx.google.com; arc=pass (i=1 spf=pass DMARC = fail); dmarc=pass header.from=example.net",
                            "a@example.net"))
-        self.assertTrue(ok('mx.google.com; dkim=pass header.b="a(b;c"; dmarc=pass header.from=example.net',
+        self.assertTrue(ok('mx.google.com; dkim=pass header.b = "AB+/=9"; dmarc=pass header.from=example.net.',
                            "a@example.net"))
         for verdict, address in (
             ("none", "a@example.net"),
@@ -1053,6 +1053,16 @@ class CheckingTurnTest(unittest.TestCase):
             ('mx.google.com; spf=pass smtp.mailfrom="x; dmarc=pass header.from=example.net"@example.org',
              "a@example.net"),
             ("mx.google.com; dmarc=pass (dmarc=pass header.from=example.net)", "a@example.net"),
+            ('mx.google.com; dkim=pass header.b="a(b;c"; dmarc=pass header.from=example.net', "a@example.net"),
+            # A quoted envelope sender echoed bare inside the spf comment must not plant a result.
+            ('mx.google.com; spf=pass (google.com: domain of x); dmarc=pass header.from=example.net; (y@example.org'
+             ' designates 192.0.2.1 as permitted sender) smtp.mailfrom="x); dmarc=pass header.from=example.net;'
+             ' (y"@example.org', "a@example.net"),
+            ('mx.google.com; spf=pass smtp.mailfrom="x"@example.org; dmarc=pass header.from=example.net',
+             "a@example.net"),
+            ("mx.google.com; dmarc=pass header.from=example.net_evil.example.org", "a@example.net"),
+            ('mx.google.com; dmarc=pass header.from=example.net"x"', "a@example.net"),
+            ("mx.google.com; dmarc=pass header.from=example.net\u00e4.org", "a@example.net"),
             ("mx.google.com; dmarc=pass header.from=example.net; spf=pass header.from=example.org",
              "a@example.net"),
             ("mx.google.com; dkim=pass Header.From=example.org; dmarc=pass header.from=example.net",
