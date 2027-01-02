@@ -2474,7 +2474,13 @@ class AtlassianMcpTest(unittest.TestCase):
         self.home = self.root / "home dir"
         self.env_file = self.home / ".config" / "cargo-chief" / "jira.env"
         self.env_file.parent.mkdir(parents=True)
-        self.env_file.write_text("JIRA_SERVICE_EMAIL=bot@example.invalid\nJIRA_API_TOKEN=placeholder\n")
+        self.env_file.write_text(
+            "JIRA_SITE_URL=https://cargochief.atlassian.net\n"
+            "JIRA_SERVICE_EMAIL=bot@example.invalid\n"
+            "JIRA_CLOUD_ID=00000000-0000-0000-0000-000000000000\n"
+            "JIRA_ACCOUNT_ID=712020:00000000-0000-0000-0000-000000000000\n"
+            "JIRA_API_TOKEN=placeholder\n"
+        )
         os.chmod(self.env_file, 0o600)
         self.overlay = self.root / "overlay.md"
         self.overlay.write_text("autonomous\n")
@@ -2526,8 +2532,9 @@ class AtlassianMcpTest(unittest.TestCase):
         self.assertIn("chmod 600", atlassian_unavailable_reason(self.env_file))
         self.assertIsNone(atlassian_mcp_config(Path("/p"), self.env_file))
         os.chmod(self.env_file, 0o600)
-        self.env_file.write_text("JIRA_SERVICE_EMAIL=bot@example.invalid\n")
-        self.assertIn("JIRA_API_TOKEN is not set", atlassian_unavailable_reason(self.env_file))
+        text = self.env_file.read_text()
+        self.env_file.write_text(text.replace("JIRA_API_TOKEN=placeholder\n", ""))
+        self.assertIn("missing: JIRA_API_TOKEN", atlassian_unavailable_reason(self.env_file))
         self.assertIn("not readable", atlassian_unavailable_reason(self.root / "none"))
 
     def test_thread_command_declares_atlassian_without_denies_or_guard(self):

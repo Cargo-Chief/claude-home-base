@@ -2624,8 +2624,8 @@ ATLASSIAN_HEADERS_HELPER = Path(__file__).resolve().parent / "atlassian_mcp.py"
 ATLASSIAN_ENV_RELATIVE = Path(".config") / "cargo-chief" / "jira.env"
 # No deny rules or guard hook, deliberately: the account's own Atlassian permissions are the limit.
 ATLASSIAN_PROMPT = (
-    "- Jira and Confluence are available as the `atlassian` MCP server, signed in as this agent's "
-    "own Jira account."
+    "- Jira is available as the `atlassian` MCP server, signed in as this agent's own Jira account. "
+    "Confluence works only if that account's key has Confluence access."
 )
 
 
@@ -2634,7 +2634,10 @@ def atlassian_env_file(home: Path | None = None) -> Path:
 
 
 def atlassian_unavailable_reason(env_file: Path | None = None) -> str | None:
-    """Why the headers helper would refuse the credential file, or None. Never returns the credential."""
+    """Why the headers helper would refuse the credential file, or None. Never returns the credential.
+
+    Offline: the helper confirms the key's identity itself when Claude Code connects.
+    """
     return atlassian_env_file_problem(env_file or atlassian_env_file())
 
 
