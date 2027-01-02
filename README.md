@@ -660,8 +660,12 @@ sessions start without the server; it does not contact Atlassian, so a rejected 
 shows up only when a session connects.
 
 From Atlassian's docs, not yet tested: an Atlassian organization admin must enable API-token
-authentication for the Atlassian MCP server, and the key needs the `read:me` and `read:account`
-scopes besides its Jira ones. Review-only turns never get the server. The harness adds no deny rules
+authentication for the Atlassian MCP server, and the key needs two sets of scopes. The server uses
+the `agent-interface` scopes: for Jira, `read:jira:agent-interface`, `write:jira:agent-interface`
+and `search:jira:agent-interface`. The helper's identity check calls Jira's `myself` endpoint, which
+needs `read:jira-user`; the keys made for `jira_service.py` already pass that call. A key without
+the first set passes the identity check and is then rejected by the server; a key without the second
+is refused by the helper. Neither shows at preflight. Review-only turns never get the server. The harness adds no deny rules
 or guard hook for it, by design: the agent can do what its own account is allowed to do in
 Atlassian, so limits are set there.
 
