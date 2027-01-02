@@ -404,6 +404,12 @@ preflight. Keep broadly useful transport improvements separable so they can be p
   It is wired in by `cargo_chief_safety.notion_mcp_config`, `NOTION_DENY_RULES` and the
   `notion_guard.py` hook, and shares one `--mcp-config` with the browser. A pin bump changes
   `NOTION_MCP_REVIEWED_VERSION` after re-checking the tool list. See README
+- Atlassian (Jira; Confluence only if the key has access) is Atlassian's remote MCP server, wired in
+  by `cargo_chief_safety.atlassian_mcp_config` with `atlassian_mcp.py` as its `headersHelper`. The
+  helper reads the principal's `~/.config/cargo-chief/jira.env` under the same file rules as the docs
+  repo's `jira_service.py`, and confirms the key belongs to the configured account before it prints
+  the header. It prints a live credential: never run it by hand. Preflight checks the file only. No
+  deny rules or guard hook, on purpose: the account's own Atlassian permissions are the limit. See README
 - The `docs` clone fast-forwards itself (`fast_forward_shared_clone`, under `docs-ff.lock` in its git
   dir) at preflight and after the bot's periodic fetch (`_docs_fetch_loop`, `refresh_docs_clone`,
   roots from `configured_roots`). `agent-kit` never does: skills symlink into it. Preflight and the

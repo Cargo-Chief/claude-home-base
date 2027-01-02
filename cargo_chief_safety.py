@@ -28,6 +28,7 @@ import time
 from typing import Callable, Container, Iterable, Mapping
 from urllib.parse import parse_qs
 
+from atlassian_mcp import env_file_problem as atlassian_env_file_problem
 from gmail_intake import INTAKE_CHECK_PROMPT as gmail_intake_check_prompt
 from gmail_intake import intake_channel as gmail_intake_channel
 from notify_marker import NOTIFY_MARKER
@@ -2138,6 +2139,9 @@ def preflight_room(policy: RoomPolicy) -> list[str]:
     notion_reason = None if policy.review_only else notion_unavailable_reason()
     if notion_reason is not None:
         warnings.append(f"Notion unavailable ({notion_reason}); thread sessions start without it")
+    atlassian_reason = None if policy.review_only else atlassian_unavailable_reason()
+    if atlassian_reason is not None:
+        warnings.append(f"Atlassian unavailable ({atlassian_reason}); thread sessions start without it")
     return warnings
 
 
@@ -2615,6 +2619,46 @@ def notion_mcp_config(
     }
 
 
+ATLASSIAN_MCP_URL = "https://mcp.atlassian.com/v2/mcp"
+ATLASSIAN_HEADERS_HELPER = Path(__file__).resolve().parent / "atlassian_mcp.py"
+ATLASSIAN_ENV_RELATIVE = Path(".config") / "cargo-chief" / "jira.env"
+# No deny rules or guard hook, deliberately: the account's own Atlassian permissions are the limit.
+ATLASSIAN_PROMPT = (
+    "- Jira is available as the `atlassian` MCP server, signed in as this agent's own Jira account. "
+    "Confluence works only if that account's key has Confluence access."
+)
+
+
+def atlassian_env_file(home: Path | None = None) -> Path:
+    return (home or Path.home()) / ATLASSIAN_ENV_RELATIVE
+
+
+def atlassian_unavailable_reason(env_file: Path | None = None) -> str | None:
+    """Why the headers helper would refuse the credential file, or None. Never returns the credential.
+
+    Offline: the helper confirms the key's identity itself when Claude Code connects.
+    """
+    return atlassian_env_file_problem(env_file or atlassian_env_file())
+
+
+def atlassian_mcp_config(
+    transport_python: Path, env_file: Path | None = None, helper: Path = ATLASSIAN_HEADERS_HELPER,
+) -> dict | None:
+    """Atlassian's remote server with its headers helper, or None when unavailable."""
+    env_file = env_file or atlassian_env_file()
+    if atlassian_unavailable_reason(env_file) is not None:
+        return None
+    return {
+        "mcpServers": {
+            "atlassian": {
+                "type": "http",
+                "url": ATLASSIAN_MCP_URL,
+                "headersHelper": shlex.join([str(transport_python), str(helper), str(env_file)]),
+            },
+        },
+    }
+
+
 def guard_hook(matcher: str, transport_python: Path, script: Path) -> dict:
     """One PreToolUse entry running a guard script; exit 2 refuses the call."""
     command = f"{shlex.quote(str(transport_python))} {shlex.quote(str(script))}"
@@ -2663,6 +2707,9 @@ def build_claude_command(
     notion = None
     if not policy.review_only:
         notion = notion_mcp_config(transport_python, notion_cli, notion_env_file(home))
+    atlassian = None
+    if not policy.review_only:
+        atlassian = atlassian_mcp_config(transport_python, atlassian_env_file(home))
     settings = owner_settings(policy.root, home, review_only=policy.review_only)
     pre_tool_use = []
     if not policy.review_only:
@@ -2705,7 +2752,8 @@ def build_claude_command(
         part
         for part in (
             overlay, harness_prompt, BROWSER_PROMPT if browser is not None else "",
-            NOTION_PROMPT if notion is not None else "", SLACK_REPORTING_PROMPT,
+            NOTION_PROMPT if notion is not None else "",
+            ATLASSIAN_PROMPT if atlassian is not None else "", SLACK_REPORTING_PROMPT,
             identity_prompt.strip(), model_prompt.strip(),
         )
         if part
@@ -2725,7 +2773,9 @@ def build_claude_command(
         # Only harness-declared MCP servers load; a server the agent adds itself never does.
         "--strict-mcp-config",
     ]
-    servers = {**(browser or {}).get("mcpServers", {}), **(notion or {})}
+    servers = {
+        **(browser or {}).get("mcpServers", {}), **(notion or {}), **(atlassian or {}).get("mcpServers", {}),
+    }
     if servers:
         command.extend(["--mcp-config", json.dumps({"mcpServers": servers}, separators=(",", ":"))])
     # Every review-only request starts a fresh session.

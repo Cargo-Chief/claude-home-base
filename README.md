@@ -642,6 +642,33 @@ keys to Notion. An object under one of those names is a database property, not a
 allowed. Overwriting a page's text is an ordinary update and is not blocked. A pin bump changes `NOTION_MCP_REVIEWED_VERSION` with the regenerated lockfile,
 after re-checking the new tool list for tools that delete, move or take local files.
 
+Thread sessions get Jira through Atlassian's remote MCP server
+(`https://mcp.atlassian.com/v2/mcp`, server name `atlassian`) when the principal has its own Jira
+service-account credential. Confluence works only if that account's key has Confluence access. The
+harness declares `atlassian_mcp.py` as the server's `headersHelper`: Claude Code runs it when it
+connects, and it returns the service account's API key (`JIRA_API_TOKEN` in
+`~/.config/cargo-chief/jira.env`) as a bearer header, so the credential is never in the `claude`
+command line or environment. The helper prints a live credential, so never run it by hand.
+
+The file rules are those of the docs repo's `jira_service.py`: an absolute path to a regular file,
+not a symlink, closed to group and others, with all five keys set (`JIRA_SITE_URL`,
+`JIRA_SERVICE_EMAIL`, `JIRA_CLOUD_ID`, `JIRA_ACCOUNT_ID`, `JIRA_API_TOKEN`). The helper also requires
+the principal to own the file. Before it returns the header it asks Jira who the key belongs to, and
+refuses unless that is the configured, active account; any error counts as a refusal, and the server
+does not connect. Preflight checks the file only. When that fails it warns with the reason and
+sessions start without the server; it does not contact Atlassian, so a rejected or mismatched key
+shows up only when a session connects.
+
+From Atlassian's docs, not yet tested: an Atlassian organization admin must enable API-token
+authentication for the Atlassian MCP server, and the key needs two sets of scopes. The server uses
+the `agent-interface` scopes: for Jira, `read:jira:agent-interface`, `write:jira:agent-interface`
+and `search:jira:agent-interface`. The helper's identity check calls Jira's `myself` endpoint, which
+needs `read:jira-user`; the keys made for `jira_service.py` already pass that call. A key without
+the first set passes the identity check and is then rejected by the server; a key without the second
+is refused by the helper. Neither shows at preflight. Review-only turns never get the server. The harness adds no deny rules
+or guard hook for it, by design: the agent can do what its own account is allowed to do in
+Atlassian, so limits are set there.
+
 Lifecycle reporting is optional and installation-specific. During setup, create or select the
 Slack channel you want to use, invite the app, and put its stable channel ID in
 `AGENT_STATUS_CHANNEL_ID`. Home-base then posts fixed, privacy-safe ready and fatal-runtime notices;
