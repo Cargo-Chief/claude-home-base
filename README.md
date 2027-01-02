@@ -642,6 +642,20 @@ keys to Notion. An object under one of those names is a database property, not a
 allowed. Overwriting a page's text is an ordinary update and is not blocked. A pin bump changes `NOTION_MCP_REVIEWED_VERSION` with the regenerated lockfile,
 after re-checking the new tool list for tools that delete, move or take local files.
 
+Thread sessions get Jira and Confluence through Atlassian's remote MCP server
+(`https://mcp.atlassian.com/v2/mcp`, server name `atlassian`) when the principal has its own Jira
+service-account credential. The harness declares `atlassian_mcp.py` as the server's `headersHelper`:
+Claude Code runs it when it connects, and it sends the service account's API key
+(`JIRA_API_TOKEN` in `~/.config/cargo-chief/jira.env`) as a bearer credential, so the credential is
+never in the `claude` command line or environment. The helper refuses a file that is not owned by the
+principal or that group or others can read. Preflight runs the same checks; when they fail it warns
+with the reason and sessions start without the server. Preflight does not contact Atlassian, so it
+cannot tell whether the credential is accepted. An Atlassian organization admin must enable API-token
+authentication for the Atlassian MCP server, and the key needs the `read:me` and `read:account`
+scopes besides its Jira ones. Not yet tested against Atlassian. Review-only turns never get it. The harness adds no deny
+rules or guard hook for this server, by design: the agent can do what its own account is allowed to
+do in Jira and Confluence, so limits are set there.
+
 Lifecycle reporting is optional and installation-specific. During setup, create or select the
 Slack channel you want to use, invite the app, and put its stable channel ID in
 `AGENT_STATUS_CHANNEL_ID`. Home-base then posts fixed, privacy-safe ready and fatal-runtime notices;

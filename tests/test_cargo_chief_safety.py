@@ -2,6 +2,7 @@ import dataclasses
 import fnmatch
 import re
 import json
+import shlex
 import sys
 import os
 from pathlib import Path
@@ -13,6 +14,9 @@ from unittest import mock
 
 import cargo_chief_safety
 from cargo_chief_safety import (
+    ATLASSIAN_PROMPT,
+    atlassian_mcp_config,
+    atlassian_unavailable_reason,
     BROWSER_DENY_RULES,
     BROWSER_MCP_REVIEWED_VERSION,
     BROWSER_PROMPT,
@@ -1442,6 +1446,10 @@ class PreflightTest(unittest.TestCase):
             fallback_model="gpt-6-sol", fallback_effort="high",
         )
 
+        atlassian = mock.patch("cargo_chief_safety.atlassian_unavailable_reason", return_value=None)
+        atlassian.start()
+        self.addCleanup(atlassian.stop)
+
     def tearDown(self):
         self.temp.cleanup()
 
@@ -1467,6 +1475,16 @@ class PreflightTest(unittest.TestCase):
             review = preflight_room(dataclasses.replace(self.policy, review_only=True))
         self.assertEqual(3, len(warnings))
         self.assertIn("Notion unavailable (token file is missing)", warnings[-1])
+        self.assertEqual(2, len(review))
+
+    def test_warns_when_atlassian_is_unavailable_except_on_review_turns(self):
+        with mock.patch("cargo_chief_safety.browser_unavailable_reason", return_value=None), \
+                mock.patch("cargo_chief_safety.notion_unavailable_reason", return_value=None), \
+                mock.patch("cargo_chief_safety.atlassian_unavailable_reason", return_value="credential file is missing"):
+            warnings = preflight_room(self.policy)
+            review = preflight_room(dataclasses.replace(self.policy, review_only=True))
+        self.assertEqual(3, len(warnings))
+        self.assertIn("Atlassian unavailable (credential file is missing)", warnings[-1])
         self.assertEqual(2, len(review))
 
     def test_rejects_dirty_clone(self):
@@ -2446,6 +2464,93 @@ class NotionMcpTest(unittest.TestCase):
         self.assertEqual(
             NOTION_MCP_REVIEWED_VERSION, lock["packages"]["node_modules/@notionhq/notion-mcp-server"]["version"]
         )
+
+
+class AtlassianMcpTest(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.home = self.root / "home dir"
+        self.env_file = self.home / ".config" / "cargo-chief" / "jira.env"
+        self.env_file.parent.mkdir(parents=True)
+        self.env_file.write_text("JIRA_SERVICE_EMAIL=bot@example.invalid\nJIRA_API_TOKEN=placeholder\n")
+        os.chmod(self.env_file, 0o600)
+        self.overlay = self.root / "overlay.md"
+        self.overlay.write_text("autonomous\n")
+
+    def command(self, *, review_only=False, others=False):
+        policy = RoomPolicy(
+            root=self.root, permission_mode="auto", overlay=self.overlay,
+            escalation_channel="D1", backend="claude", model="claude-opus-5-6",
+            effort="high", role="eng", fallback_backend="codex",
+            fallback_model="gpt-6-sol", fallback_effort="high", review_only=review_only,
+        )
+        browser = {"mcpServers": {"playwright": {"command": "node"}}} if others else None
+        notion = {"notion": {"command": "python"}} if others else None
+        with mock.patch("cargo_chief_safety.browser_mcp_config", return_value=browser), \
+                mock.patch("cargo_chief_safety.notion_mcp_config", return_value=notion):
+            return build_claude_command(
+                policy,
+                initial_prompt="",
+                transport_python=Path("/venv/bin/python"),
+                transport_script=Path("/home-base/bot.py"),
+                escalation_message_file=Path("/w/escalation.txt"),
+                bundle_claim_file=Path("/w/bundle.txt"),
+                parking_claim_file=Path("/w/parking.txt"),
+                home=self.home,
+                browser_output_dir=self.root / "browser-out",
+            )
+
+    def test_config_names_the_helper_and_carries_no_credential(self):
+        config = atlassian_mcp_config(Path("/venv/bin/python"), self.env_file)
+        helper = Path(cargo_chief_safety.__file__).resolve().parent / "atlassian_mcp.py"
+        self.assertEqual(
+            {
+                "mcpServers": {
+                    "atlassian": {
+                        "type": "http",
+                        "url": "https://mcp.atlassian.com/v2/mcp",
+                        "headersHelper": shlex.join(["/venv/bin/python", str(helper), str(self.env_file)]),
+                    },
+                },
+            },
+            config,
+        )
+        self.assertTrue(os.access(helper, os.X_OK))
+        self.assertNotIn("placeholder", json.dumps(config))
+
+    def test_unavailable_when_the_helper_would_refuse_the_file(self):
+        self.assertIsNone(atlassian_unavailable_reason(self.env_file))
+        os.chmod(self.env_file, 0o644)
+        self.assertIn("chmod 600", atlassian_unavailable_reason(self.env_file))
+        self.assertIsNone(atlassian_mcp_config(Path("/p"), self.env_file))
+        os.chmod(self.env_file, 0o600)
+        self.env_file.write_text("JIRA_SERVICE_EMAIL=bot@example.invalid\n")
+        self.assertIn("JIRA_API_TOKEN is not set", atlassian_unavailable_reason(self.env_file))
+        self.assertIn("not readable", atlassian_unavailable_reason(self.root / "none"))
+
+    def test_thread_command_declares_atlassian_without_denies_or_guard(self):
+        command = self.command()
+        config = json.loads(command[command.index("--mcp-config") + 1])
+        self.assertEqual(["atlassian"], list(config["mcpServers"]))
+        self.assertIn(ATLASSIAN_PROMPT, command[command.index("--append-system-prompt") + 1])
+        self.assertNotIn("mcp__atlassian", command[command.index("--settings") + 1])
+        self.assertNotIn("placeholder", " ".join(command))
+
+    def test_all_servers_share_one_mcp_config(self):
+        command = self.command(others=True)
+        self.assertEqual(1, command.count("--mcp-config"))
+        config = json.loads(command[command.index("--mcp-config") + 1])
+        self.assertEqual({"playwright", "notion", "atlassian"}, set(config["mcpServers"]))
+
+    def test_review_turn_and_missing_env_file_get_no_atlassian(self):
+        review = self.command(review_only=True)
+        self.env_file.unlink()
+        for command in (review, self.command()):
+            self.assertIn("--strict-mcp-config", command)
+            self.assertNotIn("--mcp-config", command)
+            self.assertNotIn(ATLASSIAN_PROMPT, command[command.index("--append-system-prompt") + 1])
 
 
 if __name__ == "__main__":

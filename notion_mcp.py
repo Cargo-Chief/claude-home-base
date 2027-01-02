@@ -36,8 +36,8 @@ def _value(raw: str) -> str:
     return text.split()[0] if text.split() else ""
 
 
-def read_token(env_file: Path) -> str:
-    """NOTION_TOKEN from a private env file; the error never contains the file's contents."""
+def read_env_values(env_file: Path, keys: tuple[str, ...]) -> dict[str, str]:
+    """These keys from a private env file; the error never contains the file's contents."""
     try:
         info = env_file.stat()
     except OSError as exc:
@@ -52,17 +52,23 @@ def read_token(env_file: Path) -> str:
         lines = env_file.read_text(encoding="utf-8").splitlines()
     except (OSError, UnicodeDecodeError):
         raise LaunchError(f"{env_file} could not be read") from None
-    token = None
+    values: dict[str, str] = {}
     for line in lines:
         text = line.strip()
         if text.startswith("export "):
             text = text[len("export "):].lstrip()
         key, sep, value = text.partition("=")
-        if sep and key.strip() == TOKEN_KEY:
-            token = _value(value)
-    if not token:
-        raise LaunchError(f"{TOKEN_KEY} is not set in {env_file}")
-    return token
+        if sep and key.strip() in keys:
+            values[key.strip()] = _value(value)
+    for key in keys:
+        if not values.get(key):
+            raise LaunchError(f"{key} is not set in {env_file}")
+    return values
+
+
+def read_token(env_file: Path) -> str:
+    """NOTION_TOKEN from a private env file."""
+    return read_env_values(env_file, (TOKEN_KEY,))[TOKEN_KEY]
 
 
 def env_file_problem(env_file: Path) -> str | None:
